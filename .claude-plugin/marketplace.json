@@ -7,7 +7,7 @@
     {
       "name": "hook-guidance",
       "source": "./plugins/hook-guidance",
-      "description": "Zero-context JIT behavioral governance for Claude Code: attach dispatch, Read-first, and shell hard-stop rules to tool schemas plus targeted unread-file Read cues."
+      "description": "Claude Code plugin for worker routing, pull request reviews, read-before-edit reminders and adaptive tool guidance."
     },
     {
       "name": "maps",
@@ -16,6 +16,6 @@
     }
   ],
   "metadata": {
-    "description": "Zero-context, Just-In-Time (JIT) behavioral governance and codebase map discovery for Claude Code built on native Mods API events."
+    "description": "Tool guidance and workspace map discovery for Claude Code."
   }
 }

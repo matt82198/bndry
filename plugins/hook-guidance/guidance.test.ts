@@ -41,7 +41,7 @@ const normMockPath = (p: string) =>
     .replace(/\\/g, "/")
     .replace(/^[A-Za-z]:(?=\/(?:work|repo)(?:\/|$))/, "");
 
-test("CAPABILITIES exports frozen 0.5.0 capability tokens", () => {
+test("CAPABILITIES exports frozen 0.6.1 capability tokens", () => {
   const caps = CAPABILITIES;
   expect(Array.isArray(caps)).toBe(true);
   expect(Object.isFrozen(caps)).toBe(true);
@@ -52,6 +52,7 @@ test("CAPABILITIES exports frozen 0.5.0 capability tokens", () => {
     "grants-hard-stops",
     "worker-routing",
     "adaptive-learning",
+    "pr-review-guidance",
   ]);
   expect(DEFAULT_LEARNING_CONFIG).toEqual({
     mode: "auto",
@@ -61,6 +62,27 @@ test("CAPABILITIES exports frozen 0.5.0 capability tokens", () => {
     maxBytesPerTool: 350,
     ttlDays: 14,
   });
+});
+
+test("dispatch and shell tools share portable review guidance once, without changing placement", async ($, on) => {
+  on("tool.describe", (_, e) => ({ description: e.description, isDeferred: false }));
+  for (const tool of ["Agent", "Task", "Bash", "PowerShell", "Read", "SendMessage"]) {
+    const initial = await $.tool.describe({ tool, description: "Tool", provider: core });
+    const { description } = await $.tool.describe({ tool, description: initial.description, provider: core });
+    expect(description).toBe(initial.description);
+    if (tool === "Read" || tool === "SendMessage") {
+      expect(description).not.toContain("For every PR");
+      continue;
+    }
+    expect(initial.isDeferred).toBe(tool === "Agent" || tool === "Task");
+    expect(description).toMatch(/roster if present.*headless worker/);
+    expect(description).toContain("If independent review is unavailable, report the gap");
+    expect(description).toContain("project ledger");
+    expect(description.match(/For every PR/g)).toHaveLength(1);
+    expect(description).toMatch(/in-context review.*blind review.*same commit/);
+    expect(description).toMatch(/Rank.*verifier.*evidence.*current head/);
+    expect(description).toContain("Repeat if the head changes");
+  }
 });
 
 test("deferred dispatch built-ins carry hints and request deferred ToolSearch placement", async ($, on) => {
@@ -272,7 +294,8 @@ test("already-read targets and absent/directory targets receive zero cue bytes",
   ]);
   on("session.cwd" as any, () => ({ value: slashRoot }));
   on("fs.stat" as any, (_, e: any) => {
-    const p = normMockPath(e.path).toLowerCase();
+    // POSIX hosts can resolve a mock drive path relative to the runner's cwd.
+    const p = normMockPath(e.path).toLowerCase().replace(/^.*\/(?=c:\/sandbox\/wt\/)/, "");
     if (files.has(p)) return { value: { kind: "file", size: 64 } };
     return p.endsWith(subdirSuffix) ? { value: { kind: "directory", size: 0 } } : { value: undefined };
   });
@@ -293,10 +316,10 @@ test("already-read targets and absent/directory targets receive zero cue bytes",
     "raw-output",
   );
 
-  await call("Read", "r3", { file_path: slashPath("missing.md") });
-  files.add(slashPath("missing.md").toLowerCase());
-  files.add(msysPath("missing.md").toLowerCase());
-  expect((await call("Bash", "b3", { command: `cat ${slashPath("missing.md")}` })).result).toContain(unreadCue);
+  const missing = "/work/wt/missing.md";
+  await call("Read", "r3", { file_path: missing });
+  files.add(missing);
+  expect((await call("Bash", "b3", { command: "cat " + missing })).result).toContain(unreadCue);
 });
 
 test("read state is isolated per agentId and cleared when an agent spawns or session restarts", async ($, on) => {

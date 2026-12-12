@@ -1,8 +1,8 @@
 {
   "name": "hook-guidance",
-  "version": "0.5.0",
+  "version": "0.6.1",
   "license": "MIT",
-  "description": "Zero-context JIT tool-schema governance for Claude Code: attach dispatch, Read-first, and shell hard-stop rules on tool discovery, targeted unread-file Read cues, and bounded adaptive hook-rule learning.",
+  "description": "Claude Code plugin for worker routing, pull request reviews, read-before-edit reminders and adaptive tool guidance.",
   "network": {
     "hosts": []
   },
