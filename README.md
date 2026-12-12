@@ -13,7 +13,9 @@ Give Claude the relevant instructions as it discovers and uses tools. The market
 
 ## What's new in 0.6.1
 
-Agent, Task, Bash and PowerShell share a reminder to check the team roster, route simple, well-scoped work to available headless workers and record decisions, failures and handbacks if the project uses a ledger.
+Agent, Task, Bash and PowerShell share a reminder to check the team roster if present, route simple, well-scoped work to available headless workers and record decisions, failures and handbacks if the project uses a ledger.
+
+If no verifier is designated, Claude checks the evidence. Report any unavailable independent review as a gap.
 
 For every PR, get an in-context review and a separate blind review of the same commit. Rank the findings and have the verifier check the evidence before deciding readiness. Repeat when the head changes.
 

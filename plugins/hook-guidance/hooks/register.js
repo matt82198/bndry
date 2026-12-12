@@ -9,16 +9,16 @@ export const CAPABILITIES = Object.freeze([
 ]);
 
 const REVIEW_HINT = [
-  "Before dispatch, check your team roster and route simple, well-scoped tasks to available headless workers.",
+  "Before dispatch, check your team roster if present and route simple, well-scoped tasks to available headless workers.",
   "If you use a project ledger, record decisions, failures and handbacks there.",
-  "For every PR, get an in-context review and a separate blind review of the same commit. Rank the findings. The verifier checks the evidence against the current head and decides readiness. Repeat if the head changes.",
+  "For every PR, get an in-context review and a separate blind review of the same commit. Rank the findings. The verifier (you if none is designated) checks the evidence against the current head and decides readiness. Repeat if the head changes. If independent review is unavailable, report the gap.",
 ].join("\n");
 
 export const DISPATCH_HINT = [
   REVIEW_HINT,
   "State the subagent model explicitly on every dispatch (default fast tier: model: haiku; pick sonnet or opus only when justified).",
   "Pin clear structured headers in the prompt: TASK: <id>; PURPOSE: <one-line deliverable & real|throwaway|oracle>; target files/branch; explicit verification command.",
-  "Worker routing: assign evals/ABs, scoped implementation (with dedicated tests), interactive review, and fallback tiers per your team's worker roster doc (e.g. docs/worker-roster.md); isolate parallel work in separate worktrees/lanes.",
+  "Worker routing: assign evals/ABs, scoped implementation (with dedicated tests), interactive review, and fallback tiers using your team's worker roster if present (e.g. docs/worker-roster.md); isolate parallel work in separate worktrees/lanes.",
   "Prefer read-only recon first unless edits are explicitly scoped, and return concise file paths + test exit results.",
 ].join("\n");
 

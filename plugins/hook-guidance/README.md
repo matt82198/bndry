@@ -4,7 +4,9 @@ This Claude Code plugin adds guidance to built-in tool descriptions, selected to
 
 ## Dispatch and review
 
-Agent, Task, Bash and PowerShell remind Claude to check the team roster before dispatching simple, well-scoped work to available headless workers. If the project uses a ledger, record decisions, failures and handbacks there.
+Agent, Task, Bash and PowerShell remind Claude to check the team roster if present before dispatching simple, well-scoped work to available headless workers. If the project uses a ledger, record decisions, failures and handbacks there.
+
+If no verifier is designated, Claude checks the evidence. Report any unavailable independent review as a gap.
 
 For every PR, get an in-context review and a separate blind review of the same commit. Rank the findings. The verifier checks the evidence against the current PR head and decides readiness. Repeat the reviews when the head changes. These hints do not start workers, update a ledger or run a review.
 
@@ -12,7 +14,7 @@ For every PR, get an in-context review and a separate blind review of the same c
 
 - **Agent, Task and SendMessage** stay deferred until discovery. Agent and Task include dispatch instructions. SendMessage reminds Claude to wait for a worker with a pending message.
 - **Edit and Write** remind Claude to Read the exact file before editing or overwriting it. A new file can be written directly.
-- **Bash and PowerShell** also remind Claude to confirm sensitive actions with the user.
+- **Bash and PowerShell** include dispatch and review guidance and remind Claude to confirm sensitive actions with the user.
 - **Bash, PowerShell and Grep results** can flag up to three existing unread files per call. Read history and prior cues are tracked separately for each agent and reset on session start.
 - **Prompt context** includes one reminder to check fresh evidence before reporting a state.
 
