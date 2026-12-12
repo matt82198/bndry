@@ -1,0 +1,22 @@
+{
+  "name": "@matt82198/hook-guidance",
+  "version": "0.6.1",
+  "description": "Claude Code plugin for worker routing, pull request reviews, read-before-edit reminders and adaptive tool guidance.",
+  "license": "MIT",
+  "type": "module",
+  "author": "Matt Culliton",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/matt82198/hook-guidance.git",
+    "directory": "plugins/hook-guidance"
+  },
+  "files": [
+    ".claude-plugin/plugin.json",
+    "hooks/hooks.json",
+    "hooks/register.js"
+  ],
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
+  }
+}

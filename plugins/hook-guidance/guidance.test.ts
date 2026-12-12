@@ -41,7 +41,7 @@ const normMockPath = (p: string) =>
     .replace(/\\/g, "/")
     .replace(/^[A-Za-z]:(?=\/(?:work|repo)(?:\/|$))/, "");
 
-test("CAPABILITIES exports frozen 0.5.0 capability tokens", () => {
+test("CAPABILITIES exports frozen 0.6.1 capability tokens", () => {
   const caps = CAPABILITIES;
   expect(Array.isArray(caps)).toBe(true);
   expect(Object.isFrozen(caps)).toBe(true);
@@ -52,6 +52,7 @@ test("CAPABILITIES exports frozen 0.5.0 capability tokens", () => {
     "grants-hard-stops",
     "worker-routing",
     "adaptive-learning",
+    "pr-review-guidance",
   ]);
   expect(DEFAULT_LEARNING_CONFIG).toEqual({
     mode: "auto",
@@ -61,6 +62,26 @@ test("CAPABILITIES exports frozen 0.5.0 capability tokens", () => {
     maxBytesPerTool: 350,
     ttlDays: 14,
   });
+});
+
+test("dispatch and shell tools share portable review guidance once, without changing placement", async ($, on) => {
+  on("tool.describe", (_, e) => ({ description: e.description, isDeferred: false }));
+  for (const tool of ["Agent", "Task", "Bash", "PowerShell", "Read", "SendMessage"]) {
+    const initial = await $.tool.describe({ tool, description: "Tool", provider: core });
+    const { description } = await $.tool.describe({ tool, description: initial.description, provider: core });
+    expect(description).toBe(initial.description);
+    if (tool === "Read" || tool === "SendMessage") {
+      expect(description).not.toContain("For every PR");
+      continue;
+    }
+    expect(initial.isDeferred).toBe(tool === "Agent" || tool === "Task");
+    expect(description).toMatch(/roster.*headless worker/);
+    expect(description).toContain("project ledger");
+    expect(description.match(/For every PR/g)).toHaveLength(1);
+    expect(description).toMatch(/in-context review.*blind review.*same commit/);
+    expect(description).toMatch(/Rank.*verifier.*evidence.*current head/);
+    expect(description).toContain("Repeat if the head changes");
+  }
 });
 
 test("deferred dispatch built-ins carry hints and request deferred ToolSearch placement", async ($, on) => {
