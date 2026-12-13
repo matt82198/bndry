@@ -623,9 +623,9 @@ function extractCommandStem(command) {
 
 export function extractFailureCandidate(obs) {
   if (!obs || !COMMAND_TOOLS.has(obs.tool) || !Number.isSafeInteger(obs.exitCode) || obs.exitCode < -1 || obs.exitCode > 255 || obs.exitCode === 0) return null;
-  const rawStem = typeof obs.commandStem === "string" ? obs.commandStem.trim() : "";
-  const commandStem = /^[A-Za-z0-9][A-Za-z0-9._-]{0,47}(?: [A-Za-z0-9][A-Za-z0-9._-]{0,31})?$/.test(rawStem) ? rawStem : extractCommandStem(obs.command);
-  if (!commandStem || SECRET_TOKEN_RE.test(commandStem)) return null;
+  const hasStem = obs.commandStem !== undefined, rawStem = typeof obs.commandStem === "string" ? obs.commandStem.trim() : "";
+  const commandStem = hasStem ? (/^[A-Za-z0-9][A-Za-z0-9._-]{0,47}(?: [A-Za-z0-9][A-Za-z0-9._-]{0,31})?$/.test(rawStem) ? rawStem : "") : extractCommandStem(obs.command);
+  if (!commandStem || (hasStem && obs.command !== undefined && extractCommandStem(obs.command) !== commandStem) || SECRET_TOKEN_RE.test(commandStem)) return null;
   const lines = String(obs.signature ?? obs.output ?? "").slice(0, 4096).split(/\r?\n/, 24);
   const first = lines.map((l) => l.trim()).find((l) => l && !/^(?:exit(?:ed with)?\s+code|exit_code)\s*[:=]?\s*-?\d+$/i.test(l)) ?? "";
   const signature = sanitizeRuleText(first);
@@ -636,8 +636,8 @@ export function pruneFailureCandidates(rawStore, config, nowMs = Date.now()) {
   if (rawStore !== undefined && rawStore !== null && (!isPlainObj(rawStore) || rawStore.version !== 1 || !Array.isArray(rawStore.entries) || Object.keys(rawStore).some((k) => k !== "version" && k !== "entries"))) return null;
   const cfg = normalizeLearningConfig(config), cutoff = nowMs - cfg.ttlDays * MS_PER_DAY, deduped = new Map();
   for (const item of rawStore ? rawStore.entries : []) {
-    const cand = extractFailureCandidate(item);
-    const lastSeen = Number.isFinite(Number(item?.lastSeen)) ? Number(item.lastSeen) : nowMs;
+    const cand = isPlainObj(item) ? extractFailureCandidate(item) : null, lastSeen = Number.isFinite(Number(item?.lastSeen)) ? Number(item.lastSeen) : nowMs;
+    if (!isPlainObj(item) || (item.key !== undefined && (!cand || typeof item.key !== "string" || item.key !== cand.key))) return null;
     if (!cand || lastSeen < cutoff) continue;
     const firstSeen = Number.isFinite(Number(item.firstSeen)) ? Number(item.firstSeen) : lastSeen;
     const count = toBoundInt(item.count, 1, 1, 1_000_000);
@@ -751,11 +751,12 @@ export function upsertFailureGuidanceCatalog(existingText, parsed, candidatesTex
         if (isPlainObj(cDoc) && FAILURE_CANDIDATES_KEY in cDoc) cDoc = typeof cDoc[FAILURE_CANDIDATES_KEY] === "string" ? JSON.parse(cDoc[FAILURE_CANDIDATES_KEY]) : cDoc[FAILURE_CANDIDATES_KEY];
       } catch { return { ok: false, exitCode: 2, error: "Candidates file is not valid JSON" }; }
       if (!isPlainObj(cDoc) || cDoc.version !== 1 || !Array.isArray(cDoc.entries) || Object.keys(cDoc).some((k) => k !== "version" && k !== "entries")) return { ok: false, exitCode: 2, error: "Invalid candidates file header" };
-      if (cDoc.entries.some((c) => !isPlainObj(c) || typeof c.key !== "string" || c.key !== extractFailureCandidate(c)?.key)) return { ok: false, exitCode: 2, error: "Malformed candidate entry or key mismatch" };
-      const hits = cDoc.entries.filter((c) => c.key === parsed.candidate || c.commandStem === parsed.candidate);
+      const cands = cDoc.entries.map((c) => isPlainObj(c) && typeof c.key === "string" && typeof c.commandStem === "string" && typeof c.signature === "string" ? (() => { const cand = extractFailureCandidate(c); return cand && cand.key === c.key && cand.commandStem === c.commandStem.trim() ? { rawSig: c.signature.trim(), cand } : null; })() : null);
+      if (cands.some((x) => !x)) return { ok: false, exitCode: 2, error: "Malformed candidate entry or key mismatch" };
+      const hits = cands.filter((x) => x.cand.key === parsed.candidate || x.cand.commandStem === parsed.candidate);
       if (hits.length !== 1) return { ok: false, exitCode: 2, error: hits.length ? "Ambiguous candidate stem; pass exact candidate key" : "Candidate not found" };
-      const rawSig = typeof hits[0].signature === "string" ? hits[0].signature.trim() : "", cand = extractFailureCandidate(hits[0]);
-      if (!cand || (hits[0].key === parsed.candidate && cand.key !== parsed.candidate) || !rawSig || SECRET_TOKEN_RE.test(rawSig) || (!parsed.substrings.length && (PLACEHOLDER_TOKEN_RE.test(rawSig) || PLACEHOLDER_TOKEN_RE.test(cand.signature)))) return { ok: false, exitCode: 2, error: "Candidate signature requires explicit --substring" };
+      const { rawSig, cand } = hits[0];
+      if (!rawSig || SECRET_TOKEN_RE.test(rawSig) || (!parsed.substrings.length && (PLACEHOLDER_TOKEN_RE.test(rawSig) || PLACEHOLDER_TOKEN_RE.test(cand.signature)))) return { ok: false, exitCode: 2, error: "Candidate signature requires explicit --substring" };
       draft = { id: parsed.id, passingShape: parsed.passingShape, where: { tools: [cand.tool], commandIncludes: cand.commandStem.split(" ").filter(Boolean), events: parsed.events.length ? parsed.events : ["tool.call", "tool.describe"] }, failureSignature: { exitCodes: [cand.exitCode], substrings: parsed.substrings.length ? parsed.substrings : [cand.signature] } };
     } else {
       draft = { id: parsed.id, passingShape: parsed.passingShape, where: { tools: parsed.tools.length ? parsed.tools : ["Bash", "PowerShell"], events: parsed.events.length ? parsed.events : ["tool.call", "tool.describe"], ...(parsed.commandIncludes.length ? { commandIncludes: parsed.commandIncludes } : {}), ...(parsed.commandGlob ? { commandGlob: parsed.commandGlob } : {}), ...(Object.keys(parsed.flagValues).length ? { flagValues: parsed.flagValues } : {}) }, failureSignature: { ...(parsed.exitCodes.length ? { exitCodes: parsed.exitCodes } : {}), ...(parsed.substrings.length ? { substrings: parsed.substrings } : {}) } };
