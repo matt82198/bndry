@@ -91,7 +91,7 @@ test("verdicts 6a01f5ea + 937a1711 + a7479ee5 + 06936aaf: all 23 P1s (+ P2s + ch
   expect(envLinkDeny.deny ?? envLinkDeny.result, "06936aaf:122 no narrow rule on protected symlink").not.toContain("Read(src/env-link.txt)");
   await call($, "Read", "r176", { file_path: "/repo/docs/secret.txt" }, "w-grep"); for (let i = 0; i < 33; i += 1) await call($, "Edit", `ovf${i}`, { file_path: `f${i}.ts` }, "w-ovf");
   await call($, "Glob", "r216", { pattern: "docs/*.txt" }, "w-glob"); await call($, "Glob", "r103", { pattern: "docs/**/*.txt" }, "w-rglob");
-  await call($, "Grep", "r32", { pattern: "x", path: "/" }, "w-root"); await call($, "Bash", "r190", { command: "cat /repo/docs/*.txt" }, "w-absglob");
+  await call($, "Grep", "r32", { pattern: "x", path: "/" }, "w-root"); await call($, "Bash", "r190", { command: "cat /repo/docs/*.txt" }, "w-absglob"); await call($, "Bash", "r193", { command: "cat ../../etc/*.conf" }, "w-trav");
   env.decision = "deny"; expect((await chk($, "Read", { file_path: "src/auth/login.ts" }, "w-chkdeny")).decision, "a7479ee5:208b deny").toBe("deny"); env.decision = "allow";
   type Row = { lbl: string; tool: string; inp: any; aid?: string; exp: "ask" | "deny" | "allow"; ceil?: any; cwd?: string; failCwd?: boolean; throwCheck?: boolean };
   const rows: Row[] = [
@@ -112,8 +112,9 @@ test("verdicts 6a01f5ea + 937a1711 + a7479ee5 + 06936aaf: all 23 P1s (+ P2s + ch
     { lbl: "a7479ee5:208b check-deny mem", tool: "Bash", inp: { command: "cat src/auth/login.ts" }, aid: "w-chkdeny", exp: "ask" }, { lbl: "06936aaf:32 root / deny", tool: "Read", inp: { file_path: "/repo/docs/secret.txt" }, aid: "w-root", exp: "ask" },
     { lbl: "06936aaf:51 bash ws", tool: "Bash", inp: { command: "cat 'src/auth/login.ts '" }, exp: "ask" }, { lbl: "06936aaf:51 read ws", tool: "Read", inp: { file_path: "src/auth/login.ts " }, exp: "ask" },
     { lbl: "06936aaf:190 abs glob", tool: "Read", inp: { file_path: "/repo/docs/secret.txt" }, aid: "w-absglob", exp: "ask" }, { lbl: "06936aaf:190 abs miss", tool: "Read", inp: { file_path: "/repo/src/auth/login.ts" }, aid: "w-absglob", exp: "allow" },
-    { lbl: "06936aaf:207 arr ceil", tool: "Edit", inp: { file_path: "src/auth/login.ts" }, aid: "w-arrc", ceil: ["allow"], exp: "deny" }, { lbl: "a7479ee5:204 failCwd", tool: "Edit", inp: { file_path: "src/auth/login.ts" }, failCwd: true, exp: "ask" },
-    { lbl: "937a1711:208 next throws", tool: "Edit", inp: { file_path: "src/auth/login.ts" }, aid: "w-throw", exp: "deny", throwCheck: true },
+    { lbl: "06936aaf:207 arr ceil", tool: "Edit", inp: { file_path: "src/auth/login.ts" }, aid: "w-arrc", ceil: ["allow"], exp: "deny" }, { lbl: "flash:166 env glob", tool: "Grep", inp: { pattern: "x", glob: "**/.env*" }, exp: "ask" },
+    { lbl: "flash:166 brace glob", tool: "Glob", inp: { pattern: "{.claude,.git}/**" }, exp: "ask" }, { lbl: "flash:193 trav ovf", tool: "Read", inp: { file_path: "/repo/src/auth/login.ts" }, aid: "w-trav", exp: "ask" },
+    { lbl: "a7479ee5:204 failCwd", tool: "Edit", inp: { file_path: "src/auth/login.ts" }, failCwd: true, exp: "ask" }, { lbl: "937a1711:208 next throws", tool: "Edit", inp: { file_path: "src/auth/login.ts" }, aid: "w-throw", exp: "deny", throwCheck: true },
   ];
   for (const r of rows) {
     env.cwd = r.cwd ?? "/repo"; env.failCwd = Boolean(r.failCwd); env.throwCheck = Boolean(r.throwCheck);

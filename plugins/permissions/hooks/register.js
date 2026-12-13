@@ -163,7 +163,7 @@ export async function evaluateAskGuard($, tool, args, scope, rawCwd = "") {
     return null;
   }
   if (tool === "Glob" || tool === "Grep") {
-    const pat = args.pattern, badPat = (s) => !s || /[\0\r\n]/.test(s) || UNSAFE_PATH_RE.test(s) || PROTECTED_COMPONENT_RE.test(s) || CREDENTIAL_RE.test(s);
+    const pat = args.pattern, badPat = (s) => !s || /[\0\r\n{}]/.test(s) || /\.env/i.test(s) || UNSAFE_PATH_RE.test(s) || PROTECTED_COMPONENT_RE.test(s) || CREDENTIAL_RE.test(s);
     if (typeof pat !== "string" || !pat.trim() || isProtectedSelf(realCwd)) return ask(askControl);
     if (tool === "Glob" && (args.glob !== undefined || badPat(pat.trim()))) return ask(askControl);
     if (tool === "Grep" && args.glob !== undefined && (typeof args.glob !== "string" || badPat(args.glob.trim()))) return ask(askControl);
@@ -190,7 +190,7 @@ async function recordDenial($, scope, tool, args, rawCwd) {
   }
   const targets = extractDenialTargets(tool, a), cats = classifyNeverAutoAllowAll(tool, a); let recorded = 0;
   for (const cand of targets) {
-    if (/[*?[\]]/.test(cand)) { const sub = staticGlobSubdir(cand), sr = realCwd && sub ? await resolveCheckedPath($, sub, realCwd) : null, dir = sub ? (sr?.exists && sr.kind === "dir" ? sr.path : "") : realCwd; if (!dir) scope.overflowed = true; else { rememberDenial(scope, { pathKey: canonKey(dir), base: "", blockRead: true }); recorded += 1; } continue; }
+    if (/[*?[\]{}]/.test(cand)) { if (/(?:^|[\\/])\.\.(?:$|[\\/])|[{}]|^~/.test(cand)) { scope.overflowed = true; continue; } const sub = staticGlobSubdir(cand), sr = realCwd && sub ? await resolveCheckedPath($, sub, realCwd) : null, dir = sub ? (sr?.exists && sr.kind === "dir" ? sr.path : "") : realCwd; if (!dir) scope.overflowed = true; else { rememberDenial(scope, { pathKey: canonKey(dir), base: "", blockRead: true }); recorded += 1; } continue; }
     const real = realCwd ? await resolveRealPath($, cand, realCwd) : ""; rememberDenial(scope, { pathKey: canonKey(real), base: basenameOf(real || cand), blockRead }); recorded += 1;
   }
   for (const cat of cats) scope.deniedCategories.add(cat);
