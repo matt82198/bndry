@@ -182,7 +182,7 @@ function rememberDenial(scope, entry) { const id = entry.pathKey || (entry.base 
 async function recordDenial($, scope, tool, args, rawCwd) {
   const a = isPlainObj(args) ? args : {}, realCwd = await resolveRealDir($, rawCwd), blockRead = READ_ONLY_TOOLS.has(tool) || tool === "Bash" || tool === "PowerShell";
   if (tool === "Glob" || tool === "Grep") {
-    if (tool === "Glob" && typeof a.pattern === "string" && UNSAFE_PATH_RE.test(a.pattern)) { scope.overflowed = true; return; }
+    if (tool === "Glob" && typeof a.pattern === "string" && (hasEdgeWs(a.pattern) || UNSAFE_PATH_RE.test(a.pattern) || /[{}]|^~/.test(a.pattern))) { scope.overflowed = true; return; }
     let root = typeof a.path === "string" && a.path.trim() && realCwd ? await resolveRealPath($, a.path, realCwd) : realCwd;
     if (tool === "Glob" && root && typeof a.pattern === "string") { const sub = staticGlobSubdir(a.pattern), sr = sub ? await resolveRealPath($, joinPath(root, sub), realCwd) : ""; if (sr) root = sr; }
     if (!root) scope.overflowed = true; else rememberDenial(scope, { pathKey: canonKey(root), base: "", blockRead: true });
