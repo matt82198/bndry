@@ -1,9 +1,16 @@
 {
   "name": "@matt82198/hook-guidance",
-  "version": "0.6.1",
+  "version": "0.7.0",
   "description": "Claude Code plugin for worker routing, pull request reviews, read-before-edit reminders and adaptive tool guidance.",
   "license": "MIT",
   "type": "module",
+  "exports": {
+    ".": "./hooks/register.js",
+    "./hooks/register.js": "./hooks/register.js"
+  },
+  "scripts": {
+    "intake": "node --input-type=module -e \"import fs from 'node:fs'; import path from 'node:path'; import { runIntakeCli } from './hooks/register.js'; process.exitCode = runIntakeCli(process.argv.slice(1), { cwd: process.env.INIT_CWD || process.cwd(), readFile: (p) => fs.existsSync(p) ? fs.readFileSync(p, 'utf8') : null, writeFile: (p, s) => { fs.mkdirSync(path.dirname(p), { recursive: true }); const t = p + '.' + process.pid + '.tmp'; try { fs.writeFileSync(t, s, 'utf8'); fs.renameSync(t, p); } catch (e) { try { fs.unlinkSync(t); } catch {} throw e; } }, stdout: (m) => process.stdout.write(m + '\\n'), stderr: (m) => process.stderr.write(m + '\\n') });\" --"
+  },
   "author": "Matt Culliton",
   "repository": {
     "type": "git",

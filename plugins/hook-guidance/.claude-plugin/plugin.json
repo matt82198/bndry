@@ -1,6 +1,6 @@
 {
   "name": "hook-guidance",
-  "version": "0.6.1",
+  "version": "0.7.0",
   "license": "MIT",
   "description": "Claude Code plugin for worker routing, pull request reviews, read-before-edit reminders and adaptive tool guidance.",
   "network": {

@@ -843,4 +843,94 @@ test("custom .claude/failure-guidance.json uses linear O(N) flagValues/glob matc
   expect(fallbackDesc.description).toContain("[acr-codex-review-model-id]");
 });
 
+test("unmatched nonzero command failures record bounded sanitized candidates without auto-promoting or duplicating matched/policy/off calls", async ($, on) => {
+  const fx = hookGuidance as Record<string, any>;
+  expect(fx.extractFailureCandidate({ tool: "Read", command: "git push", exitCode: 1, output: "fatal: boom error" })).toBeNull();
+  expect(fx.extractFailureCandidate({ tool: "Bash", command: "git push", exitCode: 0, output: "fatal: boom error" })).toBeNull();
+  const sanitized = fx.extractFailureCandidate({ tool: "Bash", command: "FOO=1 /usr/local/bin/gh pr --token ghp_1234567890abcdef", exitCode: 1, output: "Exit code 1\nfatal: auth token=ghp_1234567890abcdef failed for /Users/alice/repo/a.txt" });
+  expect([sanitized.commandStem, sanitized.signature.includes("ghp_"), sanitized.signature.includes("alice")]).toEqual(["gh pr", false, false]);
+
+  let capStore: any = { version: 1, entries: [] };
+  for (let i = 0; i < 36; i++) {
+    capStore = fx.recordFailureCandidateInStore(capStore, { tool: "Bash", command: `tool${i} sub`, exitCode: 2, output: `Command tool${i} failed with specific reason`, sessionId: `s${i % 10}`, nowMs: 1000 + i }, DEFAULT_LEARNING_CONFIG);
+  }
+  expect([capStore.entries.length, capStore.entries.some((e: any) => e.commandStem === "tool0 sub"), capStore.entries.some((e: any) => e.commandStem === "tool35 sub")]).toEqual([32, false, true]);
+
+  const storeMem = new Map<string, any>();
+  let envMode: string | undefined = "auto";
+  let reply: any = { isError: true, result: "Exit code 128\nfatal: The current branch feat/x has no upstream branch." };
+  on("session.start", () => ({ cwd: "/work/cand" }));
+  on("session.cwd" as any, () => ({ value: "/work/cand" }));
+  on("env.get" as any, () => ({ value: envMode }));
+  on("fs.stat" as any, () => ({ value: undefined }));
+  on("store.get" as any, (_, e: any) => ({ value: storeMem.get(e?.key) }));
+  on("store.set" as any, (_, e: any) => { storeMem.set(e.key, e.value); return { value: undefined }; });
+  on("tool.describe", (_, event) => ({ description: event.description, isDeferred: false }));
+  on("tool.call", () => reply);
+
+  await ($.tool as any).call({ tool: "Bash", tool_use_id: "u1", args: { command: "git push" } });
+  const cands = storeMem.get("failure-guidance-candidates");
+  expect([cands?.entries?.length, cands.entries[0].commandStem, cands.entries[0].exitCode]).toEqual([1, "git push", 128]);
+  expect((await $.tool.describe({ tool: "Bash", description: "Core Bash", provider: core })).description).not.toContain("has no upstream");
+
+  reply = { isError: true, result: "Exit code 2\nCodex rejected model gpt-6.3-astra for this ChatGPT account" };
+  await ($.tool as any).call({ tool: "Bash", tool_use_id: "u2", args: { command: "aesop-code-review pr-check --review-model codex" } });
+  reply = { isError: true, result: "PreToolUse:Bash hook error: Policy.\nHINT: Use wrapper script instead." };
+  await ($.tool as any).call({ tool: "Bash", tool_use_id: "u3", args: { command: "rm -rf build" } });
+  envMode = "off";
+  await ($.session as any).start({ source: "clear", cwd: "/work/cand" });
+  reply = { isError: true, result: "Exit code 3\nfatal: brand new unmatched failure while off" };
+  await ($.tool as any).call({ tool: "PowerShell", tool_use_id: "u4", args: { command: "cargo check" } });
+  expect(storeMem.get("failure-guidance-candidates").entries.length).toBe(1);
+});
+
+test("intake CLI promotes failed commands into .claude/failure-guidance.json and fails closed on bad inputs", async ($, on) => {
+  const fx = hookGuidance as Record<string, any>;
+  const files = new Map<string, string>(), out: string[] = [], err: string[] = [];
+  const io = { cwd: "/work/intake", readFile: (p: string) => files.get(normMockPath(p)) ?? null, writeFile: (p: string, s: string) => { files.set(normMockPath(p), s); }, stdout: (m: string) => out.push(m), stderr: (m: string) => err.push(m) };
+
+  expect(fx.runIntakeCli(["add", "--id", "git-push-upstream", "--tool", "Bash,PowerShell", "--command-include", "git", "--command-include", "push", "--exit-code", "128", "--substring", "has no upstream branch", "--passing-shape", "Set upstream on first push: git push -u origin HEAD"], io)).toBe(0);
+  files.set("/work/intake/.claude/failure-candidates.json", JSON.stringify({ version: 1, entries: [
+    { key: "k1", tool: "Bash", commandStem: "npm test", exitCode: 1, signature: "Missing script: test" },
+    { key: "k2", tool: "Bash", commandStem: "cat", exitCode: 1, signature: "Failed reading /Users/alice/private.txt in workspace" },
+    { key: "k3", tool: "Bash", commandStem: "dup cmd", exitCode: 1, signature: "First failure reason" },
+    { key: "k4", tool: "Bash", commandStem: "dup cmd", exitCode: 2, signature: "Second failure reason" },
+  ] }));
+  expect(fx.runIntakeCli(["promote", "--candidate", "npm test", "--id", "npm-test-script", "--passing-shape", "Check scripts first: npm run"], io)).toBe(0);
+  expect(fx.runIntakeCli(["promote", "--candidate", "k2", "--id", "cat-placeholder", "--passing-shape", "Verify target path exists first"], io)).toBe(2);
+  expect(fx.runIntakeCli(["promote", "--candidate", "dup cmd", "--id", "ambig", "--passing-shape", "Pass exact candidate key"], io)).toBe(2);
+  expect(fx.runIntakeCli(["disable", "--id", "acr-codex-review-model-id"], io)).toBe(0);
+  expect(fx.runIntakeCli(["list"], io)).toBe(0);
+  expect([out.join("\n").includes("git-push-upstream"), out.join("\n").includes("npm-test-script")]).toEqual([true, true]);
+
+  const snapAfterOk = files.get("/work/intake/.claude/failure-guidance.json")!;
+  for (const badArgs of [
+    ["add", "--id", "x", "--unknown-flag", "1"],
+    ["add", "--id", "--passing-shape", "missing id value"],
+    ["add", "--id", "a", "--id", "b", "--substring", "boom", "--passing-shape", "duplicate single flag"],
+    ["add", "--id", "bad-exit", "--exit-code", "2.5", "--substring", "boom", "--passing-shape", "valid passing shape text"],
+    ["add", "--id", "secret-shape", "--substring", "boom", "--passing-shape", "token ghp_1234567890abcdef"],
+  ]) {
+    expect(fx.runIntakeCli(badArgs, io)).toBe(2);
+  }
+  expect(fx.runIntakeCli(["disable", "--id", "npm-test-script"], { ...io, writeFile: () => { throw new Error("EACCES"); } })).toBe(2);
+  expect(files.get("/work/intake/.claude/failure-guidance.json")).toBe(snapAfterOk);
+
+  files.set("/work/intake/.claude/failure-guidance.json", "{corrupt");
+  expect(fx.runIntakeCli(["add", "--id", "safe-entry", "--substring", "boom", "--passing-shape", "Use safe fallback command"], io)).toBe(2);
+  expect(files.get("/work/intake/.claude/failure-guidance.json")).toBe("{corrupt");
+  files.set("/work/intake/.claude/failure-guidance.json", snapAfterOk);
+
+  on("session.cwd" as any, () => ({ value: "/work/intake" }));
+  on("fs.stat" as any, (_, e: any) => files.has(normMockPath(e.path)) ? { value: { kind: "file" } } : { value: undefined });
+  on("fs.read" as any, (_, e: any) => files.has(normMockPath(e.path)) ? { value: files.get(normMockPath(e.path)) } : { deny: "ENOENT" });
+  on("tool.describe", (_, event) => ({ description: event.description, isDeferred: false }));
+  on("tool.call", () => ({ isError: true, result: "Exit code 128\nfatal: The current branch feat/x has no upstream branch." }));
+
+  const desc = await $.tool.describe({ tool: "Bash", description: "Core Bash", provider: core });
+  expect([desc.description.includes("[git-push-upstream]"), desc.description.includes("[acr-codex-review-model-id]")]).toEqual([true, false]);
+  const res = await ($.tool as any).call({ tool: "Bash", tool_use_id: "gp1", args: { command: "git push" } });
+  expect(res.result).toContain("Failure guidance [git-push-upstream]: exit 128 matched");
+});
+
 export { DEFERRED_HINTS, EAGER_HINTS };
