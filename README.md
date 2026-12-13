@@ -1,16 +1,34 @@
-# Hook guidance for Claude Code
+# Hook guidance — Behavioral & Governance Control-Plane Marketplace for Claude Code
 
-Give Claude the relevant instructions as it discovers and uses tools. The marketplace offers two independent plugins. Install either or both.
+Zero-bloat policy distribution on tool discovery (`tool.describe`) paired with deterministic, stateful hook enforcement (`tool.call`) and fail-closed managed boundaries (`onFailure: "block"`, `allowManagedHooksOnly`). Three independent, zero-dependency plugins — install any combination.
 
 <picture>
   <source media="(max-width: 600px)" srcset="assets/read-example-small.svg">
   <img src="assets/read-example.svg" width="100%" alt="After cat config.toml returns port = 3000, hook-guidance reminds Claude to call Read on /app/config.toml before drafting Edit or Write.">
 </picture>
 
-| Plugin | Version | What it adds |
+| Plugin | Version | Control-Plane Role |
 |---|---:|---|
-| [hook-guidance](./plugins/hook-guidance/README.md) | `0.6.1` | Dispatch and review instructions, shell confirmation reminders, Read cues and optional learning from repeated policy denials. |
-| [maps](./plugins/maps/README.md) | `0.1.0` | Workspace map paths and section headings when Claude discovers Agent or Task. |
+| [hook-guidance](./plugins/hook-guidance/README.md) | `0.6.1` | JIT dispatch/review instructions, shell hard-stop reminders, unread Read cues, and bounded adaptive learning from repeated denials. |
+| [permissions](./plugins/permissions/README.md) | `0.1.0` | Stateful permission control plane: fail-closed `allow`/`ask`/`deny` guidance, pre-execution settings/hook tamper blocks, per-agent/session anti-workaround memory, and narrow allow-rule coaching. |
+| [maps](./plugins/maps/README.md) | `0.1.0` | Dynamic workspace map paths and `##` section headings injected only when Claude discovers `Agent` or `Task`. |
+
+## Two-Plane Control Architecture
+
+1. **JIT Policy Plane (`tool.describe`):** Injects behavioral and permission rules only on the exact tools that need them (keeping `Agent`/`Task` deferred and leaving unrelated tools untouched) — zero system-prompt bloat.
+2. **Stateful Enforcement Plane (`tool.call`):** Enforces deterministic pre-execution blocks (e.g., denying edits or shell writes to `.claude/settings*.json`, `managed-settings.json`, and `.claude/hooks/**`) and tracks per-agent/session denial memory to block shell-write workarounds and wrapped retries (`sh -c`, `eval`, `$()`).
+3. **Fail-Closed Managed Boundaries:** Pair marketplace plugins with managed Claude Code settings so hook failures block rather than fail open and user/project settings cannot override managed policy hooks:
+
+```json
+{
+  "allowManagedHooksOnly": true,
+  "hooks": {
+    "PreToolUse": [
+      { "matcher": "Bash|PowerShell|Edit|Write", "hooks": [{ "type": "command", "command": "your-policy-gate", "onFailure": "block" }] }
+    ]
+  }
+}
+```
 
 ## What's new in 0.6.1
 
@@ -34,13 +52,14 @@ claude plugin marketplace add matt82198/hook-guidance
 
 # 2. Install only the plugins you want
 claude plugin install hook-guidance@hook-guidance --scope user
+claude plugin install permissions@hook-guidance --scope user
 claude plugin install maps@hook-guidance --scope user
 
 # 3. Verify installed plugins
 claude plugin list
 ```
 
-For an existing installation, run `claude plugin update hook-guidance@hook-guidance --scope user`. Update the optional companion separately with `claude plugin update maps@hook-guidance --scope user`.
+For existing installations, update each plugin independently with `claude plugin update <plugin>@hook-guidance --scope user`.
 
 > [!IMPORTANT]
 > **Restart your running `claude` process after installing or updating.**
@@ -61,19 +80,18 @@ Use the marketplace for maps. The npm package does not register a marketplace or
 
 ## Customize & Validate
 
-Both plugins require zero build steps and no external runtime dependencies.
+All three plugins require zero build steps and no external runtime dependencies.
 
 - Configure [adaptive learning](./plugins/hook-guidance/README.md) in `.claude/hook-guidance.json` or set `HOOK_GUIDANCE_LEARN` to `auto`, `observe` or `off`.
+- Pair [`permissions`](./plugins/permissions/README.md) with `"allowManagedHooksOnly": true` and `"onFailure": "block"` for fail-closed governance.
 - Edit [`plugins/maps/hooks/register.js`](./plugins/maps/hooks/register.js) (or drop a `.claude/maps.json` `{ "maps": ["docs/API-MAP.md"] }` file into any repo) to customize discovered map files.
 
 Run these checks from the repository root.
 
 ```bash
-claude plugin validate plugins/hook-guidance
-claude plugin test plugins/hook-guidance
-
-claude plugin validate plugins/maps
-claude plugin test plugins/maps
+claude plugin validate plugins/hook-guidance && claude plugin test plugins/hook-guidance
+claude plugin validate plugins/permissions   && claude plugin test plugins/permissions
+claude plugin validate plugins/maps          && claude plugin test plugins/maps
 ```
 
 ---
@@ -93,24 +111,15 @@ The first npm version goes through npm staging and maintainer approval. For late
 ```text
 .
 ├── .claude-plugin/
-│   └── marketplace.json                   # Marketplace catalog (hook-guidance + maps)
+│   └── marketplace.json                   # Marketplace catalog (hook-guidance + permissions + maps)
 ├── assets/
 │   └── read-example*.svg                  # Bash result and Read reminder
 ├── docs/
 │   └── BENCHMARKS.md                      # Full A/B methodology & Slice 1–6 telemetry
 ├── plugins/
-│   ├── hook-guidance/
-│   │   ├── .claude-plugin/plugin.json     # Plugin manifest (v0.6.1, MIT)
-│   │   ├── hooks/hooks.json               # Native Mods module registration
-│   │   ├── hooks/register.js              # JIT hints, hard stops, unread cues, adaptive learning
-│   │   ├── guidance.test.ts               # Automated claude-code/testing suite
-│   │   └── README.md                      # Plugin reference
-│   └── maps/
-│       ├── .claude-plugin/plugin.json     # Plugin manifest (v0.1.0, MIT)
-│       ├── hooks/hooks.json               # Native Mods module registration
-│       ├── hooks/register.js              # Dynamic cwd map & heading discovery
-│       ├── maps.test.ts                   # Automated claude-code/testing suite
-│       └── README.md                      # Plugin reference
+│   ├── hook-guidance/                     # v0.6.1 — JIT hints, hard stops, Read cues, adaptive learning
+│   ├── permissions/                       # v0.1.0 — Stateful permission control plane & anti-workaround gate
+│   └── maps/                              # v0.1.0 — Dynamic cwd map & heading discovery
 ├── LICENSE                                # MIT License
 └── README.md                              # You are here
 ```
