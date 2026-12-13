@@ -1,10 +1,11 @@
-<p align="center">
-  <img src="assets/banner.svg" alt="hook-guidance banner" width="100%" />
-</p>
-
 # Hook guidance for Claude Code
 
 Give Claude the relevant instructions as it discovers and uses tools. The marketplace offers two independent plugins. Install either or both.
+
+<picture>
+  <source media="(max-width: 600px)" srcset="assets/read-example-small.svg">
+  <img src="assets/read-example.svg" width="100%" alt="After cat config.toml returns port = 3000, hook-guidance reminds Claude to call Read on /app/config.toml before drafting Edit or Write.">
+</picture>
 
 | Plugin | Version | What it adds |
 |---|---:|---|
@@ -94,7 +95,7 @@ The first npm version goes through npm staging and maintainer approval. For late
 ├── .claude-plugin/
 │   └── marketplace.json                   # Marketplace catalog (hook-guidance + maps)
 ├── assets/
-│   └── banner.svg                         # Hero banner
+│   └── read-example*.svg                  # Bash result and Read reminder
 ├── docs/
 │   └── BENCHMARKS.md                      # Full A/B methodology & Slice 1–6 telemetry
 ├── plugins/
