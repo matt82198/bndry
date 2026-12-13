@@ -509,6 +509,8 @@ test("adaptive learning enforces prompt-cache invariance and multi-session promo
   on("session.cwd" as any, () => ({ value: "/work/app" }));
   on("env.get" as any, (_, e: any) => ({ value: e?.name === "HOOK_GUIDANCE_LEARN" ? envMode : undefined }));
   on("store.get" as any, (_, e: any) => ({ value: storeMem.get(e?.key) }));
+  on("store.keys" as any, () => ({ value: [...storeMem.keys()] }));
+  on("store.delete" as any, (_, e: any) => ({ value: storeMem.delete(e.key) }));
   on("store.set" as any, (_, e: any) => {
     storeMem.set(e?.key, e?.value);
     return { value: undefined };
@@ -543,14 +545,13 @@ test("adaptive learning enforces prompt-cache invariance and multi-session promo
     bashS1.description,
   );
 
-  // Session 2: denial on Read promotes Read in store, but active Session 2 schemas must NOT change mid-session (even deferred Agent!)
+  // Session 2: denial on Bash meets minCount+minSessions and folds into live snapshot mid-session!
   await ($.session as any).start({ source: "startup", cwd: "/work/app" });
   const bashS2Before = await $.tool.describe({ tool: "Bash", description: "Core Bash", provider: core });
   expect(bashS2Before.description).not.toContain("Learned hook rules:");
   await ($.tool as any).call({ tool: "Bash", tool_use_id: "b3", args: { command: "bad3" } });
-  // Same-session schema remains strictly cached (no mid-session mutation)
   const bashS2After = await $.tool.describe({ tool: "Bash", description: "Core Bash", provider: core });
-  expect(bashS2After.description).toBe(bashS2Before.description);
+  expect(bashS2After.description).toContain("Learned hook rules: Use safe-cmd instead of raw Bash.");
   const agentS2 = await $.tool.describe({ tool: "Agent", description: "Core Agent", provider: core });
   expect(agentS2.description).not.toContain("Learned hook rules:");
 
@@ -1023,6 +1024,226 @@ test("incremental WAL rejects gaps and wrong predecessors before changing the in
   }
   fx.projectWal([first, second, third], idx);
   expect(state()).toEqual([3, third.entryHash, 3]);
+});
+
+test("mid-session WAL mirrors denials and matching retries and rejects corruption", async ($, on) => {
+  const { io, start, deny, description } = walPersistenceHarness($, on);
+  await start();
+  await deny("first");
+  await deny("second");
+  expect(await description()).toContain("Learned hook rules: Run lint before commit.");
+  io.hint = "";
+  await ($.tool as any).call({ tool: "Bash", args: { command: "pnpm lint && git commit" } });
+  const verified = hookGuidance.parseAndVerifyWal(io.file);
+  expect([verified.ok, io.file === io.mirror, verified.entries.map((e: any) => e.kind)]).toEqual([true, true, ["deny", "redenied", "rerouted_ok"]]);
+  io.file += '{"v":2,"seq":99,"corrupt":true}\\n';
+  await start();
+  expect(await description()).not.toContain("Learned hook rules:");
+});
+
+test("independent sessions serialize WAL appends and reject divergent persisted heads", async () => {
+  const fx = hookGuidance as Record<string, any>;
+  for (const fileBacked of [true, false]) {
+    let file: string | undefined;
+    const store = new Map<string, any>();
+    const key = "hook-guidance-wal", peer = key + "-writer-other";
+    async function open(sessionId: string) {
+      const handlers = captureHandlers();
+      const $ = {
+        session: { cwd: async () => fileBacked ? "/work/shared" : "" },
+        fs: {
+          stat: async (path: string) => path.endsWith(".jsonl") && file ? { kind: "file" } : undefined,
+          read: async () => file,
+          write: async (_: string, value: string) => { file = value; },
+        },
+        store: {
+          get: async (k: string) => store.get(k),
+          set: async (k: string, value: any) => { store.set(k, value); },
+          keys: async () => [...store.keys()],
+          delete: async (k: string) => store.delete(k),
+        },
+      };
+      await handlers.find(h => h.name === "session.start")!.fn($, { sessionId }, async () => ({}));
+      return () => handlers.find(h => h.name === "tool.call")!.fn($, { tool: "Bash" }, async () =>
+        ({ isError: true, result: "PreToolUse:Bash hook error: Policy.\nHINT: Run lint before commit." }));
+    }
+    const a = await open("a"), b = await open("b");
+    // Another runtime owns the log. Leave both copies and the peer's claim alone.
+    store.set(peer, true);
+    await a();
+    expect([file, [...store.keys()]]).toEqual([undefined, [peer]]);
+    store.delete(peer);
+    await Promise.all([a(), b()]);
+    await a();
+    expect([...store.keys()]).toEqual([key]);
+    const mirror = store.get(key);
+    const verified = fx.parseAndVerifyWal(mirror);
+    expect([verified.ok, verified.entries.map((e: any) => e.sessionId)]).toEqual([true, ["a", "b", "a"]]);
+    if (fileBacked) expect(file).toBe(mirror);
+    const fork = verified.entries.slice(0, 2);
+    fork.push(fx.createWalEntry(fork[1].entryHash, 3, { ...verified.entries[2], sessionId: "other" }));
+    const changed = fork.map((e: any) => JSON.stringify(e)).join("\n") + "\n";
+    store.set(key, changed);
+    if (fileBacked) file = changed;
+    await a();
+    expect([...store.entries()]).toEqual([[key, changed]]);
+    if (fileBacked) expect(file).toBe(changed);
+  }
+});
+
+function walPersistenceHarness($: any, on: any) {
+  const cwd = "/work/persist";
+  const config = JSON.stringify({ learning: { mode: "auto", minCount: 2, minSessions: 1 } });
+  const claims = new Set<string>();
+  const io = { config, hint: "Run lint before commit.", file: "", mirror: "", failFile: false, failStore: false, returnFalse: false, unreadable: false };
+  const read = (path: string) => {
+    const p = normMockPath(path);
+    if (p === cwd + "/.claude/hook-guidance.json") return io.config;
+    if (p === cwd + "/.claude/hook-guidance-wal.jsonl") return io.file || undefined;
+  };
+  on("session.start", () => ({ cwd }));
+  on("session.cwd", () => ({ value: cwd }));
+  on("fs.stat", (_: any, e: any) => ({ value: read(e.path) ? { kind: "file", size: read(e.path)!.length } : undefined }));
+  on("fs.read", (_: any, e: any) => io.unreadable && e.path.endsWith(".jsonl") ? { deny: "EACCES" } : { value: read(e.path) });
+  on("fs.write", (_: any, e: any) => {
+    if (io.returnFalse) return { value: false };
+    if (io.failFile) return { deny: "EACCES" };
+    io.file = String(e.content ?? e.text);
+    return { value: undefined };
+  });
+  on("store.get", (_: any, e: any) => ({ value: e.key === "hook-guidance-wal" ? io.mirror : undefined }));
+  on("store.keys", () => ({ value: [...claims] }));
+  on("store.delete", (_: any, e: any) => ({ value: claims.delete(e.key) }));
+  on("store.set", (_: any, e: any) => {
+    if (e.key.includes("-writer-")) { claims.add(e.key); return { value: true }; }
+    if (io.failStore) return { deny: "store full" };
+    if (e.key === "hook-guidance-wal") io.mirror = e.value;
+    return { value: undefined };
+  });
+  on("tool.describe", (_: any, e: any) => ({ description: e.description, isDeferred: false }));
+  on("tool.call", () => io.hint ? { isError: true, result: "PreToolUse:Bash hook error: Policy.\nHINT: " + io.hint } : { isError: false, result: "ok" });
+  return {
+    io,
+    start: () => $.session.start({ source: "startup", cwd }),
+    deny: (id: string) => $.tool.call({ tool: "Bash", tool_use_id: id, args: { command: "git commit" } }),
+    description: async () => (await $.tool.describe({ tool: "Bash", description: "Core Bash", provider: core })).description,
+  };
+}
+
+test("a failed existing WAL write leaves the mirror and live projection at the committed head", async ($, on) => {
+  const { io, start, deny, description } = walPersistenceHarness($, on);
+  await start();
+  await deny("first");
+  const committed = io.file;
+  expect(hookGuidance.parseAndVerifyWal(committed).cursor).toBe(1);
+  io.failFile = true;
+  await deny("failed");
+  expect([io.file === committed, io.mirror === committed, (await description()).includes("Learned hook rules:")]).toEqual([true, true, false]);
+  io.failFile = false;
+  io.returnFalse = true;
+  await deny("false");
+  expect(io.mirror).toBe(committed);
+  expect(await description()).not.toContain("Learned hook rules:");
+  io.returnFalse = false;
+  await deny("retry");
+  expect(hookGuidance.parseAndVerifyWal(io.file).cursor).toBe(2);
+  expect(io.mirror).toBe(io.file);
+  await start();
+  expect(await description()).toContain("Learned hook rules: Run lint before commit.");
+});
+
+test("an unreadable existing WAL cannot be replaced or masked by its mirror", async ($, on) => {
+  const { io, start, deny, description } = walPersistenceHarness($, on);
+  await start();
+  await deny("first");
+  await deny("second");
+  const committed = io.file;
+  io.unreadable = true;
+  await start();
+  expect(await description()).not.toContain("Learned hook rules:");
+  await deny("blocked");
+  expect([io.file, io.mirror]).toEqual([committed, committed]);
+});
+
+test("no WAL projection advances when both initial writes fail", async ($, on) => {
+  const { io, start, deny, description } = walPersistenceHarness($, on);
+  io.failStore = io.failFile = true;
+  await start();
+  await deny("first");
+  await deny("second");
+  expect(await description()).not.toContain("Learned hook rules:");
+  io.failStore = false;
+  await deny("retry");
+  expect(hookGuidance.parseAndVerifyWal(io.mirror).cursor).toBe(1);
+});
+
+test("WAL file must preserve the mirrored head before promotion or append", async ($, on) => {
+  const fx = hookGuidance as Record<string, any>;
+  const payload = { sessionId: "s", tool: "Bash", stem: "bash::lint", rule: "Run lint before commit." };
+  const denial = fx.createWalEntry(fx.WAL_GENESIS_HASH, 1, { ...payload, kind: "deny" });
+  const changed = fx.createWalEntry(denial.entryHash, 2, { ...payload, kind: "gate_changed", gateSha256: fx.sha256Hex("v2") });
+  const alternate = fx.createWalEntry(denial.entryHash, 2, { ...payload, kind: "redenied", rule: "Check lint before commit." });
+  const prefix = JSON.stringify(denial) + "\n";
+  const fork = prefix + JSON.stringify(alternate) + "\n";
+  const { io, start, deny, description } = walPersistenceHarness($, on);
+  io.config = JSON.stringify({ learning: { minCount: 1, minSessions: 1 } });
+  io.mirror = prefix;
+  io.file = fork;
+  const reload = async () => { await start(); return description(); };
+  expect(await reload()).toContain("Learned hook rules: Check lint before commit.");
+  const full = prefix + JSON.stringify(changed) + "\n";
+  io.mirror = full;
+  io.file = prefix;
+  expect(await reload()).not.toContain("Learned hook rules:");
+  await ($.tool as any).call({ tool: "Bash", tool_use_id: "rollback", args: { command: "git commit" } });
+  expect([io.file, io.mirror]).toEqual([prefix, full]);
+  io.file = fork;
+  expect(await reload()).not.toContain("Learned hook rules:");
+});
+
+test("snapshot rejection blocks WAL writes and promotion until a successful session start", async ($, on) => {
+  const fx = hookGuidance as Record<string, any>;
+  const first = fx.createWalEntry(fx.WAL_GENESIS_HASH, 1, { ts: Date.now(), kind: "deny", sessionId: "prior", tool: "Bash", stem: "bash::prior", rule: "Prior policy rule." });
+  const original = JSON.stringify(first) + "\n";
+  const { io, start, deny, description } = walPersistenceHarness($, on);
+  io.mirror = original;
+  io.config = JSON.stringify({ learning: { minCount: { toString: null } } });
+  await start();
+  for (const id of ["s1", "s2", "s3"]) await deny(id);
+  expect([io.file, io.mirror, (await description()).includes("Learned hook rules:")]).toEqual(["", original, false]);
+  io.config = JSON.stringify({ learning: { minCount: 1, minSessions: 1 } });
+  await start();
+  await deny("s4");
+  const verified = fx.parseAndVerifyWal(io.mirror);
+  expect([verified.ok, verified.entries.length, verified.entries[0].entryHash]).toEqual([true, 2, first.entryHash]);
+  expect(await description()).toContain("Run lint before commit.");
+});
+
+test("a successful Bash call resolves only a matching pending operation", async ($, on) => {
+  const fx = hookGuidance as Record<string, any>;
+  const { io, start } = walPersistenceHarness($, on);
+  await start();
+  const call = async (command: string, hint = "") => {
+    io.hint = hint;
+    await ($.tool as any).call({ tool: "Bash", args: { command } });
+  };
+  const entries = () => fx.parseAndVerifyWal(io.file).entries;
+  await call("git commit", "Run lint before commit.");
+  await call("git push", "Run tests before push.");
+  const before = entries();
+  expect(before.map((e: any) => e.kind)).toEqual(["deny", "deny"]);
+  await call("ls");
+  await call("echo 'git commit'");
+  await call("git status");
+  expect(entries().length).toBe(2);
+  await call("pnpm lint && git commit");
+  const after = entries();
+  expect(after.slice(2).map((e: any) => [e.kind, e.stem])).toEqual([["rerouted_ok", before[0].stem]]);
+  const index = fx.projectWal(after);
+  expect(index.rules.get(before[1].stem).lastSeen).toBe(before[1].ts);
+  await call("git push", "Run tests before push.");
+  await call("git push");
+  expect(entries().slice(3).map((e: any) => e.kind)).toEqual(["redenied", "rerouted_ok"]);
 });
 
 export { DEFERRED_HINTS, EAGER_HINTS };

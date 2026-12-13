@@ -48,6 +48,8 @@ const DEFERRED_TOOL_SET = new Set(["Agent", "Task", "SendMessage"]);
 const CUE_TOOLS = new Set(["Read", "Bash", "PowerShell", "Grep"]);
 const LEARNABLE_SET = new Set(LEARNABLE_TOOLS);
 const LEARN_STORE_KEY = "learned-hook-rules";
+const WAL_STORE_KEY = "hook-guidance-wal";
+const WAL_FILE_REL = ".claude/hook-guidance-wal.jsonl";
 export const WAL_GENESIS_HASH = "0".repeat(64);
 const WAL_KINDS = new Set(["deny", "rerouted_ok", "redenied", "gate_changed"]);
 const GATE_MARKER_RE = /\b(?:PreToolUse|PostToolUse|Stop|SubagentStop|SubagentHandback)(?::[A-Za-z0-9_.*-]+)?\s+hook\s+(?:error|blocked|denied|rejected)\b|\bpermissionDecision\s*[:=]\s*["']?deny["']?|\bHOOK_GATE_DENY\b|\[gate:[A-Za-z0-9._-]+\]/i;
@@ -1086,6 +1088,14 @@ async function safeRead($, target) {
   }
 }
 
+async function safeWrite($, target, content) {
+  try {
+    return (await $.fs.write(target, content)) !== false;
+  } catch {
+    return false;
+  }
+}
+
 async function safeEnvLearnMode($) {
   try {
     return await $.env.get("HOOK_GUIDANCE_LEARN");
@@ -1104,8 +1114,7 @@ async function safeStoreGet($, key) {
 
 async function safeStoreSet($, key, value) {
   try {
-    await $.store.set(key, value);
-    return true;
+    return (await $.store.set(key, value)) !== false;
   } catch {
     return false;
   }
@@ -1122,32 +1131,106 @@ async function readJsonFileIfSmall($, relPath, cwd, maxBytes = 65536) {
   try { return JSON.parse(raw); } catch { return undefined; }
 }
 
+function verifyWalSnapshot(fileRaw, mirrorRead) {
+  if (!mirrorRead.ok) return { ok: false, error: "wal_mirror_unavailable", entries: [] };
+  const mirrorRaw = mirrorRead.value;
+  const verified = parseAndVerifyWal(fileRaw ?? mirrorRaw);
+  if (!verified.ok || fileRaw === undefined || fileRaw === mirrorRaw) return verified;
+
+  // File writes precede mirror writes. A newer file must extend the mirrored chain.
+  const mirror = parseAndVerifyWal(mirrorRaw);
+  if (!mirror.ok) return mirror;
+  if (mirror.cursor > 0 && verified.entries[mirror.cursor - 1]?.entryHash !== mirror.headHash) {
+    return { ok: false, error: "wal_mirror_mismatch", entries: [] };
+  }
+  return verified;
+}
+
 async function loadLearningSnapshot($) {
   const envMode = await safeEnvLearnMode($);
   const cwd = await safeCwd($);
-  const [parsedFile, parsedFailures] = await Promise.all([
+  const walPath = cwd ? resolvePath(WAL_FILE_REL, cwd, isWinPath(cwd)) : "";
+  const [parsedFile, parsedFailures, walStat] = await Promise.all([
     readJsonFileIfSmall($, LEARN_CONFIG_REL, cwd, 0),
     readJsonFileIfSmall($, FAILURE_CONFIG_REL, cwd, 65536),
+    walPath ? $.fs.stat(walPath) : undefined,
   ]);
+  const walFileRaw = walStat?.kind === "file" ? await safeRead($, walPath) : undefined;
   const config = normalizeLearningConfig(parsedFile, envMode);
   const failureEntries = Object.freeze(normalizeFailureCatalog(parsedFailures));
+  const verified = walStat && (walStat.kind !== "file" || typeof walFileRaw !== "string")
+    ? { ok: false } : verifyWalSnapshot(walFileRaw, await safeStoreRead($, WAL_STORE_KEY));
+  const walIndex = verified.ok ? projectWal(verified.entries) : createWalIndex();
+  let legacyPromoted = {};
   let promotedByTool = {};
-  if (config.mode === "auto") {
-    const rawStore = await safeStoreGet($, LEARN_STORE_KEY);
-    promotedByTool = selectPromotedRules(rawStore, config, Date.now());
+  if (config.mode === "auto" && verified.ok) {
+    promotedByTool = selectPromotedFromWalIndex(walIndex, config, Date.now());
+    if (walIndex.rules.size === 0) {
+      legacyPromoted = selectPromotedRules(await safeStoreGet($, LEARN_STORE_KEY), config, Date.now());
+      promotedByTool = { ...legacyPromoted };
+    }
   }
-  return Object.freeze({ mode: config.mode, config, promotedByTool, failureEntries });
+  return { mode: config.mode, config, promotedByTool, legacyPromoted, failureEntries, walIndex, walCorrupt: !verified.ok, walPath };
 }
 
 async function safeStoreRead($, key) {
   try { return { ok: true, value: await $.store.get(key) }; } catch { return { ok: false, value: undefined }; }
 }
 
-async function persistDenial($, tool, rule, sessionId, config) {
-  const read = await safeStoreRead($, LEARN_STORE_KEY);
-  if (!read.ok) return;
-  const nextStore = recordDenialInStore(read.value, { tool, rule, sessionId, nowMs: Date.now() }, config);
-  await safeStoreSet($, LEARN_STORE_KEY, nextStore);
+// All registrations share the store mirror, even when their file paths differ.
+let walWrites = Promise.resolve();
+
+function appendWalAndProject($, snap, payloads) {
+  if (!snap || snap.walCorrupt || snap.mode === "off" || !payloads.length) return;
+  const write = walWrites.then(() => withWalWriter($, () => commitWalAppend($, snap, payloads)));
+  walWrites = write.catch(() => {});
+  return write;
+}
+
+// Separate runtimes cannot share the promise queue. Publish a unique claim
+// before listing writers, and hold it through both writes. Under contention
+// writers can abstain, but none may erase a peer's claim or steal a stale one.
+async function withWalWriter($, commit) {
+  const prefix = WAL_STORE_KEY + "-writer-";
+  const claim = prefix + createSessionToken();
+  if (!await safeStoreSet($, claim, true)) return;
+  try {
+    const keys = await $.store.keys();
+    if (!Array.isArray(keys) || !keys.includes(claim) || keys.some(k => k !== claim && k.startsWith(prefix))) return;
+    return await commit();
+  } finally {
+    await $.store.delete(claim);
+  }
+}
+
+async function commitWalAppend($, snap, payloads) {
+  // Re-read inside the queue. A valid fork or rollback must never replace this
+  // session's history, and only a verified extension can advance its cursor.
+  const stat = snap.walPath ? await $.fs.stat(snap.walPath) : undefined;
+  if (stat && stat.kind !== "file") return;
+  const raw = stat ? await $.fs.read(snap.walPath) : undefined;
+  if (stat && typeof raw !== "string") return;
+  const current = verifyWalSnapshot(raw, await safeStoreRead($, WAL_STORE_KEY));
+  const { cursor: seen, headHash: expected } = snap.walIndex;
+  if (!current.ok || (seen && current.entries[seen - 1]?.entryHash !== expected)) return;
+  let { headHash, cursor } = current;
+  const entries = payloads.map((payload) => {
+    const entry = createWalEntry(headHash, ++cursor, payload);
+    headHash = entry.entryHash;
+    return entry;
+  });
+  const lines = current.entries.concat(entries).map((entry) => JSON.stringify(entry));
+  const serialized = lines.join("\n") + "\n";
+  // Once a file exists it wins on reload. Never advance its mirror past a failed write.
+  const wroteFile = snap.walPath && await safeWrite($, snap.walPath, serialized);
+  if (!wroteFile && stat) return;
+  const wroteStore = await safeStoreSet($, WAL_STORE_KEY, serialized);
+  if (!wroteFile && !wroteStore) return;
+  projectWal(current.entries.slice(seen).concat(entries), snap.walIndex);
+  if (snap.mode === "auto") {
+    snap.promotedByTool = { ...(snap.legacyPromoted ?? {}), ...selectPromotedFromWalIndex(snap.walIndex, snap.config, Date.now()) };
+  }
+  return true;
 }
 
 async function persistFailureCandidate($, obs, sessionId, config) {
@@ -1167,12 +1250,15 @@ function ensureSnapshot($, state, force = false) {
       return snap;
     },
     () => {
-      const fallback = Object.freeze({
-        mode: DEFAULT_LEARNING_CONFIG.mode,
-        config: DEFAULT_LEARNING_CONFIG,
+      const fallback = {
+        mode: "off",
+        config: { ...DEFAULT_LEARNING_CONFIG, mode: "off" },
         promotedByTool: {},
         failureEntries: DEFAULT_NORMALIZED_FAILURES,
-      });
+        walIndex: createWalIndex(),
+        walCorrupt: true, // An uninitialized WAL must never seed a new chain.
+        walPath: "",
+      };
       state.activeSnapshot = fallback;
       if (state.snapshotPromise === pending) state.snapshotPromise = null;
       return fallback;
@@ -1180,6 +1266,23 @@ function ensureSnapshot($, state, force = false) {
   );
   state.snapshotPromise = pending;
   return pending;
+}
+
+// Keep argument fingerprints in the live snapshot only. Replayed denials have
+// no operation evidence, so a later success cannot resolve them by tool alone.
+function operationFingerprints(event, success = false) {
+  const fingerprint = (value) => sha256Hex(JSON.stringify([event.agentId ?? "", value]));
+  if (COMMAND_TOOLS.has(event?.tool)) {
+    const command = event.args?.command ?? event.command;
+    if (typeof command !== "string" || !command.trim()) return [];
+    const exact = command.trim();
+    // Accept a simple prerequisite followed by the exact retry. Do not match
+    // arbitrary substrings, quoted text, or short-circuited alternatives.
+    const retry = success ? exact.replace(/^[\w./: -]+&&[ \t]*/, "") : exact;
+    return retry && retry !== exact ? [fingerprint(exact), fingerprint(retry)] : [fingerprint(exact)];
+  }
+  if (!isPlainObj(event?.args) || !Object.keys(event.args).length) return [];
+  return [fingerprint(event.args)];
 }
 
 /** Register native Claude Code Mods handlers (`tool.describe`, `prompt.context`, `session.start`, `agent.spawn`, `tool.call`). */
@@ -1266,6 +1369,7 @@ export function register(on) {
     const answered = await next(event);
     if (!answered) return answered;
 
+    const sid = (typeof event?.sessionId === "string" && event.sessionId) || (typeof event?.session_id === "string" && event.session_id) || sessionToken;
     const obs = extractFailureObservation(event, answered);
     if (answered.deny !== undefined || answered.isError || obs) {
       let snap = null;
@@ -1274,10 +1378,19 @@ export function register(on) {
         denialRule = extractDenialRule(answered);
         if (denialRule) {
           snap = await ensureSnapshot($, learnState);
-          if (snap.mode !== "off") {
-            const sid = (typeof event?.sessionId === "string" && event.sessionId) || (typeof event?.session_id === "string" && event.session_id) || sessionToken;
-            storeChain = storeChain.then(() => persistDenial($, event?.tool, denialRule, sid, snap.config)).catch(() => {});
-            await storeChain;
+          if (snap.mode !== "off" && !snap.walCorrupt) {
+            const stem = canonicalizeDenialStem(event?.tool, denialRule);
+            if (stem) {
+              storeChain = storeChain.then(async () => {
+                const pending = snap.walIndex.activeBySessionTool.get(`${sid}::${event.tool}`);
+                const kind = pending?.has(stem) ? "redenied" : "deny";
+                const saved = await appendWalAndProject($, snap, [{ ts: Date.now(), kind, sessionId: sid, tool: event.tool, stem, rule: denialRule }]);
+                if (!saved) return;
+                snap.pendingOperations ??= new Map();
+                snap.pendingOperations.set(JSON.stringify([sid, event.tool, stem]), operationFingerprints(event)[0]);
+              }).catch(() => {});
+              await storeChain;
+            }
           }
         }
       }
@@ -1295,12 +1408,26 @@ export function register(on) {
             }
           }
         } else if (!denialRule && snap.mode !== "off" && extractFailureCandidate(obs)) {
-          const sid = (typeof event?.sessionId === "string" && event.sessionId) || (typeof event?.session_id === "string" && event.session_id) || sessionToken;
           storeChain = storeChain.then(() => persistFailureCandidate($, obs, sid, snap.config)).catch(() => {});
           await storeChain;
         }
       }
       return answered;
+    }
+
+    const activeSnap = learnState.activeSnapshot;
+    if (activeSnap && !activeSnap.walCorrupt && activeSnap.mode !== "off") {
+      storeChain = storeChain.then(async () => {
+        const pending = activeSnap.walIndex.activeBySessionTool.get(`${sid}::${event.tool}`);
+        if (!pending?.size || !activeSnap.pendingOperations?.size) return;
+        const fingerprints = operationFingerprints(event, true);
+        const key = (stem) => JSON.stringify([sid, event.tool, stem]);
+        const matched = [...pending].filter((stem) => fingerprints.includes(activeSnap.pendingOperations.get(key(stem))));
+        if (!matched.length) return;
+        const saved = await appendWalAndProject($, activeSnap, matched.map((stem) => ({ ts: Date.now(), kind: "rerouted_ok", sessionId: sid, tool: event.tool, stem, rule: "" })));
+        if (saved) for (const stem of matched) activeSnap.pendingOperations.delete(key(stem));
+      }).catch(() => {});
+      await storeChain;
     }
 
     if (!CUE_TOOLS.has(event?.tool)) return answered;
