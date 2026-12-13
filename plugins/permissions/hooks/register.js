@@ -163,10 +163,10 @@ export async function evaluateAskGuard($, tool, args, scope, rawCwd = "") {
     return null;
   }
   if (tool === "Glob" || tool === "Grep") {
-    const pat = args.pattern, badPat = (s) => !s || /[\0\r\n{}]/.test(s) || /\.env/i.test(s) || UNSAFE_PATH_RE.test(s) || PROTECTED_COMPONENT_RE.test(s) || CREDENTIAL_RE.test(s);
+    const pat = args.pattern, badPat = (s) => hasEdgeWs(s) || /[\0\r\n{}]/.test(s) || /\.env/i.test(s) || UNSAFE_PATH_RE.test(s) || PROTECTED_COMPONENT_RE.test(s) || CREDENTIAL_RE.test(s);
     if (typeof pat !== "string" || !pat.trim() || isProtectedSelf(realCwd)) return ask(askControl);
-    if (tool === "Glob" && (args.glob !== undefined || badPat(pat.trim()))) return ask(askControl);
-    if (tool === "Grep" && args.glob !== undefined && (typeof args.glob !== "string" || badPat(args.glob.trim()))) return ask(askControl);
+    if (tool === "Glob" && (args.glob !== undefined || badPat(pat))) return ask(askControl);
+    if (tool === "Grep" && args.glob !== undefined && (typeof args.glob !== "string" || badPat(args.glob))) return ask(askControl);
     let baseRoot = realCwd;
     if (args.path !== undefined) { if (typeof args.path !== "string" || !args.path.trim()) return ask(askControl); const r = await resolveCheckedPath($, args.path, realCwd), okKind = tool === "Grep" ? (r.kind === "dir" || r.kind === "file") : r.kind === "dir"; if (!r.path || !r.exists || !okKind || r.hitProtected) return ask(askControl); baseRoot = r.path; }
     if (tool === "Glob") { const sub = staticGlobSubdir(pat); if (sub) { const sr = await resolveCheckedPath($, joinPath(baseRoot, sub), realCwd); if (!sr.path || !sr.exists || sr.kind !== "dir" || sr.hitProtected) return ask(askControl); baseRoot = sr.path; } }

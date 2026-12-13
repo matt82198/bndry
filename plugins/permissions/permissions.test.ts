@@ -114,8 +114,8 @@ test("verdicts 6a01f5ea + 937a1711 + a7479ee5 + 06936aaf: all 23 P1s (+ P2s + ch
     { lbl: "06936aaf:190 abs glob", tool: "Read", inp: { file_path: "/repo/docs/secret.txt" }, aid: "w-absglob", exp: "ask" }, { lbl: "06936aaf:190 abs miss", tool: "Read", inp: { file_path: "/repo/src/auth/login.ts" }, aid: "w-absglob", exp: "allow" },
     { lbl: "06936aaf:207 arr ceil", tool: "Edit", inp: { file_path: "src/auth/login.ts" }, aid: "w-arrc", ceil: ["allow"], exp: "deny" }, { lbl: "flash:166 env glob", tool: "Grep", inp: { pattern: "x", glob: "**/.env*" }, exp: "ask" },
     { lbl: "flash:166 brace glob", tool: "Glob", inp: { pattern: "{.claude,.git}/**" }, exp: "ask" }, { lbl: "flash:193 trav ovf", tool: "Read", inp: { file_path: "/repo/src/auth/login.ts" }, aid: "w-trav", exp: "ask" },
-    { lbl: "flash:185 glob brace ovf", tool: "Read", inp: { file_path: "/repo/src/auth/login.ts" }, aid: "w-gbrace", exp: "ask" }, { lbl: "a7479ee5:204 failCwd", tool: "Edit", inp: { file_path: "src/auth/login.ts" }, failCwd: true, exp: "ask" },
-    { lbl: "937a1711:208 next throws", tool: "Edit", inp: { file_path: "src/auth/login.ts" }, aid: "w-throw", exp: "deny", throwCheck: true },
+    { lbl: "flash:185 glob brace ovf", tool: "Read", inp: { file_path: "/repo/src/auth/login.ts" }, aid: "w-gbrace", exp: "ask" }, { lbl: "flash:168 glob ws", tool: "Glob", inp: { pattern: " docs/*.txt" }, exp: "ask" },
+    { lbl: "a7479ee5:204 failCwd", tool: "Edit", inp: { file_path: "src/auth/login.ts" }, failCwd: true, exp: "ask" }, { lbl: "937a1711:208 next throws", tool: "Edit", inp: { file_path: "src/auth/login.ts" }, aid: "w-throw", exp: "deny", throwCheck: true },
   ];
   for (const r of rows) {
     env.cwd = r.cwd ?? "/repo"; env.failCwd = Boolean(r.failCwd); env.throwCheck = Boolean(r.throwCheck);
