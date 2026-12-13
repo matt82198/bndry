@@ -22,14 +22,14 @@ const SPEND_RE = /--confirm-spend|\b(?:aws\s+ec2\s+run-instances|gcloud\s+[^\n]*
 const DELETE_RE = /(?:^|[\s;|&(])(?:rm|unlink|rmdir|remove-item|del|erase|shred)\b|\bgit\s+(?:rm\b|push\b[^\n]*(?:--force|-f\b)|reset\s+--hard|clean\b[^\n]*-[^\n]*[fd]|branch\s+-D|stash\s+(?:drop|clear))\b|\bdrop\s+(?:table|database|schema)\b/i;
 const EXTERNAL_MSG_RE = /\b(?:sendmail|gh\s+(?:pr\s+merge|issue\s+comment|pr\s+comment))\b|\bcurl\b[^\n]*(?:slack|discord|webhook|mail)/i;
 
-const isPlainObj = (v) => Boolean(v && typeof v === "object" && !Array.isArray(v));
+const isPlainObj = (v) => Boolean(v && typeof v === "object" && !Array.isArray(v)), hasEdgeWs = (s) => typeof s !== "string" || !s || /^\s|\s$/.test(s), isTier = (v) => typeof v === "string" && Object.prototype.hasOwnProperty.call(RANK, v);
 const isAbsPath = (p) => /^([A-Za-z]:\/|\/)/.test(p), canonKey = (p) => (!p ? "" : /^[A-Za-z]:\//.test(p) ? p.toLowerCase() : p), escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-const trimPath = (p) => { const s = String(p ?? "").trim().replace(/\\/g, "/"); return /^([A-Za-z]:\/|\/)$/.test(s) ? s : s.replace(/\/+$/, ""); };
+const trimPath = (p) => { const s = String(p ?? "").replace(/\\/g, "/"); return /^([A-Za-z]:\/|\/)$/.test(s) ? s : s.replace(/\/+$/, ""); };
 const joinPath = (base, ...parts) => parts.reduce((acc, part) => (acc.endsWith("/") ? acc + part : `${acc}/${part}`), base);
 const parentOf = (p) => { const m = p.match(/^([A-Za-z]:\/|\/)(.*)$/); if (!m || !m[2]) return ""; const i = m[2].lastIndexOf("/"); return i < 0 ? m[1] : m[1] + m[2].slice(0, i); };
 const basenameOf = (raw) => { const s = String(raw ?? "").trim().replace(/\\/g, "/").replace(/\/+$/, ""); if (!s || s === "/" || /^[A-Za-z]:$/.test(s)) return ""; const b = s.slice(s.lastIndexOf("/") + 1); return !b || b === "." || b === ".." || /[*?[\]]/.test(b) ? "" : b.toLowerCase(); };
 const textMentionsBase = (text, base) => Boolean(base && new RegExp(`(?:^|[\\\\/\\s"'=:,])${escapeRe(base)}(?:$|[\\\\/\\s"'=:,])`, "i").test(text));
-const treesOverlap = (a, b) => Boolean(a && b && (a === b || a.startsWith(b + "/") || b.startsWith(a + "/")));
+const withSlash = (p) => (p.endsWith("/") ? p : `${p}/`), treesOverlap = (a, b) => Boolean(a && b && (a === b || a.startsWith(withSlash(b)) || b.startsWith(withSlash(a))));
 const isProtectedSeg = (s) => s === ".claude" || s === ".git" || s === ".ssh" || s === ".aws" || s === ".gnupg" || s === "hooks" || /^(?:managed-)?settings(?:\..+)?$/.test(s) || s === ".env" || s.startsWith(".env.") || /\.(?:pem|key|p12|pfx)$/.test(s) || s === "id_rsa" || s === "id_ed25519" || /^credentials?(?:\..+)?$/.test(s);
 const isProtectedSelf = (p) => { const low = trimPath(p).toLowerCase(); return !low || low === "/" || /^[a-z]:\/$/.test(low) || low.split("/").filter(Boolean).some(isProtectedSeg); };
 const isProtectedAncestor = (p, realCwd) => { const low = trimPath(p).toLowerCase(), cwdLow = trimPath(realCwd).toLowerCase(), base = cwdLow === "/" ? "" : cwdLow; return !low || low === "/" || /^[a-z]:\/$/.test(low) || [`${base}/.claude`, `${base}/.git`, `${base}/.git/hooks`].some((t) => low === t || t.startsWith(low + "/")); };
@@ -45,13 +45,16 @@ async function statReal($, p) {
     return "kind" in raw && "realPath" in raw ? { ok: true, stat: raw } : { ok: false, enoent: false };
   } catch (err) { return { ok: false, enoent: Boolean(err && typeof err === "object" && (err.code === "ENOENT" || /\bENOENT\b/.test(String(err.message ?? "")))) }; }
 }
-const validReal = (st, dirOnly = false) => { if (!st.ok) return false; const k = st.stat?.kind, r = typeof st.stat?.realPath === "string" ? trimPath(st.stat.realPath) : ""; return Boolean((dirOnly ? k === "dir" || k === "directory" : VALID_KINDS.has(k)) && r && isAbsPath(r) && !r.startsWith("//") && !/[\0\r\n*?[\]]/.test(r) && !r.split("/").some((s) => s === "." || s === "..")); };
-async function resolveRealDir($, rawCwd) { const text = typeof rawCwd === "string" ? trimPath(rawCwd) : ""; if (!text || /[\0\r\n*?[\]]/.test(text) || text.startsWith("~") || /^[A-Za-z]:(?![/])/.test(text) || /^\/\//.test(text) || !isAbsPath(text)) return ""; const st = await statReal($, text); return validReal(st, true) ? trimPath(st.stat.realPath) : ""; }
+const validReal = (st, dirOnly = false) => { if (!st.ok) return false; const k = st.stat?.kind, rawR = st.stat?.realPath; if (hasEdgeWs(rawR)) return false; const r = trimPath(rawR); return Boolean((dirOnly ? k === "dir" || k === "directory" : VALID_KINDS.has(k)) && r && isAbsPath(r) && !r.startsWith("//") && !/[\0\r\n*?[\]]/.test(r) && !r.split("/").some((s) => s === "." || s === ".." || s !== s.trim())); };
+async function resolveRealDir($, rawCwd) { if (hasEdgeWs(rawCwd)) return ""; const text = trimPath(rawCwd); if (!text || /[\0\r\n*?[\]]/.test(text) || text.startsWith("~") || /^[A-Za-z]:(?![/])/.test(text) || /^\/\//.test(text) || !isAbsPath(text) || text.split("/").some((s) => s !== s.trim())) return ""; const st = await statReal($, text); return validReal(st, true) ? trimPath(st.stat.realPath) : ""; }
 async function resolveCheckedPath($, rawPath, realCwd = "") {
-  const fail = { path: "", exists: false, kind: "", hitProtected: true, hitAncestor: true }, trimmed = typeof rawPath === "string" ? rawPath.trim() : "", text = trimmed.replace(/\\/g, "/");
-  if (!trimmed || /[\0\r\n*?[\]]/.test(trimmed) || trimmed.startsWith("~") || /^[A-Za-z]:(?![/])/.test(text) || /^\/\//.test(text)) return fail;
+  const fail = { path: "", exists: false, kind: "", hitProtected: true, hitAncestor: true };
+  if (hasEdgeWs(rawPath)) return fail;
+  const text = rawPath.replace(/\\/g, "/");
+  if (/[\0\r\n*?[\]]/.test(rawPath) || rawPath.startsWith("~") || /^[A-Za-z]:(?![/])/.test(text) || /^\/\//.test(text)) return fail;
   const abs = isAbsPath(text); if (!abs && !realCwd) return fail;
-  let cur = realCwd, segs = text.split("/"), exists = true, kind = "dir", hitProtected = PROTECTED_COMPONENT_RE.test(trimmed) || CREDENTIAL_RE.test(trimmed) || segs.some((s) => isProtectedSeg(s.toLowerCase()));
+  let cur = realCwd, segs = text.split("/"), exists = true, kind = "dir", hitProtected = PROTECTED_COMPONENT_RE.test(rawPath) || CREDENTIAL_RE.test(rawPath) || segs.some((s) => isProtectedSeg(s.toLowerCase()));
+  if (segs.some((s) => s !== s.trim())) return fail;
   if (abs) { const root = text.match(/^([A-Za-z]:\/|\/)/)[1], rSt = await statReal($, root); if (!validReal(rSt, true)) return fail; cur = trimPath(rSt.stat.realPath); segs = text.slice(root.length).split("/"); }
   const cleanSegs = segs.filter((s) => s && s !== "."), missing = [];
   for (let i = 0; i < cleanSegs.length; i += 1) {
@@ -67,7 +70,7 @@ async function resolveCheckedPath($, rawPath, realCwd = "") {
   return { path, exists, kind, hitProtected: hitProtected || isProtectedSelf(path), hitAncestor: Boolean(realCwd && isProtectedAncestor(path, realCwd)) };
 }
 export const resolveRealPath = async ($, rawPath, realCwd = "") => (await resolveCheckedPath($, rawPath, realCwd)).path;
-function staticGlobSubdir(raw) { const out = []; for (const s of String(raw ?? "").trim().replace(/\\/g, "/").split("/")) { if (!s || s === ".") continue; if (s === "..") return ""; if (/[*?[\]{}]/.test(s)) break; out.push(s); } return out.join("/"); }
+function staticGlobSubdir(raw) { if (hasEdgeWs(raw)) return ""; const norm = raw.replace(/\\/g, "/"), m = norm.match(/^([A-Za-z]:\/|\/)(.*)$/), root = m ? m[1] : "", out = []; for (const s of (m ? m[2] : norm).split("/")) { if (!s || s === ".") continue; if (s === "..") return ""; if (/[*?[\]{}]/.test(s)) break; out.push(s); } return root ? (out.length ? joinPath(root, ...out) : root) : out.join("/"); }
 function tokenizeUnambiguous(cmd) {
   if (typeof cmd !== "string" || !cmd.trim() || SHELL_META_RE.test(cmd)) return null;
   const tokens = [];
@@ -94,7 +97,7 @@ function extractDenialTargets(tool, args) {
   flush(); return out;
 }
 const fileMatchesDenied = (active, key, base) => active.some((d) => treesOverlap(key, d.pathKey) || (d.base && base === d.base));
-const normalizeSafeRuleRelPath = (raw) => { const norm = typeof raw === "string" ? raw.trim().replace(/\\/g, "/") : ""; return !norm || /[\0\r\n\s?*[\]"']/.test(norm) || UNSAFE_PATH_RE.test(norm) || norm.split("/").some((p) => !p || p === "." || p === ".." || isProtectedSeg(p.toLowerCase())) ? "" : norm; };
+const normalizeSafeRuleRelPath = (raw) => { if (hasEdgeWs(raw)) return ""; const norm = raw.replace(/\\/g, "/"); return /[\0\r\n\s?*[\]"']/.test(norm) || UNSAFE_PATH_RE.test(norm) || norm.split("/").some((p) => !p || p === "." || p === ".." || isProtectedSeg(p.toLowerCase())) ? "" : norm; };
 
 export function classifyNeverAutoAllowAll(tool, args) {
   const rawPath = typeof (args?.file_path ?? args?.path) === "string" ? String(args.file_path ?? args.path) : "", rawCmd = [args?.command, tool === "Agent" || tool === "Task" ? args?.prompt : ""].filter((v) => typeof v === "string" && v).join(" "), cmdText = normalizeCmdVerbs(rawCmd), credText = [rawCmd, rawPath, args?.glob, tool === "Glob" ? args?.pattern : ""].filter((v) => typeof v === "string" && v).join(" ");
@@ -125,14 +128,14 @@ export function suggestNarrowRule(tool, args) {
 }
 
 export const isPermissionDenial = (answered) => Boolean(answered && typeof answered === "object" && (answered.deny !== undefined || (answered.isError && typeof answered.result === "string" && DENIAL_RESULT_RE.test(answered.result))));
-export function formatDenialGuidance(event) {
+export function formatDenialGuidance(event, { suppressNarrow = false } = {}) {
   const tool = typeof event?.tool === "string" ? event.tool : "", args = getEventArgs(event) ?? {};
   const lead = "Permission guidance: do NOT work around this denial (no wrapper scripts, alternate tools, --no-verify, or editing .claude/settings*.json).";
   const rawTarget = args.command ?? args.file_path ?? args.path ?? args.prompt ?? args.description;
   if (typeof rawTarget !== "string" || !rawTarget.trim()) return `${lead} State the exact blocked tool action and target, and ask the user for explicit one-time confirmation before requesting any permission change.`;
   const blocked = classifyNeverAutoAllowAll(tool, args);
   if (blocked.length) return `${lead} This action falls under never-auto-allow (${blocked.join(", ")}); keep it out of allow rules and ask the user for explicit one-time confirmation stating the exact target and reason.`;
-  const narrow = suggestNarrowRule(tool, args);
+  const narrow = suppressNarrow ? null : suggestNarrowRule(tool, args);
   if (narrow) return `${lead} Ask the user in plain text with the blocked action, why it is needed, and request one-time approval or narrow allow rule \`${narrow}\` (avoid broad wildcards).`;
   if ((tool === "Bash" || tool === "PowerShell") && CHAIN_OR_WRAP_RE.test(String(args.command || ""))) return `${lead} Split chained/wrapped commands into a single direct command and ask the user for explicit one-time approval.`;
   return `${lead} Ask the user in plain text for explicit one-time approval of that exact action and target rather than adding a broad persistent rule.`;
@@ -172,8 +175,8 @@ export async function evaluateAskGuard($, tool, args, scope, rawCwd = "") {
   }
   return ask(askControl);
 }
-const safeCwd = async ($) => { try { const r = await $.session.cwd(); return (typeof r === "string" ? r : typeof r?.value === "string" ? r.value : "").trim(); } catch { return ""; } };
-const resolveLiveRawCwd = async ($, event) => (event?.cwd !== undefined ? (typeof event.cwd === "string" ? event.cwd.trim() : "") : await safeCwd($));
+const safeCwd = async ($) => { try { const r = await $.session.cwd(); return typeof r === "string" ? r : typeof r?.value === "string" ? r.value : ""; } catch { return ""; } };
+const resolveLiveRawCwd = async ($, event) => (event?.cwd !== undefined ? (typeof event.cwd === "string" ? event.cwd : "") : await safeCwd($));
 const failDeny = 'Permission check failed; denying fail-closed under onFailure: "block" and allowManagedHooksOnly.';
 function rememberDenial(scope, entry) { const id = entry.pathKey || (entry.base ? `base:${entry.base}` : ""); if (!id) { scope.overflowed = true; return; } const prev = scope.denied.get(id); if (!prev && scope.denied.size >= MAX_DENIED_PATHS) { scope.overflowed = true; return; } if (prev) scope.denied.delete(id); scope.denied.set(id, { pathKey: entry.pathKey || prev?.pathKey || "", base: entry.base || prev?.base || "", blockRead: Boolean(prev?.blockRead || entry.blockRead) }); }
 async function recordDenial($, scope, tool, args, rawCwd) {
@@ -187,7 +190,7 @@ async function recordDenial($, scope, tool, args, rawCwd) {
   }
   const targets = extractDenialTargets(tool, a), cats = classifyNeverAutoAllowAll(tool, a); let recorded = 0;
   for (const cand of targets) {
-    if (/[*?[\]]/.test(cand)) { const sub = staticGlobSubdir(cand), dir = realCwd ? (sub ? await resolveRealPath($, sub, realCwd) || realCwd : realCwd) : ""; if (!dir) scope.overflowed = true; else { rememberDenial(scope, { pathKey: canonKey(dir), base: "", blockRead: true }); recorded += 1; } continue; }
+    if (/[*?[\]]/.test(cand)) { const sub = staticGlobSubdir(cand), sr = realCwd && sub ? await resolveCheckedPath($, sub, realCwd) : null, dir = sub ? (sr?.exists && sr.kind === "dir" ? sr.path : "") : realCwd; if (!dir) scope.overflowed = true; else { rememberDenial(scope, { pathKey: canonKey(dir), base: "", blockRead: true }); recorded += 1; } continue; }
     const real = realCwd ? await resolveRealPath($, cand, realCwd) : ""; rememberDenial(scope, { pathKey: canonKey(real), base: basenameOf(real || cand), blockRead }); recorded += 1;
   }
   for (const cat of cats) scope.deniedCategories.add(cat);
@@ -203,8 +206,7 @@ export function register(on) {
     const scope = scopeFor(event?.agentId), args = getEventArgs(event), rawCwd = await resolveLiveRawCwd($, event);
     try {
       const local = await evaluateAskGuard($, event?.tool, args, scope, rawCwd), base = await next(event), ceil = event?.ceiling;
-      const validBase = isPlainObj(base) && Object.prototype.hasOwnProperty.call(RANK, base.decision);
-      const validCeil = ceil === undefined || Object.prototype.hasOwnProperty.call(RANK, ceil);
+      const validBase = isPlainObj(base) && isTier(base.decision), validCeil = ceil === undefined || isTier(ceil);
       if (!validBase || !validCeil) { await recordDenial($, scope, event?.tool, args, rawCwd); return { decision: "deny", reason: failDeny }; }
       const rank = Math.max(ceil ? RANK[ceil] : 0, RANK[base.decision], local ? RANK[local.decision] : 0);
       if (rank === 2) { await recordDenial($, scope, event?.tool, args, rawCwd); return base.decision === "deny" ? base : { decision: "deny", reason: local?.reason || base.reason || "Denied by policy ceiling." }; }
@@ -218,7 +220,8 @@ export function register(on) {
       if (!isPermissionDenial(answered)) return answered;
       const scope = scopeFor(event?.agentId), args = getEventArgs(event), rawCwd = await resolveLiveRawCwd($, event);
       await recordDenial($, scope, event?.tool, args, rawCwd);
-      const guidance = formatDenialGuidance(event);
+      const isFile = event?.tool === "Edit" || event?.tool === "Write" || event?.tool === "Read", rc = isFile ? await resolveRealDir($, rawCwd) : "", rawT = isFile ? (args?.file_path ?? args?.path) : "";
+      const res = rc && typeof rawT === "string" ? await resolveCheckedPath($, rawT, rc) : null, guidance = formatDenialGuidance(event, { suppressNarrow: Boolean(isFile && (!res?.path || res.hitProtected || res.hitAncestor)) });
       if (typeof answered.deny === "string") return answered.deny.includes("Permission guidance:") ? answered : { ...answered, deny: `${answered.deny}\n\n${guidance}` };
       if (typeof answered.result === "string") return answered.result.includes("Permission guidance:") ? answered : { ...answered, result: `${answered.result}\n\n${guidance}` };
       return answered;

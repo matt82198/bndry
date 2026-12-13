@@ -76,20 +76,24 @@ test("stateful memory isolates scopes, resets on session.start, handles cap, pre
   expect(handlers.some((h) => h.name === "tool.check")).toBe(true);
 });
 
-test("verdicts 6a01f5ea + 937a1711 + a7479ee5: all 19 P1s (+ P2 + deduped check-deny) fail closed under smaller design", async ($, on) => {
+test("verdicts 6a01f5ea + 937a1711 + a7479ee5 + 06936aaf: all 23 P1s (+ P2s + check-deny) fail closed", async ($, on) => {
   const env = setupEnv(on, { fileLinks: { "/repo/.git/hooks/pre-push": "/repo/src/auth/login.ts", "/repo/.claude/hooks/link.js": "/repo/src/auth/login.ts", "/repo/src/env-link.txt": "/repo/.env" }, rawStats: { "/repo/src/nokind.ts": { realPath: "/repo/src/nokind.ts" }, "/repo/src/sock.ts": { kind: "socket", realPath: "/repo/src/sock.ts" }, "/repo/src/rel.ts": { kind: "file", realPath: "src/rel.ts" }, "/repo/src/val-null.ts": null } });
-  const bareNullGuard = await evaluateAskGuard({ fs: { stat: async ({ path }: any) => (path.endsWith("bare-null.ts") ? null : { value: { kind: "dir", realPath: path } }) } }, "Write", { file_path: "src/bare-null.ts" }, { denied: new Map(), deniedCategories: new Set(), overflowed: false }, "/repo");
-  expect(bareNullGuard?.decision, "a7479ee5:33 bare null").toBe("ask");
+  const nullCalls: string[] = [];
+  const bareNullGuard = await evaluateAskGuard({ fs: { stat: async (p: string) => { nullCalls.push(p); return p.endsWith("bare-null.ts") ? null : { value: { kind: "dir", realPath: p } }; } } }, "Write", { file_path: "src/bare-null.ts" }, { denied: new Map(), deniedCategories: new Set(), overflowed: false }, "/repo");
+  expect(bareNullGuard?.decision, "a7479ee5:33 bare null").toBe("ask"); expect(nullCalls.some((p) => p.endsWith("bare-null.ts")), "06936aaf:81 bare-null reached").toBe(true);
   on("tool.call", () => ({ deny: "Permission denied" }));
   expect(classifyNeverAutoAllow("Bash", { command: "rm report.txt" }), "6a01f5ea:62 rm").toBe("deletes"); expect(suggestNarrowRule("Bash", { command: "rm report.txt" }), "6a01f5ea:62 rm rule").toBeNull();
   expect(classifyNeverAutoAllow("PowerShell", { command: "Remove-Item report.txt" }), "6a01f5ea:62 ps").toBe("deletes"); expect(suggestNarrowRule("PowerShell", { command: "Remove-Item report.txt" }), "6a01f5ea:62 ps rule").toBeNull();
   expect(suggestNarrowRule("Bash", { command: "git push --dry-run" }), "6a01f5ea:98").toBeNull(); expect(suggestNarrowRule("Edit", { file_path: ".claude/CLAUDE.md" }), "6a01f5ea:107").toBeNull();
   expect(formatDenialGuidance({ tool: "Bash", args: {} }), "6a01f5ea:131").toContain("exact blocked tool action and target"); expect(classifyNeverAutoAllow("Bash", { command: "/bin/rm src/auth/login.ts" }), "a7479ee5:173 cls").toBe("deletes");
   await ($.session as any).start({ source: "startup", cwd: "/repo" });
+  const envLinkDeny = await call($, "Read", "r122", { file_path: "src/env-link.txt" }, "w-envlink");
+  expect(envLinkDeny.deny ?? envLinkDeny.result, "06936aaf:122 no narrow rule on protected symlink").not.toContain("Read(src/env-link.txt)");
   await call($, "Read", "r176", { file_path: "/repo/docs/secret.txt" }, "w-grep"); for (let i = 0; i < 33; i += 1) await call($, "Edit", `ovf${i}`, { file_path: `f${i}.ts` }, "w-ovf");
   await call($, "Glob", "r216", { pattern: "docs/*.txt" }, "w-glob"); await call($, "Glob", "r103", { pattern: "docs/**/*.txt" }, "w-rglob");
+  await call($, "Grep", "r32", { pattern: "x", path: "/" }, "w-root"); await call($, "Bash", "r190", { command: "cat /repo/docs/*.txt" }, "w-absglob");
   env.decision = "deny"; expect((await chk($, "Read", { file_path: "src/auth/login.ts" }, "w-chkdeny")).decision, "a7479ee5:208b deny").toBe("deny"); env.decision = "allow";
-  type Row = { lbl: string; tool: string; inp: any; aid?: string; exp: "ask" | "deny" | "allow"; ceil?: string; cwd?: string; failCwd?: boolean; throwCheck?: boolean };
+  type Row = { lbl: string; tool: string; inp: any; aid?: string; exp: "ask" | "deny" | "allow"; ceil?: any; cwd?: string; failCwd?: boolean; throwCheck?: boolean };
   const rows: Row[] = [
     { lbl: "937a1711:33 mv .git", tool: "Bash", inp: { command: "mv .git .git.bak" }, exp: "ask" }, { lbl: "937a1711:33 rm .git", tool: "Bash", inp: { command: "rm -rf .git" }, exp: "ask" },
     { lbl: "937a1711:35 nokind", tool: "Edit", inp: { file_path: "src/nokind.ts" }, exp: "ask" }, { lbl: "937a1711:35 sock", tool: "Read", inp: { file_path: "src/sock.ts" }, exp: "ask" },
@@ -105,7 +109,10 @@ test("verdicts 6a01f5ea + 937a1711 + a7479ee5: all 19 P1s (+ P2 + deduped check-
     { lbl: "a7479ee5:173 /bin/rm", tool: "Bash", inp: { command: "/bin/rm src/auth/login.ts" }, exp: "ask" }, { lbl: "a7479ee5:177 Glob .claude", tool: "Glob", inp: { pattern: "*.json" }, cwd: "/repo/.claude", exp: "ask" },
     { lbl: "a7479ee5:177 Grep .git", tool: "Grep", inp: { pattern: "x" }, cwd: "/repo/.git", exp: "ask" }, { lbl: "a7479ee5:181 Grep denied root", tool: "Grep", inp: { pattern: "x" }, aid: "w-glob", exp: "ask" },
     { lbl: "a7479ee5:208a ceil ask", tool: "Edit", inp: { file_path: "src/auth/login.ts" }, ceil: "ask", exp: "ask" }, { lbl: "a7479ee5:208a ceil deny", tool: "Edit", inp: { file_path: "src/auth/login.ts" }, aid: "w-cdeny", ceil: "deny", exp: "deny" },
-    { lbl: "a7479ee5:208b check-deny mem", tool: "Bash", inp: { command: "cat src/auth/login.ts" }, aid: "w-chkdeny", exp: "ask" }, { lbl: "a7479ee5:204 failCwd", tool: "Edit", inp: { file_path: "src/auth/login.ts" }, failCwd: true, exp: "ask" },
+    { lbl: "a7479ee5:208b check-deny mem", tool: "Bash", inp: { command: "cat src/auth/login.ts" }, aid: "w-chkdeny", exp: "ask" }, { lbl: "06936aaf:32 root / deny", tool: "Read", inp: { file_path: "/repo/docs/secret.txt" }, aid: "w-root", exp: "ask" },
+    { lbl: "06936aaf:51 bash ws", tool: "Bash", inp: { command: "cat 'src/auth/login.ts '" }, exp: "ask" }, { lbl: "06936aaf:51 read ws", tool: "Read", inp: { file_path: "src/auth/login.ts " }, exp: "ask" },
+    { lbl: "06936aaf:190 abs glob", tool: "Read", inp: { file_path: "/repo/docs/secret.txt" }, aid: "w-absglob", exp: "ask" }, { lbl: "06936aaf:190 abs miss", tool: "Read", inp: { file_path: "/repo/src/auth/login.ts" }, aid: "w-absglob", exp: "allow" },
+    { lbl: "06936aaf:207 arr ceil", tool: "Edit", inp: { file_path: "src/auth/login.ts" }, aid: "w-arrc", ceil: ["allow"], exp: "deny" }, { lbl: "a7479ee5:204 failCwd", tool: "Edit", inp: { file_path: "src/auth/login.ts" }, failCwd: true, exp: "ask" },
     { lbl: "937a1711:208 next throws", tool: "Edit", inp: { file_path: "src/auth/login.ts" }, aid: "w-throw", exp: "deny", throwCheck: true },
   ];
   for (const r of rows) {
