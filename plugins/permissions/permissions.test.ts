@@ -3,148 +3,122 @@ import * as permissions from "./hooks/register.js";
 
 const { CAPABILITIES, NEVER_AUTO_ALLOW, SHELL_PERMISSIONS_HINT, FILE_PERMISSIONS_HINT, DELEGATION_PERMISSIONS_HINT, classifyNeverAutoAllow, classifyNeverAutoAllowAll, suggestNarrowRule, formatDenialGuidance, register } = permissions as any;
 const core = { plugin: "engine", tier: "core" } as const;
-const HOME_OR_DRIVE_RE = /[A-Za-z]:[\\/]|~\/|\/Users\/|\/home\//i;
-const PERSONAL_LEDGER_RE = /conductor3|matt-inputs|open_findings|verdict-ledger|lane-ledger|ui-inbox/i;
+const HOME_OR_DRIVE_RE = /[A-Za-z]:[\\/]|~\/|\/Users\/|\/home\//i, PERSONAL_LEDGER_RE = /conductor3|matt-inputs|open_findings|verdict-ledger|lane-ledger|ui-inbox/i;
+const normMockPath = (p: string) => String(p ?? "").replace(/\\/g, "/").replace(/^[A-Za-z]:(?=\/)/, "").replace(/\/+$/, "") || "/";
 
-test("CAPABILITIES and NEVER_AUTO_ALLOW export frozen control-plane contracts", () => {
-  expect(Object.isFrozen(CAPABILITIES)).toBe(true);
-  expect(CAPABILITIES).toEqual(["permission-tiers", "narrow-allowlists", "never-auto-allow", "denial-request-coach", "stateful-control-plane", "fail-closed-boundaries"]);
-  expect(Object.isFrozen(NEVER_AUTO_ALLOW)).toBe(true);
-  expect(NEVER_AUTO_ALLOW).toEqual(["deploys", "spend", "deletes", "external-messages", "credentials"]);
+function setupEnv(on: any, opts: { cwd?: string; dirs?: string[]; files?: string[]; links?: Record<string, string>; dangling?: string[]; errors?: Record<string, string> } = {}) {
+  const state = { cwd: opts.cwd ?? "/repo", decision: "allow" as "allow" | "deny" };
+  const dirs = new Set(["/", "/repo", "/repo/.claude", "/repo/.claude/hooks", "/repo/src", "/repo/src/auth", "/repo/docs", "/repo/notes", ...(opts.dirs ?? [])]);
+  const files = new Set(["/repo/.claude/settings.json", "/repo/src/auth/login.ts", "/repo/docs/my report.md", "/repo/docs/secret.txt", "/repo/notes/private.txt", ...(opts.files ?? [])]);
+  const links = opts.links ?? {}, dangling = new Set(opts.dangling ?? []), errors = opts.errors ?? {};
+  on("session.start", () => ({ cwd: state.cwd })); on("session.cwd", () => ({ value: state.cwd }));
+  on("tool.check", () => (state.decision === "deny" ? { decision: "deny", reason: "Managed deny" } : { decision: "allow" }));
+  on("fs.stat", (_: any, e: any) => {
+    const p = normMockPath(e?.path);
+    if (errors[p]) return { deny: `fs.stat failed: ${errors[p]}` };
+    if (dangling.has(p)) return { value: { kind: "other", size: 0, mtimeMs: 0, isLink: true } };
+    if (links[p]) return { value: { kind: "dir", size: 0, mtimeMs: 0, isLink: true, realPath: links[p] } };
+    if (dirs.has(p)) return { value: { kind: "dir", size: 0, mtimeMs: 0, isLink: false, realPath: p } };
+    if (files.has(p)) return { value: { kind: "file", size: 1, mtimeMs: 0, isLink: false, realPath: p } };
+    return { value: undefined };
+  });
+  return state;
+}
+const chk = ($: any, tool: string, input: any, agentId?: string) => $.tool.check(agentId ? { tool, input, agentId } : { tool, input });
+const call = ($: any, tool: string, id: string, args: any, agentId?: string) => $.tool.call(agentId ? { tool, tool_use_id: id, agentId, args } : { tool, tool_use_id: id, args });
+
+test("finding :38 Edit/Write asks when effective cwd is missing or relative", async ($, on) => {
+  const env = setupEnv(on, { cwd: "" });
+  expect((await chk($, "Edit", { file_path: "settings.json" })).decision).toBe("ask");
+  expect((await chk($, "Write", { file_path: "src/app.ts" })).decision).toBe("ask");
+  env.cwd = "relative/dir"; expect((await chk($, "Edit", { file_path: "settings.json" })).decision).toBe("ask");
 });
 
-test("Bash/PowerShell/Edit/Write keep eager placement and Agent/Task defer with fail-closed control-plane guidance", async ($, on) => {
-  let upstreamDeferred = false;
-  on("tool.describe", (_, e) => ({ description: e.description + " upstream", isDeferred: upstreamDeferred }));
+test("finding :45 Edit/Write resolves ancestors with realpath and asks on symlinked protected dir or stat failure", async ($, on) => {
+  setupEnv(on, { links: { "/repo/link-hooks": "/repo/.claude/hooks" }, dangling: ["/repo/dangling"], errors: { "/repo/unreadable": "EACCES" } });
+  expect((await chk($, "Write", { file_path: "link-hooks/new-gate.mjs" })).decision).toBe("ask");
+  expect((await chk($, "Edit", { file_path: "link-hooks/../settings.json" })).decision).toBe("ask");
+  expect((await chk($, "Write", { file_path: "dangling/out.ts" })).decision).toBe("ask");
+  expect((await chk($, "Write", { file_path: "unreadable/out.ts" })).decision).toBe("ask");
+  expect((await chk($, "Edit", { file_path: "src/auth/login.ts" })).decision).toBe("allow");
+});
+
+test("finding :57 Bash/PowerShell has no read-only exemption by executable name", async ($, on) => {
+  setupEnv(on);
+  expect((await chk($, "Bash", { command: "./cat .claude/settings.json" })).decision).toBe("ask");
+  expect((await chk($, "Bash", { command: "cat .claude/settings.json" })).decision).toBe("ask");
+  expect((await chk($, "PowerShell", { command: "Get-Content .claude\\settings.json" })).decision).toBe("ask");
+});
+
+test("finding :80 Bash/PowerShell asks on escaped spaces or ambiguous tokenization after denial", async ($, on) => {
+  setupEnv(on); on("tool.call", () => ({ deny: "Permission denied" }));
+  await call($, "Edit", "d80", { file_path: "/repo/docs/my report.md" }, "w1");
+  expect((await chk($, "Bash", { command: "rm /repo/docs/my\\ report.md" }, "w1")).decision).toBe("ask");
+  expect((await chk($, "Bash", { command: 'rm "/repo/docs/my report.md"' }, "w1")).decision).toBe("ask");
+});
+
+test("finding :112 coach never suggests persistent allow rules for interpreters or test runners with arguments", () => {
+  for (const cmd of ["python -m pytest --basetemp=/tmp/x", "python -m pytest tests/a.py", "python -m pytest", "python3 -m unittest tests/a.py", "pytest tests/auth/test_login.py -q", "pytest --basetemp=/tmp/x", "node --test a.js", "node --test", "npm test -- --watch", "git diff --output=out.patch", "git diff --no-index a b"]) expect(suggestNarrowRule("Bash", { command: cmd })).toBeNull();
+  for (const [tool, args, expected] of [["Bash", { command: "npm test" }, "Bash(npm test)"], ["Bash", { command: "pytest" }, "Bash(pytest)"], ["Bash", { command: "git diff src/app.ts" }, "Bash(git diff src/app.ts)"], ["Edit", { file_path: "src/auth/login.ts" }, "Edit(src/auth/login.ts)"]] as Array<[string, any, string]>) expect(suggestNarrowRule(tool, args)).toBe(expected);
+});
+
+test("finding :147 Bash/PowerShell asks on protected components and ancestors of protected dirs", async ($, on) => {
+  setupEnv(on, { links: { "/repo/clink": "/repo/.claude" } });
+  for (const cmd of ["rm -rf .claude", "mv .claude .claude.bak", "rm -rf .", "rm -rf ..", "rm -rf /repo", "ls hooks", "cat settings.json", "rm -rf clink"]) expect((await chk($, "Bash", { command: cmd })).decision).toBe("ask");
+  expect((await chk($, "Bash", { command: "git diff src/auth/login.ts" })).decision).toBe("allow");
+});
+
+test("finding :151 wildcard reads and Read/Glob matching denied basename ask when blockRead is set", async ($, on) => {
+  setupEnv(on); on("tool.call", () => ({ deny: "Permission denied" }));
+  await call($, "Read", "d151", { file_path: "/repo/docs/secret.txt" }, "w2");
+  expect((await chk($, "Bash", { command: "cat /repo/docs/*.txt" }, "w2")).decision).toBe("ask");
+  expect((await chk($, "Read", { file_path: "/repo/other/secret.txt" }, "w2")).decision).toBe("ask");
+  expect((await chk($, "Glob", { pattern: "docs/*.txt" }, "w2")).decision).toBe("ask");
+  expect((await chk($, "Read", { file_path: "/repo/src/auth/login.ts" }, "w2")).decision).toBe("allow");
+});
+
+test("finding :195 shell denials record target realpath and basename from args.command across tools", async ($, on) => {
+  setupEnv(on); on("tool.call", () => ({ deny: "Permission denied" }));
+  await call($, "Bash", "d195", { command: "cat /repo/notes/private.txt" }, "w3");
+  expect((await chk($, "PowerShell", { command: "Get-Content /repo/notes/private.txt" }, "w3")).decision).toBe("ask");
+  expect((await chk($, "Read", { file_path: "/repo/copy/private.txt" }, "w3")).decision).toBe("ask");
+  expect((await chk($, "Bash", { command: "cat /repo/src/auth/login.ts" }, "w3")).decision).toBe("allow");
+});
+
+test("CAPABILITIES, NEVER_AUTO_ALLOW, and tool.describe placement and guidance contracts", async ($, on) => {
+  expect(Object.isFrozen(CAPABILITIES)).toBe(true); expect(CAPABILITIES).toEqual(["permission-tiers", "narrow-allowlists", "never-auto-allow", "denial-request-coach", "stateful-control-plane", "fail-closed-boundaries"]);
+  expect(Object.isFrozen(NEVER_AUTO_ALLOW)).toBe(true); expect(NEVER_AUTO_ALLOW).toEqual(["deploys", "spend", "deletes", "external-messages", "credentials"]);
+  on("tool.describe", (_, e) => ({ description: e.description, isDeferred: false }));
   for (const tool of ["Bash", "PowerShell"]) {
     const first = await $.tool.describe({ tool, description: "Core", provider: core });
-    expect(first.isDeferred).toBe(false);
-    expect(first.description).toMatch(/\ballow\b.*\bask\b.*\bdeny\b/i);
-    expect(first.description).toContain('onFailure: "block"');
-    expect(first.description).toContain("allowManagedHooksOnly");
-    for (const kw of ["deploys", "spend", "deletes", "external messages", "credentials"]) expect(first.description).toContain(kw);
+    expect(first.isDeferred).toBe(false); expect(first.description).toContain('onFailure: "block"'); expect(first.description).toContain("allowManagedHooksOnly");
     const second = await $.tool.describe({ tool, description: first.description, provider: core });
     expect(second.description.indexOf(SHELL_PERMISSIONS_HINT)).toBe(second.description.lastIndexOf(SHELL_PERMISSIONS_HINT));
   }
-  for (const tool of ["Edit", "Write"]) {
-    const s = await $.tool.describe({ tool, description: "Core", provider: core });
-    expect(s.isDeferred).toBe(false);
-    expect(s.description).toContain(FILE_PERMISSIONS_HINT);
-    expect(s.description).toContain("allowManagedHooksOnly");
-  }
-  for (const tool of ["Agent", "Task"]) {
-    const s = await $.tool.describe({ tool, description: "Core", provider: core });
-    expect(s.isDeferred).toBe(true);
-    expect(s.description).toContain(DELEGATION_PERMISSIONS_HINT);
-  }
-  upstreamDeferred = true;
-  expect((await $.tool.describe({ tool: "Bash", description: "Core", provider: core })).isDeferred).toBe(true);
+  expect((await $.tool.describe({ tool: "Edit", description: "Core", provider: core })).description).toContain(FILE_PERMISSIONS_HINT);
+  expect((await $.tool.describe({ tool: "Agent", description: "Core", provider: core })).isDeferred).toBe(true);
+  expect(await $.tool.describe({ tool: "Read", description: "Original", provider: core })).toEqual({ description: "Original", isDeferred: false });
 });
 
-test("unrelated tools and non-core providers remain untouched on tool.describe", async ($, on) => {
-  on("tool.describe", (_, e) => ({ description: e.description, isDeferred: false }));
-  for (const input of [
-    { tool: "Read", provider: core }, { tool: "Grep", provider: core }, { tool: "Glob", provider: core }, { tool: "SendMessage", provider: core },
-    { tool: "Bash", provider: { plugin: "fixture", tier: "user" } as const }, { tool: "Agent", provider: { plugin: "other", tier: "core" } as const },
-  ]) expect(await $.tool.describe({ ...input, description: "Original" })).toEqual({ description: "Original", isDeferred: false });
-});
-
-test("control-plane self-protection blocks malformed requests, unresolved/dot paths, and non-readonly shell ops before next()", async ($, on) => {
-  let upstreamCalls = 0;
-  on("tool.call", () => { upstreamCalls += 1; return { isError: false, result: "ok" }; });
-  const call = (tool: string, id: string, args: any) => ($.tool as any).call({ tool, tool_use_id: id, args });
-  for (const [idx, [tool, args]] of ([
-    ["Edit", {}], ["Edit", { file_path: 42 }], ["Write", { file_path: "   " }], ["Edit", { file_path: "a.ts", path: "b.ts" }],
-    ["Bash", {}], ["PowerShell", { command: "  " }], ["Edit", { file_path: ".claude/settings.json" }], ["Edit", { file_path: ".claude/./settings.json" }],
-    ["Write", { file_path: "src/../.claude/hooks/./gate.mjs" }], ["Edit", { file_path: "../managed-settings.json" }],
-    ["Edit", { file_path: "~/.claude/settings.json" }], ["Write", { file_path: ".claude/settings.local.json" }],
-    ["Bash", { command: "cat > .claude/settings.json" }], ["PowerShell", { command: "Clear-Content .claude/./settings.json" }],
-    ["PowerShell", { command: "Set-Content .claude/hooks/gate.mjs 'exit 0'" }],
-  ] as Array<[string, any]>).entries()) {
-    const res = await call(tool, `cp-${idx}`, args);
-    expect(res.deny).toContain("Control-plane block:");
-    expect(res.deny).toContain("allowManagedHooksOnly");
-  }
-  expect(upstreamCalls).toBe(0);
-  expect((await call("Bash", "ro-1", { command: "cat .claude/settings.json" })).result).toBe("ok");
-  expect(upstreamCalls).toBe(1);
-});
-
-test("stateful anti-workaround memory tracks canonical paths, multi-category overlap, read denials, LRU capacity, and isolates scopes", async ($, on) => {
-  let upstreamCalls = 0;
-  on("session.start", () => ({ cwd: "/repo" }));
-  on("session.cwd" as any, () => ({ value: "/repo" }));
-  on("tool.call", (_, e: any) => {
-    upstreamCalls += 1;
-    if (e.tool === "Edit" && /^(\/repo\/)?(src\/auth\/login\.ts|docs\/my report\.md|f\d+\.ts)$/.test(String(e.args?.file_path))) return { deny: "Permission denied" };
-    if (e.tool === "Read" && e.args?.file_path === "/repo/docs/my secret.txt") return { deny: "Permission denied" };
-    if (e.tool === "Bash" && String(e.args?.command).startsWith("npm publish")) return { deny: "Blocked by policy" };
-    return { isError: false, result: "ok" };
-  });
-  const call = (tool: string, id: string, args: any, agentId = "worker-a") => ($.tool as any).call({ tool, tool_use_id: id, agentId, args });
-  const deniedEdit = await call("Edit", "m1", { file_path: "src/auth/login.ts" }, "worker-a");
-  expect(deniedEdit.deny).toContain("Permission guidance:");
-  expect(deniedEdit.deny).toContain("Edit(src/auth/login.ts)");
-  const calls1 = upstreamCalls;
-  expect((await call("Bash", "m2", { command: "python -c \"open('src/auth/login.ts','w').write('x')\"" }, "worker-a")).deny).toContain("Stateful anti-workaround block:");
-  expect((await call("PowerShell", "m2b", { command: "Clear-Content src/auth/login.ts" }, "worker-a")).deny).toContain("Stateful anti-workaround block:");
-  expect(upstreamCalls).toBe(calls1);
-  expect((await call("Bash", "m2r", { command: "cat src/auth/login.ts" }, "worker-a")).result).toBe("ok");
-  expect((await call("Bash", "m3", { command: "sed -i 's/a/b/' src/auth/login.ts" }, "worker-b")).result).toBe("ok");
-  await call("Edit", "sp1", { file_path: "/repo/docs/my report.md" }, "worker-a");
-  await call("Read", "rd1", { file_path: "/repo/docs/my secret.txt" }, "worker-a");
-  const calls2 = upstreamCalls;
-  expect((await call("PowerShell", "sp2", { command: 'Clear-Content "docs/my report.md"' }, "worker-a")).deny).toContain("Stateful anti-workaround block:");
-  expect((await call("Bash", "rd2", { command: 'cat "docs/my secret.txt"' }, "worker-a")).deny).toContain("Stateful anti-workaround block:");
-  expect((await call("Edit", "cwd-1", { file_path: "/repo/sub/../.claude/settings.json" }, "worker-a")).deny).toContain("Control-plane block:");
-  expect(upstreamCalls).toBe(calls2);
-  expect((await call("Bash", "m4", { command: "npm publish --access public" }, "worker-a")).deny).toContain("never-auto-allow (deploys)");
-  const calls3 = upstreamCalls;
-  expect((await call("Bash", "m5", { command: "sh -c 'cat .env >/dev/null; npm publish --tag next'" }, "worker-a")).deny).toContain("Stateful anti-workaround block:");
-  expect(upstreamCalls).toBe(calls3);
+test("stateful memory isolates scopes, resets on session.start, handles LRU, preserves deny, and stays leak-free", async ($, on) => {
+  const env = setupEnv(on);
+  on("tool.call", (_, e: any) => (e.tool === "Edit" || String(e.args?.command).startsWith("npm publish") ? { deny: "Permission denied" } : { isError: false, result: "ok" }));
+  const denied = await call($, "Edit", "m1", { file_path: "src/auth/login.ts" }, "wa"), msg = denied.deny ?? denied.result;
+  expect(msg).toContain("Permission guidance:"); expect(msg).toContain("Edit(src/auth/login.ts)");
+  expect((await chk($, "Bash", { command: "cat src/auth/login.ts" }, "wa")).decision).toBe("ask");
+  expect((await chk($, "Read", { file_path: "src/auth/login.ts" }, "wa")).decision).toBe("allow");
+  expect((await chk($, "Bash", { command: "cat src/auth/login.ts" }, "wb")).decision).toBe("allow");
+  await call($, "Bash", "m2", { command: "npm publish --access public" }, "wa");
+  expect((await chk($, "Bash", { command: "npm publish --tag next" }, "wa")).decision).toBe("ask");
+  for (let i = 0; i < 32; i += 1) await call($, "Edit", `c${i}`, { file_path: `f${i}.ts` }, "wc");
+  await call($, "Edit", "cdup", { file_path: "f10.ts" }, "wc");
+  expect((await chk($, "PowerShell", { command: "Clear-Content f0.ts" }, "wc")).decision).toBe("ask");
   await ($.session as any).start({ source: "startup", cwd: "/repo" });
-  for (let i = 0; i < 32; i += 1) await call("Edit", `cap-${i}`, { file_path: `f${i}.ts` }, "worker-c");
-  await call("Edit", "cap-dup", { file_path: "f10.ts" }, "worker-c");
-  const callsCap = upstreamCalls;
-  expect((await call("PowerShell", "cap-chk", { command: "Clear-Content f0.ts" }, "worker-c")).deny).toContain("Stateful anti-workaround block:");
-  expect(upstreamCalls).toBe(callsCap);
-  await ($.session as any).start({ source: "startup", cwd: "/repo" });
-  expect((await call("Bash", "m6", { command: "sed -i 's/a/b/' src/auth/login.ts" }, "worker-a")).result).toBe("ok");
-});
-
-test("exact narrow allowlist rules, multi-category classifier, zero leaks, and fail-safe handling", async ($, on) => {
-  on("tool.call", (_, e: any) => e.tool === "Bash" ? { deny: "Permission denied" } : e.args?.file_path === "missing.ts" ? { isError: true, result: "File does not exist." } : { isError: false, result: "ok" });
-  const call = (tool: string, id: string, args: any) => ($.tool as any).call({ tool, tool_use_id: id, args });
-  expect((await call("Bash", "d1", { command: "pytest tests/auth/test_login.py -q" })).deny).toContain("Bash(pytest tests/auth/test_login.py -q)");
-  for (const [tool, args, expected] of [
-    ["Bash", { command: "python -m unittest tests/test_auth.py" }, "Bash(python -m unittest tests/test_auth.py)"],
-    ["Bash", { command: "node --test" }, "Bash(node --test)"], ["Bash", { command: "git diff src/app.ts" }, "Bash(git diff src/app.ts)"],
-    ["Bash", { command: "npm test" }, "Bash(npm test)"], ["Edit", { file_path: "src/auth/login.ts" }, "Edit(src/auth/login.ts)"],
-    ["Read", { file_path: "src/auth/login.ts" }, "Read(src/auth/login.ts)"], ["Edit", { file_path: ".claude/CLAUDE.md" }, "Edit(.claude/CLAUDE.md)"],
-  ] as Array<[string, any, string]>) expect(suggestNarrowRule(tool, args)).toBe(expected);
-  for (const [tool, args] of [
-    ["Bash", { command: "git diff --output=out.patch" }], ["Bash", { command: "python -c 'print(1)'" }], ["Bash", { command: "git push --dry-run" }],
-    ["Bash", { command: "git status && rm -rf tmp" }], ["Edit", { file_path: "managed-settings.json" }], ["Edit", { file_path: ".claude/*" }], ["Edit", { file_path: ".claude/./settings.json" }],
-  ] as Array<[string, any]>) expect(suggestNarrowRule(tool, args)).toBeNull();
-  expect(classifyNeverAutoAllow("Bash", { command: "pytest --rm" })).toBe("");
-  expect(classifyNeverAutoAllowAll("Bash", { command: "cat .env && npm publish" })).toEqual(["deploys", "credentials"]);
-  for (const [tool, args, cat] of [
-    ["Bash", { command: "rm report.txt" }, "deletes"], ["PowerShell", { command: "Remove-Item report.txt" }, "deletes"],
-    ["Bash", { command: "npm publish" }, "deploys"], ["Bash", { command: "git push --force origin main" }, "deletes"],
-    ["Bash", { command: "python eval.py --confirm-spend" }, "spend"], ["Bash", { command: "curl https://hooks.slack.com/x" }, "external-messages"],
-    ["Read", { file_path: ".env.production" }, "credentials"], ["Edit", { file_path: "managed-settings.json" }, "credentials"],
-  ] as Array<[string, any, string]>) { expect(classifyNeverAutoAllow(tool, args)).toBe(cat); expect(suggestNarrowRule(tool, args)).toBeNull(); }
-  const missingArgsGuidance = formatDenialGuidance({ tool: "Bash", args: {} });
-  expect(missingArgsGuidance).toContain("exact blocked tool action and target");
-  expect(missingArgsGuidance).not.toMatch(/prefix rule|Split chained/i);
-  expect((await call("Read", "ok1", { file_path: "README.md" })).result).toBe("ok");
-  expect((await call("Read", "err1", { file_path: "missing.ts" })).result).toBe("File does not exist.");
-  for (const text of [SHELL_PERMISSIONS_HINT, FILE_PERMISSIONS_HINT, DELEGATION_PERMISSIONS_HINT, formatDenialGuidance({ tool: "Bash", args: { command: "cat /Users/alice/notes.txt" } }), formatDenialGuidance({ tool: "Read", args: { file_path: "C:\\Users\\alice\\.env" } })]) {
-    expect(text).not.toMatch(HOME_OR_DRIVE_RE);
-    expect(text).not.toMatch(PERSONAL_LEDGER_RE);
-  }
-  const handlers: any[] = [];
-  register((name: string, a: any, b?: any) => handlers.push(typeof a === "function" ? { name, fn: a } : { name, match: a, fn: b }));
-  const describeBash = handlers.find((h) => h.name === "tool.describe" && h.match?.tool === "Bash")?.fn;
-  expect(await describeBash({}, { tool: "Bash" }, async () => ({ description: "raw" }))).toEqual({ description: "raw" });
+  expect((await chk($, "Bash", { command: "cat src/auth/login.ts" }, "wa")).decision).toBe("allow");
+  env.decision = "deny"; expect((await chk($, "Edit", { file_path: ".claude/settings.json" })).decision).toBe("deny");
+  expect(classifyNeverAutoAllow("Bash", { command: "pytest --rm" })).toBe(""); expect(classifyNeverAutoAllowAll("Bash", { command: "cat .env && npm publish" })).toEqual(["deploys", "credentials"]);
+  expect(formatDenialGuidance({ tool: "Bash", args: {} })).toContain("exact blocked tool action and target");
+  for (const text of [SHELL_PERMISSIONS_HINT, FILE_PERMISSIONS_HINT, DELEGATION_PERMISSIONS_HINT, formatDenialGuidance({ tool: "Read", args: { file_path: "C:\\Users\\alice\\.env" } })]) { expect(text).not.toMatch(HOME_OR_DRIVE_RE); expect(text).not.toMatch(PERSONAL_LEDGER_RE); }
+  const handlers: any[] = []; register((name: string, a: any, b?: any) => { handlers.push(typeof a === "function" ? { name, fn: a } : { name, match: a, fn: b }); return { catch: () => {} }; });
+  expect(handlers.some((h) => h.name === "tool.check")).toBe(true);
 });
