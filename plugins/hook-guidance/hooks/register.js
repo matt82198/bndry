@@ -471,9 +471,10 @@ export function computeWalEntryHash(e) {
 }
 
 export function createWalEntry(prevHash, seq, p) {
+  const kind = p?.kind;
+  if (!WAL_KINDS.has(kind)) throw new TypeError("Invalid WAL kind");
   const base = {
-    v: 2, seq, ts: Number.isFinite(Number(p?.ts)) ? Math.trunc(Number(p.ts)) : Date.now(),
-    kind: WAL_KINDS.has(p?.kind) ? p.kind : "deny",
+    v: 2, seq, kind, ts: Number.isFinite(Number(p?.ts)) ? Math.trunc(Number(p.ts)) : Date.now(),
     sessionId: typeof p?.sessionId === "string" ? p.sessionId : "",
     tool: typeof p?.tool === "string" ? p.tool.trim() : "",
     stem: typeof p?.stem === "string" ? p.stem.trim() : "",
@@ -534,8 +535,8 @@ function foldWalEntry(index, e) {
   if (e.kind === "deny" || e.kind === "redenied") {
     if (!e.stem || !e.tool) return index;
     let rec = index.rules.get(e.stem);
-    if (!rec || rec.invalidated) {
-      // Keep the gate hash from gate_changed, but start its evidence with this denial.
+    if (!rec || rec.invalidated || (e.gateSha256 && e.gateSha256 !== rec.gateSha256)) {
+      // A denial can reveal a new gate before gate_changed arrives.
       const gateSha256 = e.gateSha256 || rec?.gateSha256 || "";
       rec = { stem: e.stem, tool: e.tool, rule: e.rule, count: 0, sessions: [], firstSeen: e.ts, lastSeen: e.ts, reroutedOk: 0, redenied: 0, gateSha256, cardSha256: e.cardSha256, invalidated: false };
       index.rules.set(e.stem, rec);
@@ -543,7 +544,6 @@ function foldWalEntry(index, e) {
     rec.count += 1;
     if (e.kind === "redenied") rec.redenied += 1;
     if (e.rule) rec.rule = e.rule;
-    if (e.gateSha256) rec.gateSha256 = e.gateSha256;
     if (e.cardSha256) rec.cardSha256 = e.cardSha256;
     rec.invalidated = false; rec.firstSeen = Math.min(rec.firstSeen, e.ts); rec.lastSeen = Math.max(rec.lastSeen, e.ts);
     if (e.sessionId && !rec.sessions.includes(e.sessionId)) rec.sessions.push(e.sessionId);
@@ -573,10 +573,9 @@ export function projectWal(entries, existingIndex = null) {
   // Check the entire new suffix before mutating any rule or session state.
   let { cursor, headHash } = index;
   for (const e of entries) {
-    if (e && e.seq <= index.cursor) continue;
+    if (Number.isSafeInteger(e?.seq) && e.seq > 0 && e.seq <= index.cursor) continue;
     if (walEntryError(cursor, headHash, e)) return index;
-    cursor = e.seq;
-    headHash = e.entryHash;
+    cursor = e.seq; headHash = e.entryHash;
   }
   for (const e of entries) if (e.seq > index.cursor) foldWalEntry(index, e);
   return index;
@@ -1195,37 +1194,61 @@ let walWrites = Promise.resolve();
 
 function appendWalAndProject($, snap, payloads) {
   if (!snap || snap.walCorrupt || snap.mode === "off" || !payloads.length) return;
-  const write = walWrites.then(() => withWalWriter($, snap.walKey, ownsClaim => commitWalAppend($, snap, payloads, ownsClaim)));
+  const write = walWrites.then(() => withWalWriter($, snap, payloads));
   walWrites = write.catch(() => {});
   return write;
 }
 
-// Separate runtimes publish unique, non-renewable leases before listing peers.
-// A crashed writer or failed delete can only block learning for one lease.
-const WAL_WRITER_LEASE_MS = 60_000;
+// Neither write supports conditional replacement. Publish a non-expiring claim
+// before listing peers. A crashed owner needs manual cleanup once confirmed dead.
+const WAL_WRITER_ACTIVE = 0;
+const WAL_CLEANUP_LEASE_MS = 60_000;
 
 async function releaseWalClaim($, key) {
   try { await $.store.delete(key); } catch { /* An expired claim cannot block later writers. */ }
 }
 
-async function withWalWriter($, walKey, commit) {
-  const prefix = walKey + "-writer-";
-  const claim = prefix + createSessionToken();
-  const expiresAt = Date.now() + WAL_WRITER_LEASE_MS;
-  if (!await safeStoreSet($, claim, expiresAt)) return;
-  try {
+// Bound contention work in a tool hook. Ordering decides who yields, never
+// who may write: even the lowest key must wait for an existing owner to leave.
+async function waitForWalTurn($, prefix, claim) {
+  let held = true;
+  for (let attempt = 0; attempt < 16; attempt++) {
     const keys = await $.store.keys();
-    if (!Array.isArray(keys) || !keys.includes(claim)) return;
+    if (!Array.isArray(keys) || (held && !keys.includes(claim))) return false;
+    let busy = false;
     for (const key of keys) {
       if (key === claim || !key.startsWith(prefix)) continue;
       const peer = await safeStoreGet($, key);
-      // Unknown or unreadable claims may still be active. Only reap known expiries.
-      if (!Number.isSafeInteger(peer) || peer <= 0 || peer > Date.now()) return;
-      await releaseWalClaim($, key);
+      if (Number.isSafeInteger(peer) && peer > 0 && peer <= Date.now()) {
+        await releaseWalClaim($, key);
+        continue;
+      }
+      // A peer may vanish between keys and get. Re-list before proceeding.
+      busy = true;
+      if (held && key < claim) {
+        await releaseWalClaim($, claim);
+        held = false;
+      }
     }
-    const ownsClaim = async () => (await safeStoreGet($, claim)) === expiresAt && Date.now() < expiresAt;
-    return await commit(ownsClaim);
+    if (busy) continue;
+    if (held) return true;
+    held = await safeStoreSet($, claim, WAL_WRITER_ACTIVE);
+    if (!held) return false;
+  }
+  return false;
+}
+
+export async function withWalWriter($, snap, payloads) {
+  const prefix = snap.walKey + "-writer-";
+  const claim = prefix + createSessionToken();
+  if (!await safeStoreSet($, claim, WAL_WRITER_ACTIVE)) return;
+  try {
+    if (!await waitForWalTurn($, prefix, claim)) return;
+    const ownsClaim = async () => (await safeStoreGet($, claim)) === WAL_WRITER_ACTIVE;
+    return await commitWalAppend($, snap, payloads, ownsClaim);
   } finally {
+    // Only a retired writer can be reaped if deletion fails.
+    await safeStoreSet($, claim, Date.now() + WAL_CLEANUP_LEASE_MS);
     await releaseWalClaim($, claim);
   }
 }
