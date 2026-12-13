@@ -907,8 +907,12 @@ test("intake CLI promotes failed commands into .claude/failure-guidance.json and
   expect(fx.runIntakeCli(["promote", "--candidate", "Bash::cat::1::failed reading <path> in workspace", "--id", "cat-placeholder", "--passing-shape", "Verify target path exists first"], io)).toBe(2);
   expect(fx.runIntakeCli(["promote", "--candidate", "dup cmd", "--id", "ambig", "--passing-shape", "Pass exact candidate key"], io)).toBe(2);
   expect(fx.runIntakeCli(["disable", "--id", "acr-codex-review-model-id"], io)).toBe(0);
-  expect(fx.runIntakeCli(["list"], io)).toBe(0);
+  expect(fx.runIntakeCli(["list"], { ...io, withLock: () => { throw new Error("list must not lock"); } })).toBe(0);
   expect([out.join("\n").includes("git-push-upstream"), out.join("\n").includes("npm-test-script")]).toEqual([true, true]);
+  let multiTagStore = fx.recordFailureCandidateInStore(undefined, { tool: "Bash", command: "rustc main.rs", exitCode: 1, output: "[2026-12-13]: [ERROR]: [rustc]: borrow checker rejected lifetime" }, DEFAULT_LEARNING_CONFIG);
+  multiTagStore = fx.recordFailureCandidateInStore(multiTagStore, { tool: "Bash", command: "curl api", exitCode: 1, output: `[api]: [auth]: ${"longword ".repeat(25)}` }, DEFAULT_LEARNING_CONFIG);
+  expect(fx.runIntakeCli(["promote", "--candidate", "rustc main.rs", "--id", "rustc-borrow", "--passing-shape", "Fix lifetime annotation"], { ...io, readFile: (p: string) => p.endsWith("candidates.json") ? JSON.stringify(multiTagStore) : io.readFile(p) })).toBe(0);
+  expect(fx.runIntakeCli(["promote", "--candidate", "curl api", "--id", "curl-trunc", "--passing-shape", "Require explicit substring on truncated candidate"], { ...io, readFile: (p: string) => p.endsWith("candidates.json") ? JSON.stringify(multiTagStore) : io.readFile(p) })).toBe(2);
   const snapAfterOk = files.get("/work/intake/.claude/failure-guidance.json")!;
   for (const badArgs of [
     ["constructor", "--id", "proto-cmd"], ["toString"], ["add", "--id", "x", "--unknown-flag", "1"],

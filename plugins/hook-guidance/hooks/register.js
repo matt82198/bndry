@@ -87,7 +87,7 @@ const MAX_FAILURE_DESCRIBE_BYTES = 450;
 const MAX_FAILURE_ENTRIES = 64;
 const MAX_FAILURE_CANDIDATES = 32;
 const COMMAND_TOOLS = new Set(["Bash", "PowerShell"]);
-const PLACEHOLDER_TOKEN_RE = /<(?:path|sha|id)>|\[REDACTED\]/;
+const PLACEHOLDER_TOKEN_RE = /<(?:path|sha|id)>|\[REDACTED\]|\.\.\.$/;
 const MAX_RULE_CHARS = 160;
 const MAX_STORE_ENTRIES = 64;
 const MAX_SESSIONS_PER_ENTRY = 8;
@@ -196,8 +196,7 @@ function truncateRule(text, maxChars = MAX_RULE_CHARS) {
 
 function sanitizeRuleText(raw) {
   let s = String(raw ?? "");
-  s = s.replace(/^\s*(?:Error:\s*)?(?:PreToolUse|PostToolUse)(?::[A-Za-z0-9_.*-]+)?\s+hook\s+(?:error|blocked|denied):\s*/i, "");
-  s = s.replace(/^\s*\[[^\]]+\]:\s*/g, "");
+  for (let k = 0; k < 6; k++) s = s.replace(/^\s*(?:(?:Error:\s*)?(?:PreToolUse|PostToolUse)(?::[A-Za-z0-9_.*-]+)?\s+hook\s+(?:error|blocked|denied):|\[(?!REDACTED\])[^\]]+\]:)\s*/i, "");
   // Redact secret tokens before path stripping so embedded URLs/tokens are sanitized cleanly
   s = s.replace(/\bBearer\s+[A-Za-z0-9._~+/-]{10,}=*/gi, "Bearer [REDACTED]");
   s = s.replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9_-]+)?\b/g, "[REDACTED]");
@@ -630,7 +629,7 @@ export function extractFailureCandidate(obs) {
   const lines = String(obs.signature ?? obs.output ?? "").slice(0, 4096).split(/\r?\n/, 24);
   const first = lines.map((l) => l.trim()).find((l) => l && !/^(?:exit(?:ed with)?\s+code|exit_code)\s*[:=]?\s*-?\d+$/i.test(l)) ?? "";
   const signature = sanitizeRuleText(first);
-  return signature ? { key: `${obs.tool}::${commandStem.toLowerCase()}::${obs.exitCode}::${signature.toLowerCase()}`, tool: obs.tool, commandStem, exitCode: obs.exitCode, signature } : null;
+  return signature && !/^(?:exit(?:ed with)?\s+code|exit_code)\s*[:=]?\s*-?\d+$/i.test(signature) ? { key: `${obs.tool}::${commandStem.toLowerCase()}::${obs.exitCode}::${signature.toLowerCase()}`, tool: obs.tool, commandStem, exitCode: obs.exitCode, signature } : null;
 }
 
 export function pruneFailureCandidates(rawStore, config, nowMs = Date.now()) {
@@ -824,7 +823,7 @@ export function runIntakeCli(argv, io) {
     io.stderr?.("Concurrent catalog modification detected; retry command");
     return 2;
   };
-  try { return typeof io.withLock === "function" ? io.withLock(targetPath, runOp) : runOp(); }
+  try { return parsed.cmd !== "list" && typeof io.withLock === "function" ? io.withLock(targetPath, runOp) : runOp(); }
   catch (err) { io.stderr?.(String(err?.message || err)); return 2; }
 }
 
