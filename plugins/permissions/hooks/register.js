@@ -14,7 +14,7 @@ const SAFE_GIT_SUBS = new Set(["status", "diff", "log", "show", "rev-parse", "ls
 const RANK = Object.freeze({ allow: 0, ask: 1, deny: 2 });
 const DENIAL_RESULT_RE = /\b(?:permission|denied|not allowed|disallowed|blocked by (?:hook|permission|policy)|pretooluse|approval required|auto-allow|sandbox)\b/i;
 const CHAIN_OR_WRAP_RE = /[\r\n;&|`<>]|&&|\|\||\$\(|\beval\b|\b(?:sh|bash|zsh|pwsh|powershell)\s+-(?:c|command|enc|encodedcommand|file)\b/i;
-const UNSAFE_PATH_RE = /^[\\/]|^[A-Za-z]:|~\/|\/Users\/|\/home\/|\.\./i, SHELL_META_RE = /[\0\r\n*?[\];&|<>()$`{}]/;
+const UNSAFE_PATH_RE = /^[\\/~]|^[A-Za-z]:|\/Users\/|\/home\/|\.\./i, SHELL_META_RE = /[\0\r\n*?[\];&|<>()$`{}]/;
 const PROTECTED_COMPONENT_RE = /(?:^|[\\/\s"'=:])(?:\.claude|\.git|\.ssh|\.aws|\.gnupg|(?:managed-)?settings(?:\.[A-Za-z0-9_-]+)*|hooks)(?:$|[\\/\s"'=:/\\])/i;
 const CREDENTIAL_RE = /(?:^|[\\/\s"'])(?:\.env(?:\.|$|[\s"'])|\.(?:git|ssh|aws|gnupg)(?:[\\/]|$)|managed-settings\.json\b)|\.(?:pem|key|p12|pfx)\b|\bid_(?:rsa|ed25519)\b|\bcredentials?\b|\.claude(?:[\\/]+\.)*[\\/]+(?:settings[^\\/\s]*\.json|hooks\b)/i;
 const DEPLOY_RE = /\b(?:deploy|kubectl\s+apply|terraform\s+apply|helm\s+(?:install|upgrade)|npm\s+publish|cargo\s+publish|twine\s+upload|gh\s+release\s+create)\b/i;
@@ -34,7 +34,7 @@ const isProtectedSeg = (s) => s === ".claude" || s === ".git" || s === ".ssh" ||
 const isProtectedSelf = (p) => { const low = trimPath(p).toLowerCase(); return !low || low === "/" || /^[a-z]:\/$/.test(low) || low.split("/").filter(Boolean).some(isProtectedSeg); };
 const isProtectedAncestor = (p, realCwd) => { const low = trimPath(p).toLowerCase(), cwdLow = trimPath(realCwd).toLowerCase(), base = cwdLow === "/" ? "" : cwdLow; return !low || low === "/" || /^[a-z]:\/$/.test(low) || [`${base}/.claude`, `${base}/.git`, `${base}/.git/hooks`].some((t) => low === t || t.startsWith(low + "/")); };
 const getEventArgs = (e) => { if (!isPlainObj(e)) return null; const hasA = e.args !== undefined, hasI = e.input !== undefined; if (hasA && hasI && e.args !== e.input) return null; const cand = hasA ? e.args : hasI ? e.input : null; return isPlainObj(cand) ? cand : null; };
-const normalizeCmdVerbs = (cmd) => cmd.replace(/(^|[;&|(\r\n]\s*)(?:(?:sudo|env|command|nohup|time)\s+)*(?:[^\s;&|()"']*[\\/])([A-Za-z0-9._-]+)(?:\.(?:exe|cmd|bat|ps1|sh))?(?=$|[\s;&|)])/gi, "$1$2");
+const normalizeCmdVerbs = (cmd) => cmd.replace(/(^|[;&|(\r\n]\s*|-c\s+["']?)(?:(?:sudo|env|command|nohup|time)(?:\s+-[A-Za-z0-9]+(?:\s+[^\s;&|()"'-][^\s;&|()"']*)?)*\s+|[A-Za-z_][A-Za-z0-9_]*=[^\s;&|()]*\s+)*["']?(?:[^\s;&|()"']*[\\/])([A-Za-z0-9._-]+?)(?:\.(?:exe|cmd|bat|ps1|sh))?["']?(?=$|[\s;&|)])/gi, "$1$2");
 
 async function statReal($, p) {
   try {
@@ -45,13 +45,13 @@ async function statReal($, p) {
     return "kind" in raw && "realPath" in raw ? { ok: true, stat: raw } : { ok: false, enoent: false };
   } catch (err) { return { ok: false, enoent: Boolean(err && typeof err === "object" && (err.code === "ENOENT" || /\bENOENT\b/.test(String(err.message ?? "")))) }; }
 }
-const validReal = (st, dirOnly = false) => { if (!st.ok) return false; const k = st.stat?.kind, rawR = st.stat?.realPath; if (hasEdgeWs(rawR)) return false; const r = trimPath(rawR); return Boolean((dirOnly ? k === "dir" || k === "directory" : VALID_KINDS.has(k)) && r && isAbsPath(r) && !r.startsWith("//") && !/[\0\r\n*?[\]]/.test(r) && !r.split("/").some((s) => s === "." || s === ".." || s !== s.trim())); };
-async function resolveRealDir($, rawCwd) { if (hasEdgeWs(rawCwd)) return ""; const text = trimPath(rawCwd); if (!text || /[\0\r\n*?[\]]/.test(text) || text.startsWith("~") || /^[A-Za-z]:(?![/])/.test(text) || /^\/\//.test(text) || !isAbsPath(text) || text.split("/").some((s) => s !== s.trim())) return ""; const st = await statReal($, text); return validReal(st, true) ? trimPath(st.stat.realPath) : ""; }
+const validReal = (st, dirOnly = false) => { if (!st.ok) return false; const k = st.stat?.kind, rawR = st.stat?.realPath; if (hasEdgeWs(rawR)) return false; const r = trimPath(rawR); return Boolean((dirOnly ? k === "dir" || k === "directory" : VALID_KINDS.has(k)) && r && isAbsPath(r) && !r.startsWith("//") && !/[\0\r\n*?[\]{}$`]/.test(r) && !r.split("/").some((s) => s === "." || s === ".." || s !== s.trim())); };
+async function resolveRealDir($, rawCwd) { if (hasEdgeWs(rawCwd)) return ""; const text = trimPath(rawCwd); if (!text || /[\0\r\n*?[\]{}$`]/.test(text) || text.startsWith("~") || /^[A-Za-z]:(?![/])/.test(text) || /^\/\//.test(text) || !isAbsPath(text) || text.split("/").some((s) => s !== s.trim())) return ""; const st = await statReal($, text); return validReal(st, true) ? trimPath(st.stat.realPath) : ""; }
 async function resolveCheckedPath($, rawPath, realCwd = "") {
   const fail = { path: "", exists: false, kind: "", hitProtected: true, hitAncestor: true };
   if (hasEdgeWs(rawPath)) return fail;
   const text = rawPath.replace(/\\/g, "/");
-  if (/[\0\r\n*?[\]]/.test(rawPath) || rawPath.startsWith("~") || /^[A-Za-z]:(?![/])/.test(text) || /^\/\//.test(text)) return fail;
+  if (/[\0\r\n*?[\]{}$`]/.test(rawPath) || rawPath.startsWith("~") || /^[A-Za-z]:(?![/])/.test(text) || /^\/\//.test(text)) return fail;
   const abs = isAbsPath(text); if (!abs && !realCwd) return fail;
   let cur = realCwd, segs = text.split("/"), exists = true, kind = "dir", hitProtected = PROTECTED_COMPONENT_RE.test(rawPath) || CREDENTIAL_RE.test(rawPath) || segs.some((s) => isProtectedSeg(s.toLowerCase()));
   if (segs.some((s) => s !== s.trim())) return fail;
@@ -97,7 +97,7 @@ function extractDenialTargets(tool, args) {
   flush(); return out;
 }
 const fileMatchesDenied = (active, key, base) => active.some((d) => treesOverlap(key, d.pathKey) || (d.base && base === d.base));
-const normalizeSafeRuleRelPath = (raw) => { if (hasEdgeWs(raw)) return ""; const norm = raw.replace(/\\/g, "/"); return /[\0\r\n\s?*[\]"']/.test(norm) || UNSAFE_PATH_RE.test(norm) || norm.split("/").some((p) => !p || p === "." || p === ".." || isProtectedSeg(p.toLowerCase())) ? "" : norm; };
+const normalizeSafeRuleRelPath = (raw) => { if (hasEdgeWs(raw)) return ""; const norm = raw.replace(/\\/g, "/"); return /[\0\r\n\s?*[\]{}$`"']/.test(norm) || UNSAFE_PATH_RE.test(norm) || norm.split("/").some((p) => !p || p === "." || p === ".." || isProtectedSeg(p.toLowerCase())) ? "" : norm; };
 
 export function classifyNeverAutoAllowAll(tool, args) {
   const rawPath = typeof (args?.file_path ?? args?.path) === "string" ? String(args.file_path ?? args.path) : "", rawCmd = [args?.command, tool === "Agent" || tool === "Task" ? args?.prompt : ""].filter((v) => typeof v === "string" && v).join(" "), cmdText = normalizeCmdVerbs(rawCmd), credText = [rawCmd, rawPath, args?.glob, tool === "Glob" ? args?.pattern : ""].filter((v) => typeof v === "string" && v).join(" ");
@@ -163,10 +163,10 @@ export async function evaluateAskGuard($, tool, args, scope, rawCwd = "") {
     return null;
   }
   if (tool === "Glob" || tool === "Grep") {
-    const pat = args.pattern, badPat = (s) => hasEdgeWs(s) || /[\0\r\n{}]/.test(s) || /\.env/i.test(s) || UNSAFE_PATH_RE.test(s) || PROTECTED_COMPONENT_RE.test(s) || CREDENTIAL_RE.test(s);
+    const pat = args.pattern, isSafeGlob = (s) => typeof s === "string" && !hasEdgeWs(s) && /^[A-Za-z0-9._/*-]+$/.test(s) && !UNSAFE_PATH_RE.test(s) && !/(?:^|\/)\.|(?:\.(?:claude|git|ssh|aws|gnupg|env|pem|key|p12|pfx))|settings|hooks|credentials?|id_(?:rsa|ed25519)/i.test(s);
     if (typeof pat !== "string" || !pat.trim() || isProtectedSelf(realCwd)) return ask(askControl);
-    if (tool === "Glob" && (args.glob !== undefined || badPat(pat))) return ask(askControl);
-    if (tool === "Grep" && args.glob !== undefined && (typeof args.glob !== "string" || badPat(args.glob))) return ask(askControl);
+    if (tool === "Glob" && (args.glob !== undefined || !isSafeGlob(pat))) return ask(askControl);
+    if (tool === "Grep" && args.glob !== undefined && !isSafeGlob(args.glob)) return ask(askControl);
     let baseRoot = realCwd;
     if (args.path !== undefined) { if (typeof args.path !== "string" || !args.path.trim()) return ask(askControl); const r = await resolveCheckedPath($, args.path, realCwd), okKind = tool === "Grep" ? (r.kind === "dir" || r.kind === "file") : r.kind === "dir"; if (!r.path || !r.exists || !okKind || r.hitProtected) return ask(askControl); baseRoot = r.path; }
     if (tool === "Glob") { const sub = staticGlobSubdir(pat); if (sub) { const sr = await resolveCheckedPath($, joinPath(baseRoot, sub), realCwd); if (!sr.path || !sr.exists || sr.kind !== "dir" || sr.hitProtected) return ask(askControl); baseRoot = sr.path; } }
@@ -182,15 +182,18 @@ function rememberDenial(scope, entry) { const id = entry.pathKey || (entry.base 
 async function recordDenial($, scope, tool, args, rawCwd) {
   const a = isPlainObj(args) ? args : {}, realCwd = await resolveRealDir($, rawCwd), blockRead = READ_ONLY_TOOLS.has(tool) || tool === "Bash" || tool === "PowerShell";
   if (tool === "Glob" || tool === "Grep") {
-    if (tool === "Glob" && typeof a.pattern === "string" && (hasEdgeWs(a.pattern) || UNSAFE_PATH_RE.test(a.pattern) || /[{}]|^~/.test(a.pattern))) { scope.overflowed = true; return; }
-    let root = typeof a.path === "string" && a.path.trim() && realCwd ? await resolveRealPath($, a.path, realCwd) : realCwd;
-    if (tool === "Glob" && root && typeof a.pattern === "string") { const sub = staticGlobSubdir(a.pattern), sr = sub ? await resolveRealPath($, joinPath(root, sub), realCwd) : ""; if (sr) root = sr; }
+    const g = tool === "Glob" ? a.pattern : a.glob;
+    if ((tool === "Glob" && typeof g !== "string") || (g !== undefined && (typeof g !== "string" || hasEdgeWs(g) || UNSAFE_PATH_RE.test(g) || /[{}~$`[\]]/.test(g)))) { scope.overflowed = true; return; }
+    let root = a.path === undefined ? realCwd : (typeof a.path === "string" && !hasEdgeWs(a.path) && realCwd ? await resolveRealPath($, a.path, realCwd) : "");
+    if (tool === "Glob" && root) { const sub = staticGlobSubdir(a.pattern); if (sub) root = await resolveRealPath($, joinPath(root, sub), realCwd); }
     if (!root) scope.overflowed = true; else rememberDenial(scope, { pathKey: canonKey(root), base: "", blockRead: true });
     return;
   }
+  if ((tool === "Bash" || tool === "PowerShell") && typeof a.command === "string" && /[$`~{}]/.test(a.command)) scope.overflowed = true;
   const targets = extractDenialTargets(tool, a), cats = classifyNeverAutoAllowAll(tool, a); let recorded = 0;
   for (const cand of targets) {
-    if (/[*?[\]{}]/.test(cand)) { if (/(?:^|[\\/])\.\.(?:$|[\\/])|[{}]|^~/.test(cand)) { scope.overflowed = true; continue; } const sub = staticGlobSubdir(cand), sr = realCwd && sub ? await resolveCheckedPath($, sub, realCwd) : null, dir = sub ? (sr?.exists && sr.kind === "dir" ? sr.path : "") : realCwd; if (!dir) scope.overflowed = true; else { rememberDenial(scope, { pathKey: canonKey(dir), base: "", blockRead: true }); recorded += 1; } continue; }
+    if (/[$`~{}]/.test(cand)) { scope.overflowed = true; continue; }
+    if (/[*?[\]]/.test(cand)) { if (/(?:^|[\\/])\.\.(?:$|[\\/])/.test(cand)) { scope.overflowed = true; continue; } const sub = staticGlobSubdir(cand), sr = realCwd && sub ? await resolveCheckedPath($, sub, realCwd) : null, dir = sub ? (sr?.exists && sr.kind === "dir" ? sr.path : "") : realCwd; if (!dir) scope.overflowed = true; else { rememberDenial(scope, { pathKey: canonKey(dir), base: "", blockRead: true }); recorded += 1; } continue; }
     const real = realCwd ? await resolveRealPath($, cand, realCwd) : ""; rememberDenial(scope, { pathKey: canonKey(real), base: basenameOf(real || cand), blockRead }); recorded += 1;
   }
   for (const cat of cats) scope.deniedCategories.add(cat);
@@ -220,17 +223,10 @@ export function register(on) {
       if (!isPermissionDenial(answered)) return answered;
       const scope = scopeFor(event?.agentId), args = getEventArgs(event), rawCwd = await resolveLiveRawCwd($, event);
       await recordDenial($, scope, event?.tool, args, rawCwd);
-      const isFile = event?.tool === "Edit" || event?.tool === "Write" || event?.tool === "Read", isShell = event?.tool === "Bash" || event?.tool === "PowerShell";
-      const rc = isFile || isShell ? await resolveRealDir($, rawCwd) : "", rawT = isFile ? (args?.file_path ?? args?.path) : "";
+      const isFile = event?.tool === "Edit" || event?.tool === "Write" || event?.tool === "Read", isShell = event?.tool === "Bash" || event?.tool === "PowerShell", rc = isFile || isShell ? await resolveRealDir($, rawCwd) : "", rawT = isFile ? (args?.file_path ?? args?.path) : "";
       let suppressNarrow = false;
       if (isFile) { const res = rc && typeof rawT === "string" ? await resolveCheckedPath($, rawT, rc) : null; suppressNarrow = !res?.path || res.hitProtected || res.hitAncestor; }
-      else if (isShell && typeof args?.command === "string") {
-        const toks = args.command.trim().split(/\s+/);
-        if (toks[0]?.toLowerCase() === "git" && toks.length >= 3) {
-          if (!rc) suppressNarrow = true;
-          else for (const op of toks.slice(2)) { const r = await resolveCheckedPath($, op, rc); if (!r.path || r.hitProtected || r.hitAncestor) { suppressNarrow = true; break; } }
-        }
-      }
+      else if (isShell && typeof args?.command === "string") { const toks = args.command.trim().split(/\s+/); if (toks[0]?.toLowerCase() === "git" && toks.length >= 3) { if (!rc) suppressNarrow = true; else for (const op of toks.slice(2)) { const r = await resolveCheckedPath($, op, rc); if (!r.path || r.hitProtected || r.hitAncestor) { suppressNarrow = true; break; } } } }
       const guidance = formatDenialGuidance(event, { suppressNarrow });
       if (typeof answered.deny === "string") return answered.deny.includes("Permission guidance:") ? answered : { ...answered, deny: `${answered.deny}\n\n${guidance}` };
       if (typeof answered.result === "string") return answered.result.includes("Permission guidance:") ? answered : { ...answered, result: `${answered.result}\n\n${guidance}` };
