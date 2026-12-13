@@ -1,15 +1,9 @@
-# permissions (`v0.1.0`)
+# permissions
 
-Standalone, repo-generic Claude Code **stateful permission control-plane** plugin (zero dependencies, air-gapped, zero personal paths or ledgers):
-- **JIT policy (`tool.describe`):** Injects fail-closed `allow` / `ask` / `deny` tiers, exact narrow allowlist guidance, `onFailure: "block"`, and `allowManagedHooksOnly` only on relevant tools.
-- **Ask-by-default guard (`tool.check`):** Requires an absolute effective `cwd` and resolves existing ancestors via `$.fs.stat(..., { resolve: true })` (`realPath`), asking whenever resolution fails, `Edit`/`Write` targets a protected dir (`.claude`, `.git/hooks`, `managed-settings*`), or `Bash`/`PowerShell` has globs, ambiguous syntax, protected path components, or ancestors of protected dirs (no read-only executable exemption).
-- **Stateful denial memory (`tool.call` + `tool.check`):** Records denied targets from `args.command`, `file_path`, and `path` keyed by `realPath` plus `basename` (and `never-auto-allow` categories) per scope; later calls mentioning a denied basename or matching glob ask (including reads when `blockRead` is set), resetting on `session.start` / `agent.spawn`.
-- **Denial coach:** Never suggests persistent allow rules for interpreters or test runners with arguments (`python -m pytest` same as `pytest`); only suggests exact safe rules or one-time approval.
+Portable stateful permission control-plane plugin for Claude Code (zero deps, air-gapped, repo-generic).
 
-## Install & Validate
-```bash
-claude plugin marketplace add matt82198/hook-guidance
-claude plugin install permissions@hook-guidance --scope user
-claude plugin validate plugins/permissions && claude plugin test plugins/permissions
-```
-Composes alongside `hook-guidance` and `maps`. Pair with `"onFailure": "block"` and `"allowManagedHooksOnly": true` in managed settings, then restart Claude Code.
+- **Guard (`tool.check`)**: returns only `ask` or `deny` (never `allow`); final decision is `max(ceiling, downstream, local)`. Any resolution failure, missing live cwd, protected/credential target, never-auto-allow action, unclassified input, or search overlapping a denied root escalates to `ask`; hook errors or invalid policy shapes fail closed to `deny` and record the denial.
+- **Denial Coach & Memory (`tool.call`)**: records per-scope denied targets/roots (bounded at 32 with fail-closed overflow; reset on `session.start` / `agent.spawn`) and appends narrow-rule or explicit one-time confirmation guidance without suggesting persistent allow rules for `never-auto-allow` actions, interpreters, or test runners with arguments.
+- **Prompt Guidance (`tool.describe`)**: injects fail-closed (`onFailure: "block"`, `allowManagedHooksOnly`) guidance on shell/file/delegation tools and keeps `Agent`/`Task` deferred.
+
+Install: `/plugin install permissions --marketplace matt82198/hook-guidance` | Validate & test: `claude plugin validate plugins/permissions && claude plugin test plugins/permissions`

@@ -1,20 +1,22 @@
 import { expect, test } from "claude-code/testing";
 import * as permissions from "./hooks/register.js";
 
-const { CAPABILITIES, NEVER_AUTO_ALLOW, SHELL_PERMISSIONS_HINT, FILE_PERMISSIONS_HINT, DELEGATION_PERMISSIONS_HINT, classifyNeverAutoAllow, classifyNeverAutoAllowAll, suggestNarrowRule, formatDenialGuidance, register } = permissions as any;
+const { CAPABILITIES, NEVER_AUTO_ALLOW, SHELL_PERMISSIONS_HINT, FILE_PERMISSIONS_HINT, DELEGATION_PERMISSIONS_HINT, classifyNeverAutoAllow, classifyNeverAutoAllowAll, suggestNarrowRule, formatDenialGuidance, evaluateAskGuard, register } = permissions as any;
 const core = { plugin: "engine", tier: "core" } as const;
 const HOME_OR_DRIVE_RE = /[A-Za-z]:[\\/]|~\/|\/Users\/|\/home\//i, PERSONAL_LEDGER_RE = /conductor3|matt-inputs|open_findings|verdict-ledger|lane-ledger|ui-inbox/i;
 const normMockPath = (p: string) => String(p ?? "").replace(/\\/g, "/").replace(/^[A-Za-z]:(?=\/)/, "").replace(/\/+$/, "") || "/";
 
-function setupEnv(on: any, opts: { cwd?: string; dirs?: string[]; files?: string[]; links?: Record<string, string>; fileLinks?: Record<string, string>; rawStats?: Record<string, any>; dangling?: string[]; errors?: Record<string, string>; throwCheck?: boolean } = {}) {
-  const state = { cwd: opts.cwd ?? "/repo", decision: "allow" as "allow" | "deny", throwCheck: Boolean(opts.throwCheck) };
-  const dirs = new Set(["/", "/repo", "/repo/.claude", "/repo/.claude/hooks", "/repo/.git", "/repo/.git/hooks", "/repo/src", "/repo/src/auth", "/repo/docs", "/repo/notes", ...(opts.dirs ?? [])]);
-  const files = new Set(["/repo/.claude/settings.json", "/repo/.env", "/repo/src/auth/login.ts", "/repo/docs/my report.md", "/repo/docs/secret.txt", "/repo/notes/private.txt", ...(opts.files ?? [])]);
-  const links = opts.links ?? {}, fileLinks = opts.fileLinks ?? {}, rawStats = opts.rawStats ?? {}, dangling = new Set(opts.dangling ?? []), errors = opts.errors ?? {};
-  on("session.start", () => ({ cwd: state.cwd })); on("session.cwd", () => ({ value: state.cwd }));
-  on("tool.check", () => { if (state.throwCheck) throw new Error("downstream policy failure"); return state.decision === "deny" ? { decision: "deny", reason: "Managed deny" } : { decision: "allow" }; });
+function setupEnv(on: any, opts: { cwd?: string; dirs?: string[]; files?: string[]; links?: Record<string, string>; fileLinks?: Record<string, string>; rawStats?: Record<string, any>; bareNullStats?: string[]; dangling?: string[]; errors?: Record<string, string>; throwCheck?: boolean; failCwd?: boolean } = {}) {
+  const state = { cwd: opts.cwd ?? "/repo", decision: "allow" as "allow" | "ask" | "deny", throwCheck: Boolean(opts.throwCheck), failCwd: Boolean(opts.failCwd) };
+  const dirs = new Set(["/", "/bin", "/repo", "/repo/.claude", "/repo/.claude/hooks", "/repo/.git", "/repo/.git/hooks", "/repo/src", "/repo/src/auth", "/repo/docs", "/repo/notes", ...(opts.dirs ?? [])]);
+  const files = new Set(["/bin/rm", "/repo/.claude/settings.json", "/repo/.env", "/repo/src/auth/login.ts", "/repo/docs/my report.md", "/repo/docs/secret.txt", "/repo/notes/private.txt", ...(opts.files ?? [])]);
+  const links = opts.links ?? {}, fileLinks = opts.fileLinks ?? {}, rawStats = opts.rawStats ?? {}, bareNull = new Set(opts.bareNullStats ?? []), dangling = new Set(opts.dangling ?? []), errors = opts.errors ?? {};
+  on("session.start", () => ({ cwd: state.cwd }));
+  on("session.cwd", () => { if (state.failCwd) throw new Error("cwd unavailable"); return { value: state.cwd }; });
+  on("tool.check", () => { if (state.throwCheck) throw new Error("downstream policy failure"); return state.decision === "deny" ? { decision: "deny", reason: "Managed deny" } : { decision: state.decision }; });
   on("fs.stat", (_: any, e: any) => {
     const p = normMockPath(e?.path);
+    if (bareNull.has(p)) return null;
     if (errors[p]) return { deny: `fs.stat failed: ${errors[p]}` };
     if (p in rawStats) return { value: rawStats[p] };
     if (dangling.has(p)) return { value: { kind: "other", size: 0, mtimeMs: 0, isLink: true } };
@@ -26,7 +28,7 @@ function setupEnv(on: any, opts: { cwd?: string; dirs?: string[]; files?: string
   });
   return state;
 }
-const chk = ($: any, tool: string, input: any, agentId?: string) => $.tool.check(agentId ? { tool, input, agentId } : { tool, input });
+const chk = ($: any, tool: string, input: any, agentId?: string, ceiling?: string) => $.tool.check({ tool, input, ...(agentId ? { agentId } : {}), ...(ceiling !== undefined ? { ceiling } : {}) });
 const call = ($: any, tool: string, id: string, args: any, agentId?: string) => $.tool.call(agentId ? { tool, tool_use_id: id, agentId, args } : { tool, tool_use_id: id, args });
 
 test("finding :38 Edit/Write asks when effective cwd is missing or relative", async ($, on) => { const env = setupEnv(on, { cwd: "" }); expect((await chk($, "Edit", { file_path: "settings.json" })).decision).toBe("ask"); expect((await chk($, "Write", { file_path: "src/app.ts" })).decision).toBe("ask"); env.cwd = "relative/dir"; expect((await chk($, "Edit", { file_path: "settings.json" })).decision).toBe("ask"); });
@@ -69,27 +71,45 @@ test("stateful memory isolates scopes, resets on session.start, handles cap, pre
   expect((await chk($, "Bash", { command: "cat src/auth/login.ts" }, "wa")).decision).toBe("allow");
   env.decision = "deny"; expect((await chk($, "Edit", { file_path: ".claude/settings.json" })).decision).toBe("deny");
   expect(classifyNeverAutoAllow("Bash", { command: "pytest --rm" })).toBe(""); expect(classifyNeverAutoAllowAll("Bash", { command: "cat .env && npm publish" })).toEqual(["deploys", "credentials"]);
-  expect(formatDenialGuidance({ tool: "Bash", args: {} })).toContain("exact blocked tool action and target");
   for (const text of [SHELL_PERMISSIONS_HINT, FILE_PERMISSIONS_HINT, DELEGATION_PERMISSIONS_HINT, formatDenialGuidance({ tool: "Read", args: { file_path: "C:\\Users\\alice\\.env" } })]) { expect(text).not.toMatch(HOME_OR_DRIVE_RE); expect(text).not.toMatch(PERSONAL_LEDGER_RE); }
   const handlers: any[] = []; register((name: string, a: any, b?: any) => { handlers.push(typeof a === "function" ? { name, fn: a } : { name, match: a, fn: b }); return { catch: () => {} }; });
   expect(handlers.some((h) => h.name === "tool.check")).toBe(true);
 });
 
-test("verdict 937a1711 class fix: all 8 unresolved/unclassified/protected cases fail closed (never inherit allow)", async ($, on) => {
-  const env = setupEnv(on, { fileLinks: { "/repo/.git/hooks/pre-push": "/repo/src/auth/login.ts", "/repo/.claude/hooks/link.js": "/repo/src/auth/login.ts" }, rawStats: { "/repo/src/nokind.ts": { realPath: "/repo/src/nokind.ts" }, "/repo/src/sock.ts": { kind: "socket", realPath: "/repo/src/sock.ts" }, "/repo/src/rel.ts": { kind: "file", realPath: "src/rel.ts" } } });
+test("verdicts 6a01f5ea + 937a1711 + a7479ee5: all 19 P1s (+ P2 + deduped check-deny) fail closed under smaller design", async ($, on) => {
+  const env = setupEnv(on, { fileLinks: { "/repo/.git/hooks/pre-push": "/repo/src/auth/login.ts", "/repo/.claude/hooks/link.js": "/repo/src/auth/login.ts", "/repo/src/env-link.txt": "/repo/.env" }, rawStats: { "/repo/src/nokind.ts": { realPath: "/repo/src/nokind.ts" }, "/repo/src/sock.ts": { kind: "socket", realPath: "/repo/src/sock.ts" }, "/repo/src/rel.ts": { kind: "file", realPath: "src/rel.ts" }, "/repo/src/val-null.ts": null } });
+  const bareNullGuard = await evaluateAskGuard({ fs: { stat: async ({ path }: any) => (path.endsWith("bare-null.ts") ? null : { value: { kind: "dir", realPath: path } }) } }, "Write", { file_path: "src/bare-null.ts" }, { denied: new Map(), deniedCategories: new Set(), overflowed: false }, "/repo");
+  expect(bareNullGuard?.decision, "a7479ee5:33 bare null").toBe("ask");
   on("tool.call", () => ({ deny: "Permission denied" }));
-  await call($, "Read", "r176", { file_path: "/repo/docs/secret.txt" }, "w-grep");
-  for (let i = 0; i < 33; i += 1) await call($, "Edit", `ovf${i}`, { file_path: `f${i}.ts` }, "w-ovf");
-  await call($, "Glob", "r216", { pattern: "docs/*.txt" }, "w-glob");
-  const cases: Array<[string, string, any, string | undefined, "ask" | "deny" | "allow", boolean?]> = [
-    [":33 mv .git", "Bash", { command: "mv .git .git.bak" }, undefined, "ask"], [":33 rm .git", "Bash", { command: "rm -rf .git" }, undefined, "ask"],
-    [":35 no kind", "Edit", { file_path: "src/nokind.ts" }, undefined, "ask"], [":35 sock kind", "Read", { file_path: "src/sock.ts" }, undefined, "ask"], [":35 rel realPath", "Edit", { file_path: "src/rel.ts" }, undefined, "ask"],
-    [":159 .git/hooks link", "Edit", { file_path: ".git/hooks/pre-push" }, undefined, "ask"], [":159 .claude/hooks link", "Write", { file_path: ".claude/hooks/link.js" }, undefined, "ask"],
-    [":176 Grep cwd", "Grep", { pattern: "token" }, "w-grep", "ask"], [":176 Grep docs", "Grep", { pattern: "token", path: "docs" }, "w-grep", "ask"], [":176 Grep src", "Grep", { pattern: "token", path: "src" }, "w-grep", "allow"],
-    [":184 npm publish", "Bash", { command: "npm publish" }, "w-fresh", "ask"], [":184 Read .env", "Read", { file_path: "/repo/.env" }, "w-fresh", "ask"],
-    [":191 overflow f0", "Edit", { file_path: "f0.ts" }, "w-ovf", "ask"], [":191 overflow other", "Edit", { file_path: "src/auth/login.ts" }, "w-ovf", "ask"],
-    [":208 next throws", "Edit", { file_path: "src/auth/login.ts" }, undefined, "deny", true],
-    [":216 Glob match", "Read", { file_path: "/repo/docs/secret.txt" }, "w-glob", "ask"], [":216 Glob miss", "Read", { file_path: "/repo/src/auth/login.ts" }, "w-glob", "allow"],
+  expect(classifyNeverAutoAllow("Bash", { command: "rm report.txt" }), "6a01f5ea:62 rm").toBe("deletes"); expect(suggestNarrowRule("Bash", { command: "rm report.txt" }), "6a01f5ea:62 rm rule").toBeNull();
+  expect(classifyNeverAutoAllow("PowerShell", { command: "Remove-Item report.txt" }), "6a01f5ea:62 ps").toBe("deletes"); expect(suggestNarrowRule("PowerShell", { command: "Remove-Item report.txt" }), "6a01f5ea:62 ps rule").toBeNull();
+  expect(suggestNarrowRule("Bash", { command: "git push --dry-run" }), "6a01f5ea:98").toBeNull(); expect(suggestNarrowRule("Edit", { file_path: ".claude/CLAUDE.md" }), "6a01f5ea:107").toBeNull();
+  expect(formatDenialGuidance({ tool: "Bash", args: {} }), "6a01f5ea:131").toContain("exact blocked tool action and target"); expect(classifyNeverAutoAllow("Bash", { command: "/bin/rm src/auth/login.ts" }), "a7479ee5:173 cls").toBe("deletes");
+  await ($.session as any).start({ source: "startup", cwd: "/repo" });
+  await call($, "Read", "r176", { file_path: "/repo/docs/secret.txt" }, "w-grep"); for (let i = 0; i < 33; i += 1) await call($, "Edit", `ovf${i}`, { file_path: `f${i}.ts` }, "w-ovf");
+  await call($, "Glob", "r216", { pattern: "docs/*.txt" }, "w-glob"); await call($, "Glob", "r103", { pattern: "docs/**/*.txt" }, "w-rglob");
+  env.decision = "deny"; expect((await chk($, "Read", { file_path: "src/auth/login.ts" }, "w-chkdeny")).decision, "a7479ee5:208b deny").toBe("deny"); env.decision = "allow";
+  type Row = { lbl: string; tool: string; inp: any; aid?: string; exp: "ask" | "deny" | "allow"; ceil?: string; cwd?: string; failCwd?: boolean; throwCheck?: boolean };
+  const rows: Row[] = [
+    { lbl: "937a1711:33 mv .git", tool: "Bash", inp: { command: "mv .git .git.bak" }, exp: "ask" }, { lbl: "937a1711:33 rm .git", tool: "Bash", inp: { command: "rm -rf .git" }, exp: "ask" },
+    { lbl: "937a1711:35 nokind", tool: "Edit", inp: { file_path: "src/nokind.ts" }, exp: "ask" }, { lbl: "937a1711:35 sock", tool: "Read", inp: { file_path: "src/sock.ts" }, exp: "ask" },
+    { lbl: "937a1711:35 rel", tool: "Edit", inp: { file_path: "src/rel.ts" }, exp: "ask" }, { lbl: "937a1711:159 git hook link", tool: "Edit", inp: { file_path: ".git/hooks/pre-push" }, exp: "ask" },
+    { lbl: "937a1711:159 claude link", tool: "Write", inp: { file_path: ".claude/hooks/link.js" }, exp: "ask" }, { lbl: "937a1711:176 Grep cwd", tool: "Grep", inp: { pattern: "token" }, aid: "w-grep", exp: "ask" },
+    { lbl: "937a1711:176 Grep docs", tool: "Grep", inp: { pattern: "token", path: "docs" }, aid: "w-grep", exp: "ask" }, { lbl: "937a1711:176 Grep src", tool: "Grep", inp: { pattern: "token", path: "src" }, aid: "w-grep", exp: "allow" },
+    { lbl: "937a1711:184 npm publish", tool: "Bash", inp: { command: "npm publish" }, aid: "w-fresh", exp: "ask" }, { lbl: "937a1711:184 Read .env", tool: "Read", inp: { file_path: "/repo/.env" }, aid: "w-fresh", exp: "ask" },
+    { lbl: "937a1711:191 ovf f0", tool: "Edit", inp: { file_path: "f0.ts" }, aid: "w-ovf", exp: "ask" }, { lbl: "937a1711:191 ovf other", tool: "Edit", inp: { file_path: "src/auth/login.ts" }, aid: "w-ovf", exp: "ask" },
+    { lbl: "937a1711:216 Glob match", tool: "Read", inp: { file_path: "/repo/docs/secret.txt" }, aid: "w-glob", exp: "ask" }, { lbl: "937a1711:216 Glob miss", tool: "Read", inp: { file_path: "/repo/src/auth/login.ts" }, aid: "w-glob", exp: "allow" },
+    { lbl: "a7479ee5:33 val null", tool: "Write", inp: { file_path: "src/val-null.ts" }, exp: "ask" }, { lbl: "a7479ee5:33 enoent ok", tool: "Write", inp: { file_path: "src/clean-new.ts" }, exp: "allow" },
+    { lbl: "a7479ee5:103 ** child", tool: "Read", inp: { file_path: "docs/my report.md" }, aid: "w-rglob", exp: "ask" }, { lbl: "a7479ee5:162 env link R", tool: "Read", inp: { file_path: "src/env-link.txt" }, exp: "ask" },
+    { lbl: "a7479ee5:162 env link E", tool: "Edit", inp: { file_path: "src/env-link.txt" }, exp: "ask" }, { lbl: "a7479ee5:162 env link W", tool: "Write", inp: { file_path: "src/env-link.txt" }, exp: "ask" },
+    { lbl: "a7479ee5:173 /bin/rm", tool: "Bash", inp: { command: "/bin/rm src/auth/login.ts" }, exp: "ask" }, { lbl: "a7479ee5:177 Glob .claude", tool: "Glob", inp: { pattern: "*.json" }, cwd: "/repo/.claude", exp: "ask" },
+    { lbl: "a7479ee5:177 Grep .git", tool: "Grep", inp: { pattern: "x" }, cwd: "/repo/.git", exp: "ask" }, { lbl: "a7479ee5:181 Grep denied root", tool: "Grep", inp: { pattern: "x" }, aid: "w-glob", exp: "ask" },
+    { lbl: "a7479ee5:208a ceil ask", tool: "Edit", inp: { file_path: "src/auth/login.ts" }, ceil: "ask", exp: "ask" }, { lbl: "a7479ee5:208a ceil deny", tool: "Edit", inp: { file_path: "src/auth/login.ts" }, aid: "w-cdeny", ceil: "deny", exp: "deny" },
+    { lbl: "a7479ee5:208b check-deny mem", tool: "Bash", inp: { command: "cat src/auth/login.ts" }, aid: "w-chkdeny", exp: "ask" }, { lbl: "a7479ee5:204 failCwd", tool: "Edit", inp: { file_path: "src/auth/login.ts" }, failCwd: true, exp: "ask" },
+    { lbl: "937a1711:208 next throws", tool: "Edit", inp: { file_path: "src/auth/login.ts" }, aid: "w-throw", exp: "deny", throwCheck: true },
   ];
-  for (const [label, tool, input, agentId, expected, throwCheck] of cases) { env.throwCheck = Boolean(throwCheck); expect((await chk($, tool, input, agentId)).decision, label).toBe(expected); }
+  for (const r of rows) {
+    env.cwd = r.cwd ?? "/repo"; env.failCwd = Boolean(r.failCwd); env.throwCheck = Boolean(r.throwCheck);
+    expect((await chk($, r.tool, r.inp, r.aid, r.ceil)).decision, r.lbl).toBe(r.exp);
+  }
 });
