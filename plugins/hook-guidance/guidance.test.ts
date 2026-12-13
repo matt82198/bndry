@@ -1078,6 +1078,128 @@ test("mid-session WAL mirrors denials and matching retries and rejects corruptio
   expect(await description()).not.toContain("Learned hook rules:");
 });
 
+function sharedWalHarness() {
+  const files = new Map<string, string>();
+  const store = new Map<string, any>();
+  async function open(sessionId: string, cwd: string) {
+    const handlers = captureHandlers();
+    const $ = {
+      session: { cwd: async () => cwd },
+      fs: {
+        stat: async (path: string) => files.has(path) ? { kind: "file" } : undefined,
+        read: async (path: string) => files.get(path),
+        write: async (path: string, value: string) => { files.set(path, value); },
+      },
+      store: {
+        get: async (k: string) => store.get(k),
+        set: async (k: string, value: any) => { store.set(k, value); },
+        keys: async () => [...store.keys()],
+        delete: async (k: string) => store.delete(k),
+      },
+    };
+    await handlers.find(h => h.name === "session.start")!.fn($, { sessionId }, async () => ({}));
+    return () => handlers.find(h => h.name === "tool.call")!.fn($, { tool: "Bash" }, async () =>
+      ({ isError: true, result: "PreToolUse:Bash hook error: Policy.\nHINT: Run lint before commit." }));
+  }
+  const file = (cwd: string) => files.get(cwd + "/.claude/hook-guidance-wal.jsonl");
+  return { store, open, file, files };
+}
+
+test("a shared store isolates workspace WALs, writer claims and store-only sessions", async () => {
+  const { store, open, file } = sharedWalHarness();
+  async function deny(sessionId: string, cwd: string) {
+    const call = await open(sessionId, cwd);
+    await call();
+  }
+  const sessions = (raw: string | undefined) => hookGuidance.parseAndVerifyWal(raw).entries.map((e: any) => e.sessionId);
+  await deny("a", "/work/a");
+  const keyA = [...store.keys()][0];
+  store.set("hook-guidance-wal", file("/work/a")); // An old global mirror has no known owner.
+  await deny("b", "/work/b");
+  expect(sessions(file("/work/b"))).toEqual(["b"]);
+  await deny("a2", "/work/a");
+  expect(sessions(file("/work/a"))).toEqual(["a", "a2"]);
+  expect(store.get(keyA)).toBe(file("/work/a"));
+
+  store.set(keyA + "-writer-peer", true);
+  await deny("alias", "/work/other/../a/");
+  expect(sessions(file("/work/a"))).toEqual(["a", "a2"]);
+  await deny("b2", "/work/b");
+  expect(sessions(file("/work/b"))).toEqual(["b", "b2"]);
+
+  await deny("standalone", "");
+  expect(sessions(store.get("hook-guidance-wal-store-only"))).toEqual(["standalone"]);
+  expect(store.get(keyA + "-writer-peer")).toBe(true);
+  expect(sessions(store.get("hook-guidance-wal"))).toEqual(["a"]);
+
+  await deny("win", "C:\\Work\\Repo");
+  await deny("win2", "/c/work/repo");
+  expect(sessions(file("C:/work/repo"))).toEqual(["win", "win2"]);
+});
+
+test("independent sessions serialize WAL appends and reject divergent persisted heads", async () => {
+  const fx = hookGuidance as Record<string, any>;
+  for (const fileBacked of [true, false]) {
+    const { store, open, file, files } = sharedWalHarness();
+    const cwd = fileBacked ? "/work/shared" : "";
+    const key = "hook-guidance-wal-" + (cwd ? fx.sha256Hex(cwd + "/.claude/hook-guidance-wal.jsonl") : "store-only");
+    const peer = key + "-writer-other";
+    const a = await open("a", cwd), b = await open("b", cwd);
+    // Another runtime owns the log. Leave both copies and the peer's claim alone.
+    store.set(peer, true);
+    await a();
+    expect([file(cwd), [...store.keys()]]).toEqual([undefined, [peer]]);
+    store.delete(peer);
+    await Promise.all([a(), b()]);
+    await a();
+    expect([...store.keys()]).toEqual([key]);
+    const mirror = store.get(key);
+    const verified = fx.parseAndVerifyWal(mirror);
+    expect([verified.ok, verified.entries.map((e: any) => e.sessionId)]).toEqual([true, ["a", "b", "a"]]);
+    if (fileBacked) expect(file(cwd)).toBe(mirror);
+    const fork = verified.entries.slice(0, 2);
+    fork.push(fx.createWalEntry(fork[1].entryHash, 3, { ...verified.entries[2], sessionId: "other" }));
+    const changed = fork.map((e: any) => JSON.stringify(e)).join("\n") + "\n";
+    store.set(key, changed);
+    if (fileBacked) files.set(cwd + "/.claude/hook-guidance-wal.jsonl", changed);
+    await a();
+    expect([...store.entries()]).toEqual([[key, changed]]);
+    if (fileBacked) expect(file(cwd)).toBe(changed);
+  }
+});
+
+test("WAL claims block live peers but a restart recovers after abandoned cleanup", async ($, on) => {
+  const { io, claims, start, deny } = walPersistenceHarness($, on);
+  await start();
+  io.failDelete = true;
+  const before = Date.now();
+  await deny("original");
+  const original = io.file;
+  expect(hookGuidance.parseAndVerifyWal(original).cursor).toBe(1);
+  expect(claims.size).toBe(1);
+  const [[peer, expiresAt]] = claims;
+  expect(expiresAt >= before + 60_000 && expiresAt <= Date.now() + 60_000).toBe(true);
+  io.failDelete = false;
+  await start();
+  await deny("contender");
+  expect([io.file, io.mirror, [...claims.keys()]]).toEqual([original, original, [peer]]);
+  // Simulate time passing with the abandoned key still present.
+  claims.set(peer, Date.now() - 1);
+  await start();
+  await deny("restarted");
+  expect(hookGuidance.parseAndVerifyWal(io.file).cursor).toBe(2);
+  expect(io.mirror).toBe(io.file);
+  expect(claims.size).toBe(0);
+  const recovered = io.file;
+  io.loseClaim = "read";
+  await deny("claim lost during read");
+  expect([io.file, io.mirror]).toEqual([recovered, recovered]);
+  io.loseClaim = "write";
+  await deny("claim lost during file write");
+  expect(hookGuidance.parseAndVerifyWal(io.file).cursor).toBe(3);
+  expect(io.mirror).toBe(recovered);
+});
+
 function walPersistenceHarness($: any, on: any, legacy?: unknown) {
   const key = "hook-guidance-wal-" + hookGuidance.sha256Hex("/work/persist/.claude/hook-guidance-wal.jsonl");
   const cwd = "/work/persist";
