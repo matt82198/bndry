@@ -821,13 +821,14 @@ test("unmatched nonzero command failures record bounded sanitized candidates wit
   expect([capStore.entries.length, capStore.entries.some((e: any) => e.commandStem === "tool0 sub"), capStore.entries.some((e: any) => e.commandStem === "tool35 sub")]).toEqual([32, false, true]);
 
   const storeMem = new Map<string, any>();
+  let throwStoreGet = false;
   let envMode: string | undefined = "auto";
   let reply: any = { isError: true, result: "Exit code 128\nfatal: The current branch feat/x has no upstream branch." };
   on("session.start", () => ({ cwd: "/work/cand" }));
   on("session.cwd" as any, () => ({ value: "/work/cand" }));
   on("env.get" as any, () => ({ value: envMode }));
   on("fs.stat" as any, () => ({ value: undefined }));
-  on("store.get" as any, (_, e: any) => ({ value: storeMem.get(e?.key) }));
+  on("store.get" as any, (_, e: any) => { if (throwStoreGet) throw new Error("transient store read failure"); return { value: storeMem.get(e?.key) }; });
   on("store.set" as any, (_, e: any) => { storeMem.set(e.key, e.value); return { value: undefined }; });
   on("tool.describe", (_, event) => ({ description: event.description, isDeferred: false }));
   on("tool.call", () => reply);
@@ -835,6 +836,14 @@ test("unmatched nonzero command failures record bounded sanitized candidates wit
   await ($.tool as any).call({ tool: "Bash", tool_use_id: "u1", args: { command: "git push" } });
   const cands = storeMem.get("failure-guidance-candidates");
   expect([cands?.entries?.length, cands.entries[0].commandStem, cands.entries[0].exitCode]).toEqual([1, "git push", 128]);
+  const promotedOut = new Map<string, string>();
+  expect(fx.runIntakeCli(["promote", "--candidate", "git push", "--id", "store-git-push", "--passing-shape", "git push -u origin HEAD"], { cwd: "/work/cand", readFile: (p: string) => promotedOut.get(normMockPath(p)) ?? null, readCandidatesStore: () => JSON.stringify({ "failure-guidance-candidates": JSON.stringify(cands) }), writeFile: (p: string, s: string) => { promotedOut.set(normMockPath(p), s); } })).toBe(0);
+  expect(promotedOut.get("/work/cand/.claude/failure-guidance.json")).toContain("\"store-git-push\"");
+  throwStoreGet = true;
+  reply = { isError: true, result: "Exit code 9\nfatal: second failure while store read throws" };
+  await ($.tool as any).call({ tool: "Bash", tool_use_id: "u1-err", args: { command: "npm publish" } });
+  throwStoreGet = false;
+  expect([storeMem.get("failure-guidance-candidates").entries.length, storeMem.get("failure-guidance-candidates").entries[0].commandStem]).toEqual([1, "git push"]);
   expect((await $.tool.describe({ tool: "Bash", description: "Core Bash", provider: core })).description).not.toContain("has no upstream");
 
   reply = { isError: true, result: "Exit code 2\nCodex rejected model gpt-6.3-astra for this ChatGPT account" };
@@ -861,6 +870,10 @@ test("intake CLI promotes failed commands into .claude/failure-guidance.json and
     { key: "k4", tool: "Bash", commandStem: "dup cmd", exitCode: 2, signature: "Second failure reason" },
   ] }));
   expect(fx.runIntakeCli(["promote", "--candidate", "npm test", "--id", "npm-test-script", "--passing-shape", "Check scripts first: npm run"], io)).toBe(0);
+  files.set("/work/intake/.claude/bad-ver.json", JSON.stringify({ version: 2, entries: [{ key: "k9", tool: "Bash", commandStem: "npm test", exitCode: 1, signature: "Missing script: test" }] }));
+  expect(fx.runIntakeCli(["promote", "--candidates-file", ".claude/bad-ver.json", "--candidate", "npm test", "--id", "v2-reject", "--passing-shape", "Reject v2 schema"], io)).toBe(2);
+  let raceReads = 0;
+  expect(fx.runIntakeCli(["disable", "--id", "git-push-upstream"], { ...io, readFile: (p: string) => (raceReads++ % 2 === 1 ? "{}" : io.readFile(p)) })).toBe(2);
   expect(fx.runIntakeCli(["promote", "--candidate", "k2", "--id", "cat-placeholder", "--passing-shape", "Verify target path exists first"], io)).toBe(2);
   expect(fx.runIntakeCli(["promote", "--candidate", "dup cmd", "--id", "ambig", "--passing-shape", "Pass exact candidate key"], io)).toBe(2);
   expect(fx.runIntakeCli(["disable", "--id", "acr-codex-review-model-id"], io)).toBe(0);
