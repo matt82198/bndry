@@ -457,8 +457,7 @@ const SECRET_TOKEN_RE =
 
 export function isSafeRegexPattern(pattern) {
   if (typeof pattern !== "string" || !pattern || pattern.length > 240 || /\\[1-9]/.test(pattern)) return false;
-  if (/\((?:[^()\\]|\\.)*(?:[+*]|\{\d)(?:[^()\\]|\\.)*\)\s*(?:[+*]|\{\d)/.test(pattern)) return false;
-  if (/(?:[+*?]|\{\d+,?\d*\})\s*(?:[+*]|\{\d)/.test(pattern)) return false;
+  if (/(?<!\\)\)\s*(?:[+*]|\{)|(?:[+*?]|\{\d+,?\d*\})\s*(?:[+*]|\{)|(?:\.\*|\.\+)[\s\S]*(?:\.\*|\.\+)/.test(pattern)) return false;
   try {
     return Boolean(new RegExp(pattern));
   } catch {
@@ -467,33 +466,27 @@ export function isSafeRegexPattern(pattern) {
 }
 
 export function validateFailureEntry(raw) {
-  if (!raw || typeof raw !== "object" || raw.enabled === false) return null;
+  if (!raw || typeof raw !== "object" || raw.enabled === false || !raw.where || typeof raw.where !== "object") return null;
+  if (raw.failureSignature !== undefined && (!raw.failureSignature || typeof raw.failureSignature !== "object")) return null;
   const id = typeof raw.id === "string" ? raw.id.trim() : "";
   if (!/^[A-Za-z0-9][A-Za-z0-9._-]{1,63}$/.test(id)) return null;
-  const tools = Array.isArray(raw.where?.tools)
-    ? [...new Set(raw.where.tools.filter((t) => typeof t === "string" && LEARNABLE_SET.has(t)))]
-    : [];
-  const rawEvents = Array.isArray(raw.where?.events) ? raw.where.events : ["tool.call"];
-  const events = [...new Set(rawEvents.filter((e) => e === "tool.call" || e === "tool.describe"))];
-  if (!tools.length || !events.length) return null;
-  const commandIncludes = Array.isArray(raw.where?.commandIncludes)
-    ? raw.where.commandIncludes.filter((s) => typeof s === "string" && s.trim() && s.length <= 120).slice(0, 8)
-    : [];
+  const rawTools = raw.where.tools, rawEvents = raw.where.events ?? ["tool.call"], rawInc = raw.where.commandIncludes ?? [];
+  if (!Array.isArray(rawTools) || !rawTools.length || !rawTools.every((t) => typeof t === "string" && LEARNABLE_SET.has(t))) return null;
+  if (!Array.isArray(rawEvents) || !rawEvents.length || !rawEvents.every((e) => e === "tool.call" || e === "tool.describe")) return null;
+  if (!Array.isArray(rawInc) || rawInc.length > 8 || !rawInc.every((s) => typeof s === "string" && s.trim() && s.length <= 120)) return null;
   let commandRegex = "";
-  if (raw.where?.commandRegex !== undefined) {
+  if (raw.where.commandRegex !== undefined) {
     if (!isSafeRegexPattern(raw.where.commandRegex)) return null;
     commandRegex = raw.where.commandRegex;
   }
-  const exitCodes = Array.isArray(raw.failureSignature?.exitCodes)
-    ? [...new Set(raw.failureSignature.exitCodes.filter((n) => Number.isSafeInteger(n) && n >= -1 && n <= 255))].slice(0, 8)
-    : [];
-  const substrings = Array.isArray(raw.failureSignature?.substrings)
-    ? raw.failureSignature.substrings.filter((s) => typeof s === "string" && s.trim() && s.length <= 200).slice(0, 8)
-    : [];
-  if (!substrings.length && !(exitCodes.length && (commandIncludes.length || commandRegex))) return null;
+  const rawCodes = raw.failureSignature?.exitCodes ?? [], rawSubs = raw.failureSignature?.substrings ?? [];
+  if (!Array.isArray(rawCodes) || rawCodes.length > 8 || !rawCodes.every((n) => Number.isSafeInteger(n) && n >= -1 && n <= 255)) return null;
+  if (!Array.isArray(rawSubs) || rawSubs.length > 8 || !rawSubs.every((s) => typeof s === "string" && s.trim() && s.length <= 200)) return null;
+  const tools = [...new Set(rawTools)], events = [...new Set(rawEvents)], exitCodes = [...new Set(rawCodes)];
+  if (!rawSubs.length && !(exitCodes.length && (rawInc.length || commandRegex))) return null;
   const passingShape = typeof raw.passingShape === "string" ? raw.passingShape.replace(/\s+/g, " ").trim() : "";
   if (passingShape.length < 8 || passingShape.length > 280 || SECRET_TOKEN_RE.test(passingShape)) return null;
-  return deepFreeze({ id, where: { tools, commandIncludes, commandRegex, events }, failureSignature: { exitCodes, substrings }, passingShape });
+  return deepFreeze({ id, where: { tools, commandIncludes: [...rawInc], commandRegex, events }, failureSignature: { exitCodes, substrings: [...rawSubs] }, passingShape });
 }
 
 export function normalizeFailureCatalog(rawFile, baseCatalog = DEFAULT_FAILURE_GUIDANCE) {
@@ -543,11 +536,11 @@ export function matchFailureGuidance(entries, obs) {
   const matched = [];
   for (const entry of entries) {
     if (!entry?.where?.tools?.includes(obs.tool) || !entry.where.events.includes("tool.call")) continue;
-    if (entry.where.commandIncludes.some((inc) => !cmdSlice.includes(inc))) continue;
-    if (entry.where.commandRegex && !new RegExp(entry.where.commandRegex).test(cmdSlice)) continue;
     const sig = entry.failureSignature;
     if (sig.exitCodes.length > 0 && (obs.exitCode === null || !sig.exitCodes.includes(obs.exitCode))) continue;
     if (sig.substrings.some((sub) => !outSlice.includes(sub))) continue;
+    if (entry.where.commandIncludes.some((inc) => !cmdSlice.includes(inc))) continue;
+    if (entry.where.commandRegex && !new RegExp(entry.where.commandRegex).test(cmdSlice)) continue;
     matched.push(entry);
     if (matched.length >= 3) break;
   }
@@ -717,9 +710,9 @@ async function readJsonFileIfSmall($, relPath, cwd, maxBytes = 65536) {
   const target = resolvePath(relPath, cwd, isWinPath(cwd));
   if (!target) return undefined;
   const stat = await safeStat($, target);
-  if (stat?.kind !== "file" || (typeof stat.size === "number" && stat.size > maxBytes)) return undefined;
+  if (stat?.kind !== "file" || (maxBytes > 0 && typeof stat.size === "number" && stat.size > maxBytes)) return undefined;
   const raw = await safeRead($, target);
-  if (typeof raw !== "string" || !raw.trim()) return undefined;
+  if (typeof raw !== "string" || !raw.trim() || (maxBytes > 0 && utf8ByteLength(raw) > maxBytes)) return undefined;
   try {
     return JSON.parse(raw);
   } catch {
@@ -731,8 +724,8 @@ async function loadLearningSnapshot($) {
   const envMode = await safeEnvLearnMode($);
   const cwd = await safeCwd($);
   const [parsedFile, parsedFailures] = await Promise.all([
-    readJsonFileIfSmall($, LEARN_CONFIG_REL, cwd),
-    readJsonFileIfSmall($, FAILURE_CONFIG_REL, cwd),
+    readJsonFileIfSmall($, LEARN_CONFIG_REL, cwd, 0),
+    readJsonFileIfSmall($, FAILURE_CONFIG_REL, cwd, 65536),
   ]);
   const config = normalizeLearningConfig(parsedFile, envMode);
   const failureEntries = Object.freeze(normalizeFailureCatalog(parsedFailures));

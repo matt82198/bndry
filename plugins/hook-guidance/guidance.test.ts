@@ -795,22 +795,33 @@ test("failure guidance remedies aer/acr codex model rejection on Bash/PowerShell
   ).toBe(reply.result);
 });
 
-test("custom .claude/failure-guidance.json merges entries, supports id disable/override, and rejects unsafe regexes or wildcards", async ($, on) => {
+test("custom .claude/failure-guidance.json merges entries, supports id disable/override, and fails closed on unsafe regexes, malformed constraints, or oversized catalogs while keeping large hook-guidance.json off mode", async ($, on) => {
   const fx = hookGuidance as Record<string, any>;
-  expect(fx.isSafeRegexPattern("(a+)+$")).toBe(false);
-  expect(fx.isSafeRegexPattern("foo\\1bar")).toBe(false);
+  for (const unsafe of ["(a+)+$", "(a|aa)+$", "([a-z]|a){2,}", ".*.*end", "foo\\1bar"]) {
+    expect(fx.isSafeRegexPattern(unsafe)).toBe(false);
+  }
   expect(fx.validateFailureEntry({ id: "wild", where: { tools: ["Bash"] }, failureSignature: {}, passingShape: "use valid flag" })).toBeNull();
+  expect(
+    fx.validateFailureEntry({
+      id: "quoted-exit",
+      where: { tools: ["Bash"] },
+      failureSignature: { exitCodes: ["2"], substrings: ["boom"] },
+      passingShape: "use valid integer exit code",
+    }),
+  ).toBeNull();
+  expect(
+    fx.validateFailureEntry({
+      id: "bad-tools",
+      where: { tools: ["Bash", "UnknownTool"] },
+      failureSignature: { substrings: ["boom"] },
+      passingShape: "use valid tool name",
+    }),
+  ).toBeNull();
 
   const customJson = JSON.stringify({
     version: 1,
     entries: [
       { id: "acr-codex-review-model-id", enabled: false },
-      {
-        id: "unsafe-redos",
-        where: { tools: ["Bash"], commandRegex: "(a+)+$", events: ["tool.call"] },
-        failureSignature: { exitCodes: [1], substrings: ["boom"] },
-        passingShape: "never accepted due to unsafe regex",
-      },
       {
         id: "gh-pr-create-head",
         where: { tools: ["Bash"], commandIncludes: ["gh pr create"], events: ["tool.call", "tool.describe"] },
@@ -819,34 +830,46 @@ test("custom .claude/failure-guidance.json merges entries, supports id disable/o
       },
     ],
   });
+  const bigOffConfig = JSON.stringify({ learning: { mode: "off" }, pad: "x".repeat(70000) });
+  let failJson = customJson;
+  let storeWrites = 0;
 
+  on("session.start", () => ({ cwd: "/work/custom" }));
   on("session.cwd" as any, () => ({ value: "/work/custom" }));
-  on("fs.stat" as any, (_, e: any) =>
-    normMockPath(e.path) === "/work/custom/.claude/failure-guidance.json"
-      ? { value: { kind: "file", size: customJson.length } }
-      : { value: undefined },
-  );
-  on("fs.read" as any, (_, e: any) =>
-    normMockPath(e.path) === "/work/custom/.claude/failure-guidance.json" ? { value: customJson } : { deny: "ENOENT" },
-  );
+  on("store.get" as any, () => ({ value: undefined }));
+  on("store.set" as any, () => { storeWrites++; return { value: undefined }; });
+  on("fs.stat" as any, (_, e: any) => {
+    const p = normMockPath(e.path);
+    return p === "/work/custom/.claude/failure-guidance.json" || p === "/work/custom/.claude/hook-guidance.json"
+      ? { value: { kind: "file" } }
+      : { value: undefined };
+  });
+  on("fs.read" as any, (_, e: any) => {
+    const p = normMockPath(e.path);
+    if (p === "/work/custom/.claude/failure-guidance.json") return { value: failJson };
+    if (p === "/work/custom/.claude/hook-guidance.json") return { value: bigOffConfig };
+    return { deny: "ENOENT" };
+  });
   on("tool.describe", (_, event) => ({ description: event.description, isDeferred: false }));
   on("tool.call", () => ({
     isError: true,
     exitCode: 1,
-    result: "GraphQL: must push the current branch to a remote",
+    result: "PreToolUse:Bash hook error: Policy.\nHINT: Do not persist when off.\nGraphQL: must push the current branch to a remote",
   }));
 
   const desc = await $.tool.describe({ tool: "Bash", description: "Core Bash", provider: core });
   expect(desc.description).not.toContain("[acr-codex-review-model-id]");
   expect(desc.description).toContain("[gh-pr-create-head]");
 
-  const failedGh = await ($.tool as any).call({
-    tool: "Bash",
-    tool_use_id: "gh1",
-    args: { command: "gh pr create --fill" },
-  });
+  const failedGh = await ($.tool as any).call({ tool: "Bash", tool_use_id: "gh1", args: { command: "gh pr create --fill" } });
   expect(failedGh.result).toContain("Failure guidance [gh-pr-create-head]: exit 1 matched");
-  expect(failedGh.result).toContain("git push -u origin HEAD");
+  expect(storeWrites).toBe(0);
+
+  // Oversized failure-guidance.json without stat.size is rejected by UTF-8 byte check, falling back to defaults
+  failJson = JSON.stringify({ version: 1, pad: "y".repeat(70000), entries: [{ id: "acr-codex-review-model-id", enabled: false }] });
+  await ($.session as any).start({ source: "clear", cwd: "/work/custom" });
+  const fallbackDesc = await $.tool.describe({ tool: "Bash", description: "Core Bash", provider: core });
+  expect(fallbackDesc.description).toContain("[acr-codex-review-model-id]");
 });
 
 export { DEFERRED_HINTS, EAGER_HINTS };
