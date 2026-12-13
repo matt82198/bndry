@@ -943,8 +943,7 @@ test("hash-chained WAL removes 64-entry cap, rejects torn/tampered lines fail-cl
   const idx = hookGuidance.projectWal(verified.entries);
   expect([verified.ok, verified.entries.length, idx.rules.size, idx.cursor]).toEqual([true, 80, 80, 80]);
   expect(hookGuidance.parseAndVerifyWal(lines.join("\n") + '\n{"v":2,"seq":81').ok).toBe(false);
-  const badLines = [...lines];
-  badLines[10] = JSON.stringify({ ...JSON.parse(lines[10]), rule: "Injected rule" });
+  const badLines = lines.with(10, JSON.stringify({ ...JSON.parse(lines[10]), rule: "Injected rule" }));
   expect(hookGuidance.parseAndVerifyWal(badLines.join("\n")).ok).toBe(false);
   const e81 = hookGuidance.createWalEntry(prev, 81, { ts: t0 + 81, kind: "redenied", sessionId: "s-1", tool: "Bash", stem: "bash::rule-alpha-1", rule: "Deterministic rule alpha-1 for bash" });
   const e82 = hookGuidance.createWalEntry(e81.entryHash, 82, { ts: t0 + 82, kind: "rerouted_ok", sessionId: "s-1", tool: "Bash", stem: "bash::rule-alpha-1", rule: "" });
@@ -957,7 +956,7 @@ test("hash-chained WAL removes 64-entry cap, rejects torn/tampered lines fail-cl
 test("a changed gate requires fresh WAL evidence and cannot revive an old rule", () => {
   const stem = "bash::lint", old = "Run lint first.", next = "Run checks first.";
   const v1 = hookGuidance.sha256Hex("v1"), v2 = hookGuidance.sha256Hex("v2");
-  function replay(kind: string, rule: string) {
+  function replay(kind: string, rule: string, delayed = false) {
     const idx = hookGuidance.createWalIndex();
     function append(kind: string, sessionId: string, rule: string, gateSha256 = "") {
       const seq = idx.cursor + 1;
@@ -966,15 +965,15 @@ test("a changed gate requires fresh WAL evidence and cannot revive an old rule",
     }
     append("deny", "a", old, v1);
     expect(append("deny", "b", old, v1)).toEqual({ Bash: [old] });
-    expect(append("gate_changed", "b", "", v2)).toEqual({});
-    const first = append(kind, "c", rule);
+    if (!delayed) expect(append("gate_changed", "b", "", v2)).toEqual({});
+    const first = append(kind, "c", rule, delayed ? v2 : "");
+    if (delayed) expect(append("gate_changed", "c", "", v2)).toEqual({});
     const rec = idx.rules.get(stem);
     expect([rec.count, rec.sessions, rec.rule]).toEqual([1, ["c"], rule]);
-    const second = append("deny", "c", rule);
-    const third = append("deny", "d", rule);
-    return [first, second, third, append("gate_changed", "d", "", v2)];
+    return [first, append("deny", "c", rule), append("deny", "d", rule), append("gate_changed", "d", "", v2)];
   }
   expect(replay("deny", next)).toEqual([{}, {}, { Bash: [next] }, { Bash: [next] }]);
+  expect(replay("deny", next, true)).toEqual([{}, {}, { Bash: [next] }, { Bash: [next] }]);
   expect(replay("redenied", "")).toEqual([{}, {}, {}, {}]);
 });
 
@@ -1031,6 +1030,9 @@ test("correctly hashed object session IDs cannot satisfy WAL minSessions after J
 test("WAL rejects invalid payload types and discards the valid prefix despite matching hashes", () => {
   const p = { ts: 1000, kind: "deny", sessionId: "s", tool: "Bash", stem: "bash::lint", rule: "Run lint first." };
   const first = hookGuidance.createWalEntry(hookGuidance.WAL_GENESIS_HASH, 1, p);
+  for (const kind of ["rerouted_ko", undefined, null, ["deny"]]) {
+    expect(() => hookGuidance.createWalEntry(first.entryHash, 2, { ...p, kind })).toThrow("Invalid WAL kind");
+  }
   for (const patch of [{ sessionId: 1 }, { tool: ["Bash"] }, { stem: {} }, { rule: false }, { gateSha256: null }, { cardSha256: undefined }]) {
     const e = { ...hookGuidance.createWalEntry(first.entryHash, 2, p), ...patch };
     e.entryHash = hookGuidance.computeWalEntryHash(e);
@@ -1056,6 +1058,10 @@ test("incremental WAL rejects tampering, gaps and wrong predecessors before chan
   }
   for (const batch of [[tampered], [second, { ...third, rule: "Skip lint." }], [third], [second, hookGuidance.createWalEntry(second.entryHash, 4, event)], [second, gap]]) {
     hookGuidance.projectWal(batch, idx);
+    expect(state()).toEqual(before);
+  }
+  for (const seq of [null, false, "", "1", 0, -1, 0.5]) {
+    hookGuidance.projectWal([second, { ...first, seq }], idx);
     expect(state()).toEqual(before);
   }
   hookGuidance.projectWal([first, second, third], idx);

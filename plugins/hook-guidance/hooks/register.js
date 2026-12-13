@@ -469,9 +469,10 @@ export function computeWalEntryHash(e) {
 }
 
 export function createWalEntry(prevHash, seq, p) {
+  const kind = p?.kind;
+  if (!WAL_KINDS.has(kind)) throw new TypeError("Invalid WAL kind");
   const base = {
-    v: 2, seq, ts: Number.isFinite(Number(p?.ts)) ? Math.trunc(Number(p.ts)) : Date.now(),
-    kind: WAL_KINDS.has(p?.kind) ? p.kind : "deny",
+    v: 2, seq, kind, ts: Number.isFinite(Number(p?.ts)) ? Math.trunc(Number(p.ts)) : Date.now(),
     sessionId: typeof p?.sessionId === "string" ? p.sessionId : "",
     tool: typeof p?.tool === "string" ? p.tool.trim() : "",
     stem: typeof p?.stem === "string" ? p.stem.trim() : "",
@@ -532,8 +533,8 @@ function foldWalEntry(index, e) {
   if (e.kind === "deny" || e.kind === "redenied") {
     if (!e.stem || !e.tool) return index;
     let rec = index.rules.get(e.stem);
-    if (!rec || rec.invalidated) {
-      // Keep the gate hash from gate_changed, but start its evidence with this denial.
+    if (!rec || rec.invalidated || (e.gateSha256 && e.gateSha256 !== rec.gateSha256)) {
+      // A denial can reveal a new gate before gate_changed arrives.
       const gateSha256 = e.gateSha256 || rec?.gateSha256 || "";
       rec = { stem: e.stem, tool: e.tool, rule: e.rule, count: 0, sessions: [], firstSeen: e.ts, lastSeen: e.ts, reroutedOk: 0, redenied: 0, gateSha256, cardSha256: e.cardSha256, invalidated: false };
       index.rules.set(e.stem, rec);
@@ -541,7 +542,6 @@ function foldWalEntry(index, e) {
     rec.count += 1;
     if (e.kind === "redenied") rec.redenied += 1;
     if (e.rule) rec.rule = e.rule;
-    if (e.gateSha256) rec.gateSha256 = e.gateSha256;
     if (e.cardSha256) rec.cardSha256 = e.cardSha256;
     rec.invalidated = false; rec.firstSeen = Math.min(rec.firstSeen, e.ts); rec.lastSeen = Math.max(rec.lastSeen, e.ts);
     if (e.sessionId && !rec.sessions.includes(e.sessionId)) rec.sessions.push(e.sessionId);
@@ -571,10 +571,9 @@ export function projectWal(entries, existingIndex = null) {
   // Check the entire new suffix before mutating any rule or session state.
   let { cursor, headHash } = index;
   for (const e of entries) {
-    if (e && e.seq <= index.cursor) continue;
+    if (Number.isSafeInteger(e?.seq) && e.seq > 0 && e.seq <= index.cursor) continue;
     if (walEntryError(cursor, headHash, e)) return index;
-    cursor = e.seq;
-    headHash = e.entryHash;
+    cursor = e.seq; headHash = e.entryHash;
   }
   for (const e of entries) if (e.seq > index.cursor) foldWalEntry(index, e);
   return index;
