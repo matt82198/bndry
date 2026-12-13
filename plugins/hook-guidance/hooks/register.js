@@ -986,45 +986,46 @@ export function upsertFailureGuidanceCatalog(existingText, parsed, candidatesTex
     if (parsed.cmd === "promote") {
       if (!parsed.candidate || typeof candidatesText !== "string" || utf8ByteLength(candidatesText) > 65536) return { ok: false, exitCode: 2, error: "Missing or unreadable candidates file" };
       let cDoc;
-      try { cDoc = JSON.parse(candidatesText); } catch { return { ok: false, exitCode: 2, error: "Candidates file is not valid JSON" }; }
-      const hits = (Array.isArray(cDoc?.entries) ? cDoc.entries : []).filter((c) => isPlainObj(c) && (c.key === parsed.candidate || c.commandStem === parsed.candidate));
+      try {
+        cDoc = JSON.parse(candidatesText);
+        if (isPlainObj(cDoc) && FAILURE_CANDIDATES_KEY in cDoc) {
+          cDoc = typeof cDoc[FAILURE_CANDIDATES_KEY] === "string" ? JSON.parse(cDoc[FAILURE_CANDIDATES_KEY]) : cDoc[FAILURE_CANDIDATES_KEY];
+        }
+      } catch { return { ok: false, exitCode: 2, error: "Candidates file is not valid JSON" }; }
+      if (!isPlainObj(cDoc) || cDoc.version !== 1 || !Array.isArray(cDoc.entries) || Object.keys(cDoc).some((k) => k !== "version" && k !== "entries")) {
+        return { ok: false, exitCode: 2, error: "Invalid candidates file header" };
+      }
+      const hits = cDoc.entries.filter((c) => isPlainObj(c) && (c.key === parsed.candidate || c.commandStem === parsed.candidate));
       if (hits.length !== 1) return { ok: false, exitCode: 2, error: hits.length ? "Ambiguous candidate stem; pass exact candidate key" : "Candidate not found" };
       const rawSig = typeof hits[0].signature === "string" ? hits[0].signature.trim() : "", cand = extractFailureCandidate(hits[0]);
       if (!cand || !rawSig || SECRET_TOKEN_RE.test(rawSig) || (!parsed.substrings.length && (PLACEHOLDER_TOKEN_RE.test(rawSig) || PLACEHOLDER_TOKEN_RE.test(cand.signature)))) {
         return { ok: false, exitCode: 2, error: "Candidate signature requires explicit --substring" };
       }
       draft = {
-        id: parsed.id,
+        id: parsed.id, passingShape: parsed.passingShape,
         where: { tools: [cand.tool], commandIncludes: cand.commandStem.split(" ").filter(Boolean), events: parsed.events.length ? parsed.events : ["tool.call", "tool.describe"] },
         failureSignature: { exitCodes: [cand.exitCode], substrings: parsed.substrings.length ? parsed.substrings : [cand.signature] },
-        passingShape: parsed.passingShape,
       };
     } else {
       draft = {
-        id: parsed.id,
+        id: parsed.id, passingShape: parsed.passingShape,
         where: {
-          tools: parsed.tools.length ? parsed.tools : ["Bash", "PowerShell"],
-          events: parsed.events.length ? parsed.events : ["tool.call", "tool.describe"],
-          ...(parsed.commandIncludes.length ? { commandIncludes: parsed.commandIncludes } : {}),
-          ...(parsed.commandGlob ? { commandGlob: parsed.commandGlob } : {}),
+          tools: parsed.tools.length ? parsed.tools : ["Bash", "PowerShell"], events: parsed.events.length ? parsed.events : ["tool.call", "tool.describe"],
+          ...(parsed.commandIncludes.length ? { commandIncludes: parsed.commandIncludes } : {}), ...(parsed.commandGlob ? { commandGlob: parsed.commandGlob } : {}),
           ...(Object.keys(parsed.flagValues).length ? { flagValues: parsed.flagValues } : {}),
         },
         failureSignature: { ...(parsed.exitCodes.length ? { exitCodes: parsed.exitCodes } : {}), ...(parsed.substrings.length ? { substrings: parsed.substrings } : {}) },
-        passingShape: parsed.passingShape,
       };
     }
     const v = validateFailureEntry(draft);
     if (!v) return { ok: false, exitCode: 2, error: "Entry failed schema validation" };
     entryToWrite = {
-      id: v.id,
+      id: v.id, passingShape: v.passingShape,
       where: {
-        tools: [...v.where.tools], ...(v.where.commandIncludes.length ? { commandIncludes: [...v.where.commandIncludes] } : {}),
-        ...(v.where.commandGlob ? { commandGlob: v.where.commandGlob } : {}),
-        ...(Object.keys(v.where.flagValues).length ? { flagValues: JSON.parse(JSON.stringify(v.where.flagValues)) } : {}),
-        events: [...v.where.events],
+        tools: [...v.where.tools], events: [...v.where.events], ...(v.where.commandIncludes.length ? { commandIncludes: [...v.where.commandIncludes] } : {}),
+        ...(v.where.commandGlob ? { commandGlob: v.where.commandGlob } : {}), ...(Object.keys(v.where.flagValues).length ? { flagValues: JSON.parse(JSON.stringify(v.where.flagValues)) } : {}),
       },
       failureSignature: { ...(v.failureSignature.exitCodes.length ? { exitCodes: [...v.failureSignature.exitCodes] } : {}), ...(v.failureSignature.substrings.length ? { substrings: [...v.failureSignature.substrings] } : {}) },
-      passingShape: v.passingShape,
     };
   }
   const entries = [...loaded.doc.entries.filter((e) => String(e?.id ?? "").trim() !== entryToWrite.id), entryToWrite];
@@ -1042,16 +1043,22 @@ export function runIntakeCli(argv, io) {
   const targetPath = resolvePath(parsed.file || FAILURE_CONFIG_REL, cwd, win);
   const candPath = parsed.cmd === "promote" ? resolvePath(parsed.candidatesFile || FAILURE_CANDIDATES_REL, cwd, win) : "";
   if (!targetPath || (parsed.cmd === "promote" && !candPath)) { io.stderr?.("Invalid target file path"); return 2; }
-  try {
-    const res = upsertFailureGuidanceCatalog(io.readFile(targetPath), parsed, parsed.cmd === "promote" ? io.readFile(candPath) : null);
-    if (!res.ok) { io.stderr?.(res.error); return 2; }
-    if (res.write) io.writeFile(targetPath, res.serialized);
-    for (const line of res.lines) io.stdout?.(line);
-    return 0;
-  } catch (err) {
-    io.stderr?.(String(err?.message || err));
+  const exec = () => {
+    const cands = parsed.cmd === "promote" ? (io.readFile(candPath) ?? (!parsed.candidatesFile ? io.readCandidatesStore?.() ?? null : null)) : null;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const before = io.readFile(targetPath), res = upsertFailureGuidanceCatalog(before, parsed, cands);
+      if (!res.ok) { io.stderr?.(res.error); return 2; }
+      if (!res.write) { for (const line of res.lines) io.stdout?.(line); return 0; }
+      if (io.readFile(targetPath) !== before) continue;
+      io.writeFile(targetPath, res.serialized);
+      for (const line of res.lines) io.stdout?.(line);
+      return 0;
+    }
+    io.stderr?.("Concurrent catalog modification detected; retry command");
     return 2;
-  }
+  };
+  try { return typeof io.withLock === "function" ? io.withLock(targetPath, exec) : exec(); }
+  catch (err) { io.stderr?.(String(err?.message || err)); return 2; }
 }
 
 function resolvePath(raw, cwd, win) {
@@ -1244,6 +1251,10 @@ async function loadLearningSnapshot($) {
   return { mode: config.mode, config, promotedByTool, legacyPromoted, failureEntries, walIndex, walLines, walCorrupt: !verified.ok, walPath, contextCardPointers };
 }
 
+async function safeStoreRead($, key) {
+  try { return { ok: true, value: await $.store.get(key) }; } catch { return { ok: false, value: undefined }; }
+}
+
 async function appendWalAndProject($, snap, payloads) {
   if (!snap || snap.walCorrupt || snap.mode === "off" || !payloads.length) return;
   for (const p of payloads) {
@@ -1260,8 +1271,9 @@ async function appendWalAndProject($, snap, payloads) {
 }
 
 async function persistFailureCandidate($, obs, sessionId, config) {
-  const rawStore = await safeStoreGet($, FAILURE_CANDIDATES_KEY);
-  const nextStore = recordFailureCandidateInStore(rawStore, { ...obs, sessionId, nowMs: Date.now() }, config);
+  const read = await safeStoreRead($, FAILURE_CANDIDATES_KEY);
+  if (!read.ok) return;
+  const nextStore = recordFailureCandidateInStore(read.value, { ...obs, sessionId, nowMs: Date.now() }, config);
   await safeStoreSet($, FAILURE_CANDIDATES_KEY, nextStore);
 }
 
