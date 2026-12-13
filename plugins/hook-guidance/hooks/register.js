@@ -6,6 +6,7 @@ export const CAPABILITIES = Object.freeze([
   "worker-routing",
   "adaptive-learning",
   "pr-review-guidance",
+  "failure-guidance",
 ]);
 
 const REVIEW_HINT = [
@@ -74,13 +75,39 @@ export const LEARNABLE_TOOLS = Object.freeze([
 
 const DEFERRED_TOOL_SET = new Set(["Agent", "Task", "SendMessage"]);
 const CUE_TOOLS = new Set(["Read", "Bash", "PowerShell", "Grep"]);
+const LEARNABLE_SET = new Set(LEARNABLE_TOOLS);
 const LEARN_STORE_KEY = "learned-hook-rules";
 const LEARN_CONFIG_REL = ".claude/hook-guidance.json";
+const FAILURE_CONFIG_REL = ".claude/failure-guidance.json";
 const LEARNED_PREFIX = "Learned hook rules: ";
+const KNOWN_SHAPES_PREFIX = "Known command shapes: ";
+const MAX_FAILURE_DESCRIBE_BYTES = 450;
+const MAX_FAILURE_ENTRIES = 64;
 const MAX_RULE_CHARS = 160;
 const MAX_STORE_ENTRIES = 64;
 const MAX_SESSIONS_PER_ENTRY = 8;
 const MS_PER_DAY = 86_400_000;
+
+function deepFreeze(value) {
+  if (!value || typeof value !== "object" || Object.isFrozen(value)) return value;
+  for (const key of Object.keys(value)) deepFreeze(value[key]);
+  return Object.freeze(value);
+}
+
+export const DEFAULT_FAILURE_GUIDANCE = deepFreeze({
+  version: 1,
+  entries: [{
+    id: "acr-codex-review-model-id",
+    where: {
+      tools: ["Bash", "PowerShell"],
+      commandIncludes: ["aesop-code-review", "pr-check"],
+      flagValues: { "--review-model": ["codex", "codex:gpt-6.3-astra"] },
+      events: ["tool.call", "tool.describe"],
+    },
+    failureSignature: { exitCodes: [2], substrings: ["Codex rejected model gpt-6.3-astra for this ChatGPT account"] },
+    passingShape: "Pass an explicit account-supported model ID: aesop-code-review pr-check ... --review-model codex:gpt-6.2-astra",
+  }],
+});
 
 const TOKEN_RE = /&&|\|\||[;|\n]|'([^']*)'|"((?:\\.|[^"\\])*)"|([^\s;&|'"]+)/g;
 const SHELL_SKIP = new Set([
@@ -419,6 +446,167 @@ export function selectPromotedRules(rawStore, config, nowMs = Date.now()) {
   return out;
 }
 
+const SECRET_TOKEN_RE =
+  /\b(?:sk-[A-Za-z0-9_-]{10,}|gh[pousr]_[A-Za-z0-9_]{10,}|github_pat_[A-Za-z0-9_]{10,}|(?:AKIA|ASIA)[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{8,}|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})\b/;
+
+const isPlainObj = (v) => Boolean(v) && typeof v === "object" && !Array.isArray(v);
+const WHERE_KEYS = new Set(["tools", "events", "commandIncludes", "commandGlob", "flagValues"]);
+const SIG_KEYS = new Set(["exitCodes", "substrings"]);
+
+export function matchLinearGlob(glob, text) {
+  if (typeof glob !== "string" || typeof text !== "string" || !glob || glob.length > 240) return false;
+  let gi = 0, ti = 0, starIdx = -1, matchIdx = 0;
+  while (ti < text.length) {
+    if (gi < glob.length && (glob[gi] === "?" || glob[gi] === text[ti])) { gi++; ti++; }
+    else if (gi < glob.length && glob[gi] === "*") { starIdx = gi++; matchIdx = ti; }
+    else if (starIdx !== -1) { gi = starIdx + 1; ti = ++matchIdx; }
+    else return false;
+  }
+  while (gi < glob.length && glob[gi] === "*") gi++;
+  return gi === glob.length;
+}
+
+function extractCommandWords(cmdSlice) {
+  const words = [];
+  let prevEnd = -1;
+  for (const m of cmdSlice.matchAll(TOKEN_RE)) {
+    const piece = m[1] !== undefined ? m[1] : m[2] !== undefined ? m[2].replace(/\\(["\\])/g, "$1") : m[3];
+    if (piece === undefined) { words.push(null); prevEnd = -1; }
+    else if (prevEnd === m.index && typeof words[words.length - 1] === "string") words[words.length - 1] += piece;
+    else words.push(piece);
+    if (piece !== undefined) prevEnd = m.index + m[0].length;
+  }
+  return words;
+}
+
+function matchesFlagValues(flagValues, words) {
+  for (const [flag, allowed] of Object.entries(flagValues)) {
+    let hit = false;
+    const eqPrefix = flag + "=";
+    for (let i = 0; i < words.length; i++) {
+      const w = words[i];
+      if (typeof w !== "string") continue;
+      if (w === flag && typeof words[i + 1] === "string" && allowed.includes(words[i + 1])) { hit = true; break; }
+      if (w.startsWith(eqPrefix) && allowed.includes(w.slice(eqPrefix.length))) { hit = true; break; }
+    }
+    if (!hit) return false;
+  }
+  return true;
+}
+
+export function validateFailureEntry(raw) {
+  if (!isPlainObj(raw) || raw.enabled === false || !isPlainObj(raw.where)) return null;
+  if (Object.keys(raw.where).some((k) => !WHERE_KEYS.has(k))) return null;
+  if (raw.failureSignature !== undefined && (!isPlainObj(raw.failureSignature) || Object.keys(raw.failureSignature).some((k) => !SIG_KEYS.has(k)))) return null;
+  const id = typeof raw.id === "string" ? raw.id.trim() : "";
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{1,63}$/.test(id)) return null;
+  const rawTools = raw.where.tools;
+  const rawEvents = raw.where.events === undefined ? ["tool.call"] : raw.where.events;
+  const rawInc = raw.where.commandIncludes === undefined ? [] : raw.where.commandIncludes;
+  if (!Array.isArray(rawTools) || !rawTools.length || !rawTools.every((t) => typeof t === "string" && LEARNABLE_SET.has(t))) return null;
+  if (!Array.isArray(rawEvents) || !rawEvents.length || !rawEvents.every((e) => e === "tool.call" || e === "tool.describe")) return null;
+  if (!Array.isArray(rawInc) || rawInc.length > 8 || !rawInc.every((s) => typeof s === "string" && s.trim() && s.length <= 120)) return null;
+  let commandGlob = "";
+  if (raw.where.commandGlob !== undefined) {
+    if (typeof raw.where.commandGlob !== "string" || !raw.where.commandGlob.trim() || raw.where.commandGlob.length > 240) return null;
+    commandGlob = raw.where.commandGlob;
+  }
+  const flagValues = {};
+  if (raw.where.flagValues !== undefined) {
+    if (!isPlainObj(raw.where.flagValues) || Object.keys(raw.where.flagValues).length > 8) return null;
+    for (const [k, vals] of Object.entries(raw.where.flagValues)) {
+      if (!/^--?[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(k)) return null;
+      if (!Array.isArray(vals) || !vals.length || vals.length > 8 || !vals.every((v) => typeof v === "string" && v.length > 0 && v.length <= 120)) return null;
+      flagValues[k] = [...new Set(vals)];
+    }
+  }
+  const sigObj = raw.failureSignature ?? {};
+  const rawCodes = sigObj.exitCodes === undefined ? [] : sigObj.exitCodes;
+  const rawSubs = sigObj.substrings === undefined ? [] : sigObj.substrings;
+  if (!Array.isArray(rawCodes) || rawCodes.length > 8 || !rawCodes.every((n) => Number.isSafeInteger(n) && n >= -1 && n <= 255)) return null;
+  if (!Array.isArray(rawSubs) || rawSubs.length > 8 || !rawSubs.every((s) => typeof s === "string" && s.trim() && s.length <= 200)) return null;
+  const tools = [...new Set(rawTools)], events = [...new Set(rawEvents)], exitCodes = [...new Set(rawCodes)];
+  const hasCmd = rawInc.length > 0 || Boolean(commandGlob) || Object.keys(flagValues).length > 0;
+  if (!rawSubs.length && !(exitCodes.length && hasCmd)) return null;
+  const passingShape = typeof raw.passingShape === "string" ? raw.passingShape.replace(/\s+/g, " ").trim() : "";
+  if (passingShape.length < 8 || passingShape.length > 280 || SECRET_TOKEN_RE.test(passingShape)) return null;
+  return deepFreeze({ id, where: { tools, commandIncludes: [...rawInc], commandGlob, flagValues, events }, failureSignature: { exitCodes, substrings: [...rawSubs] }, passingShape });
+}
+
+export function normalizeFailureCatalog(rawFile, baseCatalog = DEFAULT_FAILURE_GUIDANCE) {
+  if (isPlainObj(rawFile) && rawFile.enabled === false) return [];
+  const byId = new Map();
+  for (const item of Array.isArray(baseCatalog?.entries) ? baseCatalog.entries : []) {
+    const valid = validateFailureEntry(item);
+    if (valid) byId.set(valid.id, valid);
+  }
+  for (const item of isPlainObj(rawFile) && Array.isArray(rawFile.entries) ? rawFile.entries : []) {
+    if (!isPlainObj(item)) continue;
+    const id = typeof item.id === "string" ? item.id.trim() : "";
+    if (item.enabled === false && id) byId.delete(id);
+    else { const valid = validateFailureEntry(item); if (valid) byId.set(valid.id, valid); }
+  }
+  return [...byId.values()].slice(0, MAX_FAILURE_ENTRIES);
+}
+
+const DEFAULT_NORMALIZED_FAILURES = Object.freeze(normalizeFailureCatalog(undefined));
+
+function parseExitCodeFromText(text) {
+  const m = String(text ?? "").match(/\b(?:exit(?:ed with)?\s+code|exit_code)\s*[:=]?\s*(-?\d{1,3})\b/i);
+  const code = m ? Number(m[1]) : NaN;
+  return Number.isSafeInteger(code) && code >= -1 && code <= 255 ? code : null;
+}
+
+export function extractFailureObservation(event, answered) {
+  if (!answered || typeof answered !== "object" || answered.deny !== undefined) return null;
+  const hasStructured = answered.exitCode !== undefined || answered.exit_code !== undefined;
+  const rawExit = answered.exitCode !== undefined ? answered.exitCode : answered.exit_code;
+  const validExit = Number.isSafeInteger(rawExit) && rawExit >= -1 && rawExit <= 255;
+  if (answered.isError !== true && !(validExit && rawExit !== 0)) return null;
+  const output = [answered.result, answered.text, answered.stderr, answered.stdout, answered.error].filter((v) => typeof v === "string" && v).join("\n");
+  const exitCode = hasStructured ? (validExit ? rawExit : null) : parseExitCodeFromText(output);
+  const command = typeof event?.args?.command === "string" ? event.args.command : typeof event?.command === "string" ? event.command : "";
+  return { tool: typeof event?.tool === "string" ? event.tool : "", command, exitCode, output };
+}
+
+export function matchFailureGuidance(entries, obs) {
+  if (!obs || !Array.isArray(entries) || !entries.length) return [];
+  const cmdSlice = String(obs.command ?? "").slice(0, 4096), outSlice = String(obs.output ?? "").slice(0, 16384);
+  let words = null;
+  const matched = [];
+  for (const entry of entries) {
+    if (!entry?.where?.tools?.includes(obs.tool) || !entry.where.events.includes("tool.call")) continue;
+    const sig = entry.failureSignature;
+    if (sig.exitCodes.length > 0 && (obs.exitCode === null || !sig.exitCodes.includes(obs.exitCode))) continue;
+    if (sig.substrings.some((sub) => !outSlice.includes(sub)) || entry.where.commandIncludes.some((inc) => !cmdSlice.includes(inc))) continue;
+    if (entry.where.commandGlob && !matchLinearGlob(entry.where.commandGlob, cmdSlice)) continue;
+    if (Object.keys(entry.where.flagValues).length > 0 && !matchesFlagValues(entry.where.flagValues, (words = words ?? extractCommandWords(cmdSlice)))) continue;
+    matched.push(entry);
+    if (matched.length >= 3) break;
+  }
+  return matched;
+}
+
+export function formatFailureGuidanceBlock(entries, obs) {
+  return entries.map((e) => {
+    const exitLabel = obs?.exitCode !== null && obs?.exitCode !== undefined ? `exit ${obs.exitCode} matched` : "matched";
+    const detail = e.failureSignature.substrings[0] ? ` ("${e.failureSignature.substrings[0]}")` : "";
+    return `Failure guidance [${e.id}]: ${exitLabel}${detail}. Passing shape: ${e.passingShape}`;
+  }).join("\n");
+}
+
+export function formatFailureDescribeHint(entries, tool, maxBytes = MAX_FAILURE_DESCRIBE_BYTES) {
+  if (!Array.isArray(entries) || maxBytes <= utf8ByteLength(KNOWN_SHAPES_PREFIX)) return "";
+  const chosen = [];
+  for (const entry of entries) {
+    if (!entry?.where?.tools?.includes(tool) || !entry.where.events.includes("tool.describe")) continue;
+    const item = `[${entry.id}] ${entry.passingShape}`;
+    const candidate = `${KNOWN_SHAPES_PREFIX}${[...chosen, item].join(" | ")}`;
+    if (utf8ByteLength(candidate) <= maxBytes) chosen.push(item);
+  }
+  return chosen.length ? `${KNOWN_SHAPES_PREFIX}${chosen.join(" | ")}` : "";
+}
+
 function resolvePath(raw, cwd, win) {
   if (typeof raw !== "string") return "";
   let text = raw.trim().replace(/^:\(literal\)/, "");
@@ -555,33 +743,32 @@ async function safeStoreSet($, key, value) {
   }
 }
 
+async function readJsonFileIfSmall($, relPath, cwd, maxBytes = 65536) {
+  if (!cwd) return undefined;
+  const target = resolvePath(relPath, cwd, isWinPath(cwd));
+  if (!target) return undefined;
+  const stat = await safeStat($, target);
+  if (stat?.kind !== "file" || (maxBytes > 0 && typeof stat.size === "number" && stat.size > maxBytes)) return undefined;
+  const raw = await safeRead($, target);
+  if (typeof raw !== "string" || !raw.trim() || (maxBytes > 0 && utf8ByteLength(raw) > maxBytes)) return undefined;
+  try { return JSON.parse(raw); } catch { return undefined; }
+}
+
 async function loadLearningSnapshot($) {
   const envMode = await safeEnvLearnMode($);
   const cwd = await safeCwd($);
-  let parsedFile;
-  if (cwd) {
-    const cfgPath = resolvePath(LEARN_CONFIG_REL, cwd, isWinPath(cwd));
-    if (cfgPath) {
-      const stat = await safeStat($, cfgPath);
-      if (stat?.kind === "file") {
-        const raw = await safeRead($, cfgPath);
-        if (typeof raw === "string" && raw.trim()) {
-          try {
-            parsedFile = JSON.parse(raw);
-          } catch {
-            parsedFile = undefined;
-          }
-        }
-      }
-    }
-  }
+  const [parsedFile, parsedFailures] = await Promise.all([
+    readJsonFileIfSmall($, LEARN_CONFIG_REL, cwd, 0),
+    readJsonFileIfSmall($, FAILURE_CONFIG_REL, cwd, 65536),
+  ]);
   const config = normalizeLearningConfig(parsedFile, envMode);
+  const failureEntries = Object.freeze(normalizeFailureCatalog(parsedFailures));
   let promotedByTool = {};
   if (config.mode === "auto") {
     const rawStore = await safeStoreGet($, LEARN_STORE_KEY);
     promotedByTool = selectPromotedRules(rawStore, config, Date.now());
   }
-  return Object.freeze({ mode: config.mode, config, promotedByTool });
+  return Object.freeze({ mode: config.mode, config, promotedByTool, failureEntries });
 }
 
 async function persistDenial($, tool, rule, sessionId, config) {
@@ -604,6 +791,7 @@ function ensureSnapshot($, state, force = false) {
         mode: DEFAULT_LEARNING_CONFIG.mode,
         config: DEFAULT_LEARNING_CONFIG,
         promotedByTool: {},
+        failureEntries: DEFAULT_NORMALIZED_FAILURES,
       });
       state.activeSnapshot = fallback;
       if (state.snapshotPromise === pending) state.snapshotPromise = null;
@@ -645,6 +833,12 @@ export function register(on) {
       }
 
       const snap = await ensureSnapshot($, learnState);
+      if (!description.includes(KNOWN_SHAPES_PREFIX)) {
+        const shapeHint = formatFailureDescribeHint(snap.failureEntries, tool);
+        if (shapeHint && !description.includes(shapeHint)) {
+          description = `${description}\n\n${shapeHint}`;
+        }
+      }
       if (snap.mode === "auto" && !description.includes(LEARNED_PREFIX)) {
         const learnedHint = formatLearnedRulesHint(snap.promotedByTool[tool], snap.config.maxBytesPerTool);
         if (learnedHint) {
@@ -692,17 +886,30 @@ export function register(on) {
     const answered = await next(event);
     if (!answered) return answered;
 
-    if (answered.deny !== undefined || answered.isError) {
-      const rule = extractDenialRule(answered);
-      if (rule) {
-        const snap = await ensureSnapshot($, learnState);
-        if (snap.mode !== "off") {
-          const sid =
-            (typeof event?.sessionId === "string" && event.sessionId) ||
-            (typeof event?.session_id === "string" && event.session_id) ||
-            sessionToken;
-          storeChain = storeChain.then(() => persistDenial($, event?.tool, rule, sid, snap.config)).catch(() => {});
-          await storeChain;
+    const obs = extractFailureObservation(event, answered);
+    if (answered.deny !== undefined || answered.isError || obs) {
+      let snap = null;
+      if (answered.deny !== undefined || answered.isError) {
+        const rule = extractDenialRule(answered);
+        if (rule) {
+          snap = await ensureSnapshot($, learnState);
+          if (snap.mode !== "off") {
+            const sid = (typeof event?.sessionId === "string" && event.sessionId) || (typeof event?.session_id === "string" && event.session_id) || sessionToken;
+            storeChain = storeChain.then(() => persistDenial($, event?.tool, rule, sid, snap.config)).catch(() => {});
+            await storeChain;
+          }
+        }
+      }
+      if (obs) {
+        snap = snap ?? (await ensureSnapshot($, learnState));
+        const field = typeof answered.result === "string" ? "result" : typeof answered.text === "string" ? "text" : "";
+        if (field) {
+          const current = answered[field];
+          const matches = matchFailureGuidance(snap.failureEntries, obs).filter((e) => !current.includes(`Failure guidance [${e.id}]:`));
+          if (matches.length) {
+            const block = formatFailureGuidanceBlock(matches, obs);
+            return { ...answered, [field]: current ? `${current}\n\n${block}` : block };
+          }
         }
       }
       return answered;
