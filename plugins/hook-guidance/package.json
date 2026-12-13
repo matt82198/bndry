@@ -1,7 +1,7 @@
 {
   "name": "@matt82198/hook-guidance",
   "version": "0.7.0",
-  "description": "Claude Code plugin for worker routing, pull request reviews, read-before-edit reminders and adaptive tool guidance.",
+  "description": "Claude Code plugin for mechanical read-before-edit cues, claim-binding, adaptive denial learning, and command failure guidance.",
   "license": "MIT",
   "type": "module",
   "exports": {

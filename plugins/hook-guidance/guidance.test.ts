@@ -41,20 +41,18 @@ const normMockPath = (p: string) =>
     .replace(/\\/g, "/")
     .replace(/^[A-Za-z]:(?=\/(?:work|repo)(?:\/|$))/, "");
 
-test("CAPABILITIES exports frozen 0.6.1 capability tokens", () => {
+test("CAPABILITIES exports frozen mechanical capability tokens without subjective workflow prose", () => {
   const caps = CAPABILITIES;
   expect(Array.isArray(caps)).toBe(true);
   expect(Object.isFrozen(caps)).toBe(true);
   expect(caps).toEqual([
-    "dispatch-hints",
     "claim-binding",
     "unread-read-cue",
-    "grants-hard-stops",
-    "worker-routing",
     "adaptive-learning",
-    "pr-review-guidance",
     "failure-guidance",
   ]);
+  expect((hookGuidance as Record<string, unknown>).DISPATCH_HINT).toBeUndefined();
+  expect((hookGuidance as Record<string, unknown>).HARD_STOPS_HINT).toBeUndefined();
   expect(DEFAULT_LEARNING_CONFIG).toEqual({
     mode: "auto",
     minCount: 3,
@@ -65,52 +63,36 @@ test("CAPABILITIES exports frozen 0.6.1 capability tokens", () => {
   });
 });
 
-test("dispatch and shell tools share portable review guidance once, without changing placement", async ($, on) => {
+test("Agent, Task, Bash, and PowerShell emit zero subjective review, routing, or hard-stop prose", async ($, on) => {
   on("tool.describe", (_, e) => ({ description: e.description, isDeferred: false }));
+  const forbidden = [
+    "For every PR",
+    "in-context review",
+    "blind review",
+    "project ledger",
+    "docs/worker-roster.md",
+    "TASK: <id>",
+    "PURPOSE:",
+    "model: haiku",
+    "STOP and confirm with the user first",
+    "production deploys",
+  ];
   for (const tool of ["Agent", "Task", "Bash", "PowerShell", "Read", "SendMessage"]) {
     const initial = await $.tool.describe({ tool, description: "Tool", provider: core });
     const { description } = await $.tool.describe({ tool, description: initial.description, provider: core });
     expect(description).toBe(initial.description);
-    if (tool === "Read" || tool === "SendMessage") {
-      expect(description).not.toContain("For every PR");
-      continue;
+    expect(initial.isDeferred).toBe(tool === "Agent" || tool === "Task" || tool === "SendMessage");
+    for (const phrase of forbidden) {
+      expect(description).not.toContain(phrase);
     }
-    expect(initial.isDeferred).toBe(tool === "Agent" || tool === "Task");
-    expect(description).toMatch(/roster if present.*headless worker/);
-    expect(description).toContain("If independent review is unavailable, report the gap");
-    expect(description).toContain("project ledger");
-    expect(description.match(/For every PR/g)).toHaveLength(1);
-    expect(description).toMatch(/in-context review.*blind review.*same commit/);
-    expect(description).toMatch(/Rank.*verifier.*evidence.*current head/);
-    expect(description).toContain("Repeat if the head changes");
   }
 });
 
-test("deferred dispatch built-ins carry hints and request deferred ToolSearch placement", async ($, on) => {
+test("deferred built-ins preserve deferred ToolSearch placement and mechanical SendMessage cue", async ($, on) => {
   on("tool.describe", (_, event) => ({
     description: event.description + " from another hook",
     isDeferred: false,
   }));
-
-  for (const [tool, marker] of [
-    ["Agent", "PURPOSE:"],
-    ["Task", "TASK: <id>"],
-    ["SendMessage", "undrained prior message"],
-  ] as const) {
-    const schema = await $.tool.describe({
-      tool,
-      description: "Core description",
-      provider: core,
-    });
-    expect(schema.isDeferred).toBe(true);
-    expect(schema.description).toContain("Core description from another hook");
-    expect(schema.description).toContain(marker);
-  }
-});
-
-test("Agent and Task share identical dispatch discipline and generic worker routing with zero personal paths", async ($, on) => {
-  on("tool.describe", (_, event) => ({ description: event.description, isDeferred: false }));
-  const rendered: Record<string, string> = {};
 
   for (const tool of ["Agent", "Task"]) {
     const schema = await $.tool.describe({
@@ -119,22 +101,17 @@ test("Agent and Task share identical dispatch discipline and generic worker rout
       provider: core,
     });
     expect(schema.isDeferred).toBe(true);
-    expect(schema.description.startsWith("Core description\n\n")).toBe(true);
-    const hint = schema.description.slice("Core description\n\n".length);
-    rendered[tool] = hint;
-    expect(hint).toContain("model: haiku");
-    expect(hint).toContain("TASK: <id>");
-    expect(hint).toContain("PURPOSE:");
-    expect(hint).toContain("evals/ABs");
-    expect(hint).toContain("scoped implementation");
-    expect(hint).toContain("interactive review");
-    expect(hint).toContain("fallback tiers");
-    expect(hint).toContain("docs/worker-roster.md");
-    expect(hint).not.toMatch(/[A-Za-z]:[\\/]/);
-    expect(hint).not.toMatch(/~\/|\bUsers\b/i);
+    expect(schema.description).toBe("Core description from another hook");
   }
 
-  expect(rendered.Agent).toBe(rendered.Task);
+  const sendMsg = await $.tool.describe({
+    tool: "SendMessage",
+    description: "Core description",
+    provider: core,
+  });
+  expect(sendMsg.isDeferred).toBe(true);
+  expect(sendMsg.description).toContain("Core description from another hook");
+  expect(sendMsg.description).toContain("undrained prior message");
 });
 
 test("eager file-safety built-ins carry Read-before-Edit/Write hints without deferring", async ($, on) => {
@@ -161,43 +138,30 @@ test("eager file-safety built-ins carry Read-before-Edit/Write hints without def
   expect((await $.tool.describe({ tool: "Edit", description: "Core Edit description", provider: core })).isDeferred).toBe(true);
 });
 
-test("Bash and PowerShell preserve eager placement and carry generic hard-stops guardrail", async ($, on) => {
+test("Bash and PowerShell preserve eager placement and carry mechanical known command shapes only", async ($, on) => {
   let upstreamDeferred = false;
   on("tool.describe", (_, event) => ({ description: event.description, isDeferred: upstreamDeferred }));
-  const hintsByTool: Record<string, string> = {};
 
   for (const tool of ["Bash", "PowerShell"]) {
     const baseDesc = `Core ${tool}`;
     const schema = await $.tool.describe({ tool, description: baseDesc, provider: core });
     expect(schema.isDeferred).toBe(false);
-    expect(schema.description.startsWith(`${baseDesc}\n\n`)).toBe(true);
-    const hint = schema.description.slice(`${baseDesc}\n\n`.length);
-    hintsByTool[tool] = hint;
-    expect(hint).toContain("STOP and confirm with the user first");
-    expect(hint).toContain("npm publish");
-    expect(hint).toContain("git push --force");
-    expect(hint).toContain("history rewrite");
-    expect(hint).toContain("production deploys");
-    expect(hint).toContain("spending money");
-    expect(hint).toContain("unrecoverable mass deletes");
-    expect(hint).toContain("weakening/bypassing");
-    expect(hint).toContain("external outreach");
-    expect(hint).toContain("Enforcing hooks");
-    expect(hint).not.toMatch(/[A-Za-z]:[\\/]/);
-    expect(hint).not.toMatch(/~\/|\bUsers\b/i);
+    expect(schema.description).toContain("Known command shapes:");
+    expect(schema.description).not.toContain("STOP and confirm");
+    expect(schema.description).not.toContain("For every PR");
+    expect(schema.description).not.toMatch(/[A-Za-z]:[\\/]/);
+    expect(schema.description).not.toMatch(/~\/|\bUsers\b/i);
   }
-
-  expect(hintsByTool.Bash).toBe(hintsByTool.PowerShell);
 
   upstreamDeferred = true;
   expect((await $.tool.describe({ tool: "Bash", description: "Core Bash", provider: core })).isDeferred).toBe(true);
   expect((await $.tool.describe({ tool: "PowerShell", description: "Core PowerShell", provider: core })).isDeferred).toBe(true);
 });
 
-test("all hints are appended idempotently even across chained hooks", async ($, on) => {
+test("all mechanical hints are appended idempotently even across chained hooks", async ($, on) => {
   on("tool.describe", (_, event) => ({ description: event.description, isDeferred: false }));
 
-  for (const tool of ["Agent", "Task", "SendMessage", "Edit", "Write", "Bash", "PowerShell"]) {
+  for (const tool of ["SendMessage", "Edit", "Write", "Bash", "PowerShell"]) {
     const first = await $.tool.describe({
       tool,
       description: "Core description",
@@ -648,7 +612,7 @@ test("adaptive learning enforces prompt-cache invariance and multi-session promo
   await ($.session as any).start({ source: "startup", cwd: "/work/app" });
   const agentPromoted = await $.tool.describe({ tool: "Agent", description: "Core Agent", provider: core });
   expect(agentPromoted.isDeferred).toBe(true);
-  expect(agentPromoted.description).toContain("TASK: <id>");
+  expect(agentPromoted.description).not.toContain("TASK: <id>");
   expect(agentPromoted.description).toContain("Learned hook rules: Use safe-cmd instead of raw Agent.");
 });
 
