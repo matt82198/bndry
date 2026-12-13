@@ -6,7 +6,7 @@ export const FILE_PERMISSIONS_HINT = 'File permissions: prefer exact validated f
 export const DELEGATION_PERMISSIONS_HINT = "Delegation permissions: subagents inherit fail-closed session boundaries — scope tasks to least-privilege paths/commands, never instruct a subagent to bypass a denial or auto-run never-auto-allow actions (deploys, spend, deletes, external messages, credentials), and surface blocked permission requests to the user with the narrowest rule candidate.";
 
 const DESCRIBE_HINTS = { Bash: SHELL_PERMISSIONS_HINT, PowerShell: SHELL_PERMISSIONS_HINT, Edit: FILE_PERMISSIONS_HINT, Write: FILE_PERMISSIONS_HINT, Agent: DELEGATION_PERMISSIONS_HINT, Task: DELEGATION_PERMISSIONS_HINT };
-const DEFERRED_TOOLS = new Set(["Agent", "Task"]), READ_ONLY_TOOLS = new Set(["Read", "Glob", "Grep"]);
+const DEFERRED_TOOLS = new Set(["Agent", "Task"]), READ_ONLY_TOOLS = new Set(["Read", "Glob", "Grep"]), VALID_KINDS = new Set(["file", "dir", "directory"]);
 const GUARDED_CHECK_TOOLS = ["Bash", "PowerShell", "Edit", "Write", "Read", "Glob", "Grep"];
 const GUARDED_CALL_TOOLS = ["Bash", "PowerShell", "Edit", "Write", "Read", "Glob", "Grep", "Agent", "Task"];
 const INTERPRETER_BINS = new Set(["python", "python3", "py", "node", "deno", "bun", "npx", "pnpx", "tsx", "ts-node", "ruby", "perl", "php", "lua", "sh", "bash", "zsh", "fish", "cmd", "pwsh", "powershell"]), TEST_RUNNER_BINS = new Set(["pytest", "py.test", "jest", "vitest", "mocha", "ava", "tox", "nox"]);
@@ -14,8 +14,8 @@ const SAFE_GIT_SUBS = new Set(["status", "diff", "log", "show", "rev-parse", "ls
 const DENIAL_RESULT_RE = /\b(?:permission|denied|not allowed|disallowed|blocked by (?:hook|permission|policy)|pretooluse|approval required|auto-allow|sandbox)\b/i;
 const CHAIN_OR_WRAP_RE = /[\r\n;&|`<>]|&&|\|\||\$\(|\beval\b|\b(?:sh|bash|zsh|pwsh|powershell)\s+-(?:c|command|enc|encodedcommand|file)\b/i;
 const UNSAFE_PATH_RE = /^[\\/]|^[A-Za-z]:|~\/|\/Users\/|\/home\/|\.\./i, SHELL_META_RE = /[\0\r\n*?[\];&|<>()$`{}]/;
-const PROTECTED_COMPONENT_RE = /(?:^|[\\/\s"'=:])(?:\.claude|(?:managed-)?settings(?:\.[A-Za-z0-9_-]+)*|hooks)(?:$|[\\/\s"'=:/\\])/i;
-const PROTECTED_TARGET_RE = /(?:^|\/)(?:\.claude(?:\/|$)|\.git\/hooks(?:\/|$)|(?:managed-)?settings(?:\.[^/]*)?$)/i;
+const PROTECTED_COMPONENT_RE = /(?:^|[\\/\s"'=:])(?:\.claude|\.git|(?:managed-)?settings(?:\.[A-Za-z0-9_-]+)*|hooks)(?:$|[\\/\s"'=:/\\])/i;
+const PROTECTED_TARGET_RE = /(?:^|\/)(?:\.claude(?:\/|$)|\.git(?:\/|$)|(?:managed-)?settings(?:\.[^/]*)?$)/i;
 const CREDENTIAL_RE = /(?:^|[\\/\s"'])(?:\.env(?:\.|$|[\s"'])|\.(?:git|ssh|aws|gnupg)(?:[\\/]|$)|managed-settings\.json\b)|\.(?:pem|key)\b|\bid_rsa\b|\bcredentials?\b|\.claude(?:[\\/]+\.)*[\\/]+(?:settings[^\\/\s]*\.json|hooks\b)/i;
 const DEPLOY_RE = /\b(?:deploy|kubectl\s+apply|terraform\s+apply|helm\s+(?:install|upgrade)|npm\s+publish|cargo\s+publish|twine\s+upload|gh\s+release\s+create)\b/i;
 const SPEND_RE = /--confirm-spend|\b(?:aws\s+ec2\s+run-instances|gcloud\s+[^\n]*\bcreate\b|stripe\s+charges)\b/i;
@@ -29,33 +29,35 @@ const parentOf = (p) => { const m = p.match(/^([A-Za-z]:\/|\/)(.*)$/); if (!m ||
 const basenameOf = (raw) => { const s = String(raw ?? "").trim().replace(/\\/g, "/").replace(/\/+$/, ""); if (!s || s === "/" || /^[A-Za-z]:$/.test(s)) return ""; const b = s.slice(s.lastIndexOf("/") + 1); return !b || b === "." || b === ".." || /[*?[\]]/.test(b) ? "" : b.toLowerCase(); };
 const getEventArgs = (e) => (e?.args && typeof e.args === "object" ? e.args : e?.input && typeof e.input === "object" ? e.input : e && typeof e === "object" ? e : null);
 const textMentionsBase = (text, base) => Boolean(base && new RegExp(`(?:^|[\\\\/\\s"'=:,])${escapeRe(base)}(?:$|[\\\\/\\s"'=:,])`, "i").test(text));
-const matchesDenied = (active, key, base, rawText) => active.some((d) => (d.pathKey && key && (key === d.pathKey || d.pathKey.startsWith(key + "/"))) || (d.base && (base === d.base || textMentionsBase(rawText, d.base))));
-const isProtectedOrAncestor = (realPath, realCwd) => { const low = trimPath(realPath).toLowerCase(), cwdLow = trimPath(realCwd).toLowerCase(), protClaude = (cwdLow === "/" ? "" : cwdLow) + "/.claude"; return !low || low === "/" || /^[a-z]:\/$/.test(low) || PROTECTED_TARGET_RE.test(low) || low === protClaude || protClaude.startsWith(low + "/"); };
+const isProtectedOrAncestor = (realPath, realCwd) => { const low = trimPath(realPath).toLowerCase(), cwdLow = trimPath(realCwd).toLowerCase(), base = cwdLow === "/" ? "" : cwdLow; return !low || low === "/" || /^[a-z]:\/$/.test(low) || PROTECTED_TARGET_RE.test(low) || [`${base}/.claude`, `${base}/.git/hooks`].some((t) => low === t || t.startsWith(low + "/")); };
 const statReal = async ($, p) => { try { const raw = await $.fs.stat(p, { resolve: true }), stat = raw && typeof raw === "object" && "value" in raw ? raw.value : raw; return stat == null ? { ok: false, enoent: true } : { ok: true, stat }; } catch (err) { return { ok: false, enoent: /ENOENT/i.test(String(err?.message ?? err ?? "")) }; } };
-const validReal = (st, dirOnly = false) => Boolean(st.ok && (!dirOnly ? st.stat?.kind !== "other" : st.stat?.kind === "dir" || st.stat?.kind === "directory") && typeof st.stat?.realPath === "string" && st.stat.realPath.trim());
+const validReal = (st, dirOnly = false) => { if (!st.ok) return false; const k = st.stat?.kind, r = typeof st.stat?.realPath === "string" ? trimPath(st.stat.realPath) : ""; return Boolean((dirOnly ? k === "dir" || k === "directory" : VALID_KINDS.has(k)) && r && isAbsPath(r) && !r.startsWith("//") && !/[\0\r\n*?[\]]/.test(r) && !r.split("/").some((s) => s === "." || s === "..")); };
 
 async function resolveRealDir($, rawCwd) {
   const text = typeof rawCwd === "string" ? trimPath(rawCwd) : "";
   if (!text || /[\0\r\n*?[\]]/.test(text) || text.startsWith("~") || /^[A-Za-z]:(?![/])/.test(text) || /^\/\//.test(text) || !isAbsPath(text)) return "";
-  const st = await statReal($, text); if (!validReal(st, true)) return "";
-  const real = trimPath(st.stat.realPath); return isAbsPath(real) ? real : "";
+  const st = await statReal($, text); return validReal(st, true) ? trimPath(st.stat.realPath) : "";
 }
-export async function resolveRealPath($, rawPath, realCwd = "") {
+async function resolveCheckedPath($, rawPath, realCwd = "") {
   const trimmed = typeof rawPath === "string" ? rawPath.trim() : "", text = trimmed.replace(/\\/g, "/");
-  if (!trimmed || /[\0\r\n*?[\]]/.test(trimmed) || trimmed.startsWith("~") || /^[A-Za-z]:(?![/])/.test(text) || /^\/\//.test(text)) return "";
-  const abs = isAbsPath(text); if (!abs && !realCwd) return "";
-  let cur = realCwd, segs = text.split("/");
-  if (abs) { const root = text.match(/^([A-Za-z]:\/|\/)/)[1], rSt = await statReal($, root); if (!validReal(rSt)) return ""; cur = trimPath(rSt.stat.realPath); segs = text.slice(root.length).split("/"); }
-  const missing = [];
-  for (const seg of segs) {
-    if (!seg || seg === ".") continue;
-    if (missing.length) { if (seg === "..") return ""; missing.push(seg); continue; }
-    if (seg === "..") { cur = parentOf(cur); if (!cur) return ""; continue; }
-    const st = await statReal($, joinPath(cur, seg));
-    if (st.ok) { if (!validReal(st)) return ""; cur = trimPath(st.stat.realPath); } else if (st.enoent) missing.push(seg); else return "";
+  if (!trimmed || /[\0\r\n*?[\]]/.test(trimmed) || trimmed.startsWith("~") || /^[A-Za-z]:(?![/])/.test(text) || /^\/\//.test(text)) return { path: "", hitProtected: false };
+  const abs = isAbsPath(text); if (!abs && !realCwd) return { path: "", hitProtected: false };
+  let cur = realCwd, segs = text.split("/"), hitProtected = PROTECTED_COMPONENT_RE.test(trimmed) || PROTECTED_TARGET_RE.test(text.toLowerCase());
+  if (abs) { const root = text.match(/^([A-Za-z]:\/|\/)/)[1], rSt = await statReal($, root); if (!validReal(rSt, true)) return { path: "", hitProtected }; cur = trimPath(rSt.stat.realPath); segs = text.slice(root.length).split("/"); }
+  const cleanSegs = segs.filter((s) => s && s !== "."), missing = [];
+  for (let i = 0; i < cleanSegs.length; i += 1) {
+    const seg = cleanSegs[i], isLast = i === cleanSegs.length - 1;
+    if (missing.length) { if (seg === "..") return { path: "", hitProtected }; missing.push(seg); continue; }
+    if (seg === "..") { cur = parentOf(cur); if (!cur) return { path: "", hitProtected }; continue; }
+    const nextLex = joinPath(cur, seg); if (PROTECTED_TARGET_RE.test(nextLex.toLowerCase()) || (isLast && realCwd && isProtectedOrAncestor(nextLex, realCwd))) hitProtected = true;
+    const st = await statReal($, nextLex);
+    if (st.ok) { if (!validReal(st, !isLast)) return { path: "", hitProtected }; cur = trimPath(st.stat.realPath); if (PROTECTED_TARGET_RE.test(cur.toLowerCase())) hitProtected = true; }
+    else if (st.enoent) missing.push(seg); else return { path: "", hitProtected };
   }
-  return missing.length ? joinPath(cur, ...missing) : cur;
+  const path = missing.length ? joinPath(cur, ...missing) : cur;
+  return { path, hitProtected: hitProtected || Boolean(realCwd && isProtectedOrAncestor(path, realCwd)) };
 }
+export const resolveRealPath = async ($, rawPath, realCwd = "") => (await resolveCheckedPath($, rawPath, realCwd)).path;
 function tokenizeUnambiguous(tool, cmd) {
   if (typeof cmd !== "string" || !cmd.trim() || SHELL_META_RE.test(cmd)) return null;
   const tokens = [];
@@ -77,8 +79,8 @@ function tokenizeUnambiguous(tool, cmd) {
   return tokens.length ? tokens : null;
 }
 function extractDenialTargets(tool, args) {
-  const out = [];
-  for (const k of ["file_path", "path", "pattern"]) if (typeof args?.[k] === "string" && args[k].trim()) out.push(args[k].trim());
+  const out = [], keys = tool === "Grep" ? ["path", "glob"] : tool === "Glob" ? ["path", "pattern"] : ["file_path", "path", "pattern"];
+  for (const k of keys) if (typeof args?.[k] === "string" && args[k].trim()) out.push(args[k].trim());
   const cmd = typeof args?.command === "string" ? args.command : ""; if (!cmd.trim()) return out;
   let seg = [];
   const flush = () => {
@@ -99,20 +101,18 @@ function extractDenialTargets(tool, args) {
 function globCouldMatch(rawPat, realCwd, entry) {
   const pat = String(rawPat ?? "").trim().replace(/\\/g, "/"); if (!pat || pat.includes("[") || pat.includes("..")) return true;
   const toRe = (s) => new RegExp("^" + s.split("**").map((p) => escapeRe(p).replace(/\\\*/g, "[^/]*").replace(/\\\?/g, "[^/]")).join(".*") + "$", "i");
-  const re = toRe(pat), cwdLow = trimPath(realCwd).toLowerCase(), pk = entry.pathKey.toLowerCase(), rel = cwdLow && pk.startsWith(cwdLow + "/") ? pk.slice(cwdLow.length + 1) : "";
-  return Boolean((entry.base && (re.test(entry.base) || (pat.includes("/") && toRe(pat.slice(pat.lastIndexOf("/") + 1)).test(entry.base)))) || (pk && re.test(pk)) || (rel && re.test(rel)));
+  const re = toRe(pat), cwdLow = trimPath(realCwd).toLowerCase(), pk = String(entry.pathKey || "").toLowerCase(), rel = cwdLow && pk.startsWith(cwdLow + "/") ? pk.slice(cwdLow.length + 1) : "";
+  return Boolean((!pat.includes("/") && entry.base && re.test(entry.base)) || (pk && re.test(pk)) || (rel && re.test(rel)));
 }
+const matchesDenied = (active, key, base, rawText, realCwd = "") => active.some((d) => (d.pathKey && key && (key === d.pathKey || d.pathKey.startsWith(key + "/") || key.startsWith(d.pathKey + "/"))) || (d.base && (base === d.base || textMentionsBase(rawText, d.base))) || (d.glob && ((key && globCouldMatch(d.glob, d.rootKey || realCwd, { pathKey: key, base })) || (key && d.rootKey && d.rootKey.startsWith(key + "/")))));
 const normalizeSafeRuleRelPath = (raw) => { const norm = typeof raw === "string" ? raw.trim().replace(/\\/g, "/") : ""; return !norm || /[\0\r\n\s?*[\]"']/.test(norm) || UNSAFE_PATH_RE.test(norm) || norm.split("/").some((p) => !p || p === "." || p === "..") || PROTECTED_TARGET_RE.test(norm.toLowerCase()) || PROTECTED_COMPONENT_RE.test(norm) ? "" : norm; };
 
 export function classifyNeverAutoAllowAll(tool, args) {
-  const rawPath = typeof (args?.file_path ?? args?.path) === "string" ? String(args.file_path ?? args.path) : "", target = [args?.command, rawPath].filter((v) => typeof v === "string" && v).join(" ");
-  if (!target) return [];
+  const rawPath = typeof (args?.file_path ?? args?.path) === "string" ? String(args.file_path ?? args.path) : "", cmdText = [args?.command, tool === "Agent" || tool === "Task" ? args?.prompt : ""].filter((v) => typeof v === "string" && v).join(" "), credText = [cmdText, rawPath, args?.glob, tool === "Glob" ? args?.pattern : ""].filter((v) => typeof v === "string" && v).join(" ");
+  if (!cmdText && !credText) return [];
   const cats = [];
-  if (DEPLOY_RE.test(target)) cats.push("deploys");
-  if (SPEND_RE.test(target)) cats.push("spend");
-  if (DELETE_RE.test(target)) cats.push("deletes");
-  if (EXTERNAL_MSG_RE.test(target)) cats.push("external-messages");
-  if (CREDENTIAL_RE.test(target) || PROTECTED_TARGET_RE.test(rawPath.replace(/\\/g, "/").toLowerCase())) cats.push("credentials");
+  if (DEPLOY_RE.test(cmdText)) cats.push("deploys"); if (SPEND_RE.test(cmdText)) cats.push("spend"); if (DELETE_RE.test(cmdText)) cats.push("deletes"); if (EXTERNAL_MSG_RE.test(cmdText)) cats.push("external-messages");
+  if (CREDENTIAL_RE.test(credText) || PROTECTED_TARGET_RE.test(rawPath.replace(/\\/g, "/").toLowerCase())) cats.push("credentials");
   return cats;
 }
 export const classifyNeverAutoAllow = (tool, args) => classifyNeverAutoAllowAll(tool, args)[0] ?? "";
@@ -150,71 +150,81 @@ export function formatDenialGuidance(event) {
 }
 
 export async function evaluateAskGuard($, tool, args, scope, rawCwd = "") {
-  const askControl = 'Approval required: target is protected, unresolved, ambiguous, or missing absolute cwd; fail-closed under onFailure: "block" and allowManagedHooksOnly.';
-  const askDenied = "Approval required: tool call overlaps a previously denied path, basename, glob, or never-auto-allow category.";
-  const isRead = READ_ONLY_TOOLS.has(tool), active = scope?.denied?.size ? [...scope.denied.values()].filter((d) => !isRead || d.blockRead) : [];
-  if (tool === "Edit" || tool === "Write") {
-    if (!args || (args.file_path !== undefined && args.path !== undefined && args.file_path !== args.path)) return askControl;
-    const rawTarget = args.file_path ?? args.path, realCwd = typeof rawTarget === "string" && rawTarget.trim() ? await resolveRealDir($, rawCwd) : "", realTarget = realCwd ? await resolveRealPath($, rawTarget, realCwd) : "";
-    if (!realCwd || !realTarget || isProtectedOrAncestor(realTarget, realCwd)) return askControl;
-    if (matchesDenied(active, canonKey(realTarget), basenameOf(realTarget), rawTarget)) return askDenied;
-  } else if (tool === "Bash" || tool === "PowerShell") {
-    if (!args || typeof args.command !== "string" || !args.command.trim()) return askControl;
-    const cmd = args.command, realCwd = await resolveRealDir($, rawCwd), tokens = tokenizeUnambiguous(tool, cmd);
-    if (!realCwd || !tokens || PROTECTED_COMPONENT_RE.test(cmd) || /\b(?:allowManagedHooksOnly|onFailure)\b/i.test(cmd)) return askControl;
+  const askControl = 'Approval required: target is protected, never-auto-allow, unresolved, ambiguous, or missing absolute cwd; fail-closed under onFailure: "block" and allowManagedHooksOnly.';
+  const askDenied = "Approval required: tool call overlaps a previously denied path, basename, glob, or overflowed denial scope.";
+  if (scope?.overflowed) return askDenied;
+  if (!args || typeof args !== "object" || classifyNeverAutoAllowAll(tool, args).length) return askControl;
+  const isRead = READ_ONLY_TOOLS.has(tool), active = scope?.denied?.size ? [...scope.denied.values()].filter((d) => !isRead || d.blockRead) : [], realCwd = await resolveRealDir($, rawCwd);
+  if (!realCwd) return askControl;
+  if (tool === "Edit" || tool === "Write" || tool === "Read") {
+    if (args.file_path !== undefined && args.path !== undefined && args.file_path !== args.path) return askControl;
+    const rawTarget = args.file_path ?? args.path, res = typeof rawTarget === "string" && rawTarget.trim() ? await resolveCheckedPath($, rawTarget, realCwd) : { path: "", hitProtected: false };
+    return !res.path || res.hitProtected ? askControl : matchesDenied(active, canonKey(res.path), basenameOf(res.path), rawTarget, realCwd) ? askDenied : null;
+  }
+  if (tool === "Bash" || tool === "PowerShell") {
+    if (typeof args.command !== "string" || !args.command.trim()) return askControl;
+    const cmd = args.command, tokens = tokenizeUnambiguous(tool, cmd);
+    if (!tokens || PROTECTED_COMPONENT_RE.test(cmd) || /\b(?:allowManagedHooksOnly|onFailure)\b/i.test(cmd)) return askControl;
     for (const tok of tokens) {
       if (PROTECTED_COMPONENT_RE.test(tok) || (tok.startsWith("-") && tok.includes(".."))) return askControl;
       const eq = tok.indexOf("="), cands = tok.startsWith("-") ? (eq > 0 && eq < tok.length - 1 ? [tok.slice(eq + 1)] : []) : (eq > 0 && eq < tok.length - 1 ? [tok, tok.slice(eq + 1)] : [tok]);
-      for (const cand of cands) {
-        const realTok = await resolveRealPath($, cand, realCwd);
-        if (!realTok || isProtectedOrAncestor(realTok, realCwd)) return askControl;
-        if (matchesDenied(active, canonKey(realTok), basenameOf(realTok), cmd)) return askDenied;
-      }
+      for (const cand of cands) { const res = await resolveCheckedPath($, cand, realCwd); if (!res.path || res.hitProtected) return askControl; if (matchesDenied(active, canonKey(res.path), basenameOf(res.path), cmd, realCwd)) return askDenied; }
     }
-  } else if (isRead && active.length) {
-    const realCwd = await resolveRealDir($, rawCwd); if (!realCwd) return askDenied;
-    for (const k of ["file_path", "path", "pattern", "glob"]) {
-      const val = args?.[k]; if (typeof val !== "string" || !val.trim()) continue;
-      if (/[*?[\]]/.test(val)) { if (active.some((d) => globCouldMatch(val, realCwd, d))) return askDenied; continue; }
-      const isPathKey = k === "file_path" || k === "path", realTok = isPathKey ? await resolveRealPath($, val, realCwd) : "";
-      if (isPathKey && !realTok) return askDenied;
-      if (matchesDenied(active, canonKey(realTok), basenameOf(realTok || val), val)) return askDenied;
-    }
+    return null;
   }
-  return scope?.deniedCategories?.size && classifyNeverAutoAllowAll(tool, args).some((c) => scope.deniedCategories.has(c)) ? askDenied : null;
+  if (tool === "Glob" || tool === "Grep") {
+    if (typeof args.pattern !== "string" || !args.pattern.trim() || (args.glob !== undefined && (typeof args.glob !== "string" || !args.glob.trim()))) return askControl;
+    const rootRes = args.path !== undefined ? (typeof args.path === "string" && args.path.trim() ? await resolveCheckedPath($, args.path, realCwd) : { path: "", hitProtected: false }) : { path: realCwd, hitProtected: false };
+    if (!rootRes.path || (args.path !== undefined && rootRes.hitProtected)) return askControl;
+    if (active.length) {
+      const rootKey = canonKey(rootRes.path), pat = tool === "Glob" ? args.pattern.trim() : String(args.glob ?? "").trim();
+      if ((tool === "Grep" && matchesDenied(active, rootKey, basenameOf(rootRes.path), String(args.path ?? ""), realCwd)) || (pat && active.some((d) => globCouldMatch(pat, rootRes.path, d) || (d.glob && (rootKey === d.rootKey || rootKey.startsWith(d.rootKey + "/") || d.rootKey.startsWith(rootKey + "/"))))) || (tool === "Glob" && args.path !== undefined && matchesDenied(active, rootKey, basenameOf(rootRes.path), args.path, realCwd))) return askDenied;
+    }
+    return null;
+  }
+  return askControl;
 }
 
 const safeCwd = async ($) => { try { const r = await $.session.cwd(); return (typeof r === "string" ? r : typeof r?.value === "string" ? r.value : "").trim(); } catch { return ""; } };
+const failDeny = 'Permission check failed; denying fail-closed under onFailure: "block" and allowManagedHooksOnly.';
 export function register(on) {
   const memoryByScope = new Map(); let sessionCwd = "";
-  const scopeFor = (agentId) => { const key = typeof agentId === "string" && agentId ? `agent:${agentId}` : "main"; let s = memoryByScope.get(key); if (!s) { s = { denied: new Map(), deniedCategories: new Set() }; memoryByScope.set(key, s); } return s; };
-  const rememberDenial = (scope, pathKey, base, blockRead) => { const id = pathKey || (base ? `base:${base}` : ""); if (!id) return; const prev = scope.denied.get(id), entry = { pathKey: pathKey || prev?.pathKey || "", base: base || prev?.base || "", blockRead: Boolean(prev?.blockRead || blockRead) }; if (scope.denied.has(id)) scope.denied.delete(id); else if (scope.denied.size >= MAX_DENIED_PATHS) scope.denied.delete(scope.denied.keys().next().value); scope.denied.set(id, entry); };
-  for (const [tool, hint] of Object.entries(DESCRIBE_HINTS)) {
-    on("tool.describe", { tool }, async ($, event, next) => {
-      const base = await next(event);
-      if (event?.provider?.plugin !== "engine" || event?.provider?.tier !== "core" || typeof base?.description !== "string") return base;
-      const description = base.description.includes(hint) ? base.description : `${base.description}\n\n${hint}`;
-      return DEFERRED_TOOLS.has(tool) ? { ...base, description, isDeferred: true } : description === base.description ? base : { ...base, description };
-    });
-  }
+  const scopeFor = (agentId) => { const key = typeof agentId === "string" && agentId ? `agent:${agentId}` : "main"; let s = memoryByScope.get(key); if (!s) { s = { denied: new Map(), deniedCategories: new Set(), overflowed: false }; memoryByScope.set(key, s); } return s; };
+  const rememberDenial = (scope, entry) => {
+    const id = entry.glob ? `glob:${entry.rootKey}:${entry.glob.toLowerCase()}` : entry.pathKey || (entry.base ? `base:${entry.base}` : "");
+    if (!id) { scope.overflowed = true; return; }
+    const prev = scope.denied.get(id); if (!prev && scope.denied.size >= MAX_DENIED_PATHS) { scope.overflowed = true; return; }
+    if (prev) scope.denied.delete(id);
+    scope.denied.set(id, { pathKey: entry.pathKey || prev?.pathKey || "", base: entry.base || prev?.base || "", glob: entry.glob || prev?.glob || "", rootKey: entry.rootKey || prev?.rootKey || "", blockRead: Boolean(prev?.blockRead || entry.blockRead) });
+  };
+  for (const [tool, hint] of Object.entries(DESCRIBE_HINTS)) on("tool.describe", { tool }, async ($, event, next) => { const base = await next(event); if (event?.provider?.plugin !== "engine" || event?.provider?.tier !== "core" || typeof base?.description !== "string") return base; const description = base.description.includes(hint) ? base.description : `${base.description}\n\n${hint}`; return DEFERRED_TOOLS.has(tool) ? { ...base, description, isDeferred: true } : description === base.description ? base : { ...base, description }; });
   on("session.start", async ($, event, next) => { memoryByScope.clear(); sessionCwd = typeof event?.cwd === "string" ? event.cwd.trim() : ""; const started = await next(event); if (!sessionCwd && typeof started?.cwd === "string") sessionCwd = started.cwd.trim(); return started; });
   on("agent.spawn", async ($, event, next) => { const s = await next(event); if (typeof s?.agentId === "string" && s.agentId) memoryByScope.delete(`agent:${s.agentId}`); return s; });
   on("tool.check", { tool: GUARDED_CHECK_TOOLS }, async ($, event, next) => {
     const scope = scopeFor(event?.agentId), cwd = (await safeCwd($)) || (typeof event?.cwd === "string" ? event.cwd.trim() : "") || sessionCwd;
     try {
       const reason = await evaluateAskGuard($, event?.tool, getEventArgs(event), scope, cwd), base = await next(event);
-      if (base?.decision === "deny" || event?.ceiling === "deny") return base?.decision === "deny" ? base : { decision: "deny", reason: reason || "Denied by ceiling." };
+      if (!base || typeof base !== "object" || (base.decision !== "allow" && base.decision !== "ask" && base.decision !== "deny")) return { decision: "deny", reason: failDeny };
+      if (base.decision === "deny" || event?.ceiling === "deny") return base.decision === "deny" ? base : { decision: "deny", reason: reason || "Denied by ceiling." };
       return reason ? { ...base, decision: "ask", reason } : base;
-    } catch { return { decision: event?.ceiling === "deny" ? "deny" : "ask", reason: 'Permission check failed; asking fail-closed under onFailure: "block" and allowManagedHooksOnly.' }; }
-  }).catch((_, e) => ({ decision: e?.ceiling === "deny" ? "deny" : "ask", reason: 'Permission check failed; asking fail-closed under onFailure: "block" and allowManagedHooksOnly.' }));
+    } catch { return { decision: "deny", reason: failDeny }; }
+  }).catch(() => ({ decision: "deny", reason: failDeny }));
   on("tool.call", { tool: GUARDED_CALL_TOOLS }, async ($, event, next) => {
     const answered = await next(event);
     try {
       if (!isPermissionDenial(answered)) return answered;
       const scope = scopeFor(event?.agentId), args = getEventArgs(event) ?? {}, rawCwd = (await safeCwd($)) || (typeof event?.cwd === "string" ? event.cwd.trim() : "") || sessionCwd;
       const realCwd = await resolveRealDir($, rawCwd), blockRead = READ_ONLY_TOOLS.has(event?.tool) || event?.tool === "Bash" || event?.tool === "PowerShell";
-      for (const cand of extractDenialTargets(event?.tool, args)) { const real = realCwd ? await resolveRealPath($, cand, realCwd) : ""; rememberDenial(scope, canonKey(real), basenameOf(real || cand), blockRead); }
-      for (const cat of classifyNeverAutoAllowAll(event?.tool, args)) scope.deniedCategories.add(cat);
+      const searchRoot = typeof args.path === "string" && args.path.trim() && realCwd ? await resolveRealPath($, args.path, realCwd) : realCwd;
+      const targets = extractDenialTargets(event?.tool, args), cats = classifyNeverAutoAllowAll(event?.tool, args);
+      let recorded = 0;
+      for (const cand of targets) {
+        if (/[*?[\]]/.test(cand)) { if (!searchRoot) scope.overflowed = true; else { rememberDenial(scope, { glob: cand, rootKey: canonKey(searchRoot), blockRead: true }); recorded += 1; } continue; }
+        const real = realCwd ? await resolveRealPath($, cand, realCwd) : ""; rememberDenial(scope, { pathKey: canonKey(real), base: basenameOf(real || cand), blockRead }); recorded += 1;
+      }
+      if (event?.tool === "Grep" && !targets.length) { if (!searchRoot) scope.overflowed = true; else { rememberDenial(scope, { pathKey: canonKey(searchRoot), base: basenameOf(searchRoot), blockRead: true }); recorded += 1; } }
+      for (const cat of cats) scope.deniedCategories.add(cat);
+      if (!recorded && !cats.length) scope.overflowed = true;
       const guidance = formatDenialGuidance(event);
       if (typeof answered.deny === "string") return answered.deny.includes("Permission guidance:") ? answered : { ...answered, deny: `${answered.deny}\n\n${guidance}` };
       if (typeof answered.result === "string") return answered.result.includes("Permission guidance:") ? answered : { ...answered, result: `${answered.result}\n\n${guidance}` };
