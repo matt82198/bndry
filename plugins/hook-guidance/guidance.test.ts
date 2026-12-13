@@ -1246,4 +1246,196 @@ test("a successful Bash call resolves only a matching pending operation", async 
   expect(entries().slice(3).map((e: any) => e.kind)).toEqual(["redenied", "rerouted_ok"]);
 });
 
+test("coupled gate-pointer graph clusters consecutive denials, appends bundle+pointer on tool.call, and emits compact pointer on tool.describe", async ($, on) => {
+  const fx = hookGuidance as Record<string, any>;
+  const fsMem = new Map<string, string>([["/work/coupled/.claude/hook-guidance.json", JSON.stringify({ learning: { mode: "auto", minCount: 1, minSessions: 1 } })]]);
+  const storeMem = new Map<string, any>();
+  let reply: any = { isError: true, result: "PreToolUse:Bash hook error: Policy.\nHINT: Run secret scan before push." };
+  on("session.start", () => ({ cwd: "/work/coupled" }));
+  on("session.cwd" as any, () => ({ value: "/work/coupled" }));
+  on("fs.stat" as any, (_, e: any) => fsMem.has(normMockPath(e.path)) ? { value: { kind: "file", size: fsMem.get(normMockPath(e.path))!.length } } : { value: undefined });
+  on("fs.read" as any, (_, e: any) => fsMem.has(normMockPath(e.path)) ? { value: fsMem.get(normMockPath(e.path)) } : { deny: "ENOENT" });
+  on("fs.write" as any, (_, e: any) => { fsMem.set(normMockPath(e.path), String(e.content ?? e.text ?? "")); return { value: undefined }; });
+  on("store.get" as any, (_, e: any) => ({ value: storeMem.get(e?.key) }));
+  on("store.keys" as any, () => ({ value: [...storeMem.keys()] }));
+  on("store.delete" as any, (_, e: any) => ({ value: storeMem.delete(e.key) }));
+  on("store.set" as any, (_, e: any) => { storeMem.set(e?.key, e?.value); return { value: undefined }; });
+  on("tool.describe", (_, event) => ({ description: event.description, isDeferred: false }));
+  on("tool.call", () => reply);
+
+  await ($.session as any).start({ source: "startup", cwd: "/work/coupled", sessionId: "s-couple-1" });
+  await ($.tool as any).call({ tool: "Bash", tool_use_id: "c1", sessionId: "s-couple-1", args: { command: "git push" } });
+  reply = { isError: true, result: "PreToolUse:Bash hook error: Policy.\nHINT: Push feature branch never main." };
+  const c2 = await ($.tool as any).call({ tool: "Bash", tool_use_id: "c2", sessionId: "s-couple-1", args: { command: "git push" } });
+  expect(c2.result).toMatch(/wal:Bash:bundle-[0-9a-f]{8}@[0-9a-f]{12} \[stems=2,lift=0\.50\]/);
+  expect(c2.result).not.toContain(".claude/gate-cards/");
+  expect(c2.result).toContain("Run secret scan before push.");
+  expect(c2.result).toContain("Push feature branch never main.");
+
+  const desc = await $.tool.describe({ tool: "Bash", description: "Core Bash", provider: core });
+  expect(desc.description).toMatch(/Coupled gate pointers: wal:Bash:bundle-[0-9a-f]{8}@[0-9a-f]{12}/);
+  expect(desc.description).not.toContain(".claude/gate-cards/");
+
+  // Passing call records rerouted_ok receipt -> suppresses redundant pointer re-injection in this session, and later denial does NOT couple with resolved stems
+  reply = { isError: false, result: "pushed ok" };
+  await ($.tool as any).call({ tool: "Bash", tool_use_id: "c3", sessionId: "s-couple-1", args: { command: "git push" } });
+  expect((await $.tool.describe({ tool: "Bash", description: "Core Bash", provider: core })).description).not.toContain("Coupled gate pointers:");
+  reply = { isError: true, result: "PreToolUse:Bash hook error: Policy.\nHINT: Verify build green before tag." };
+  const c4 = await ($.tool as any).call({ tool: "Bash", tool_use_id: "c4", sessionId: "s-couple-1", args: { command: "git tag v1" } });
+  expect(c4.result).not.toContain("Run secret scan before push.");
+  expect(fx.parseAndVerifyWal(fsMem.get("/work/coupled/.claude/hook-guidance-wal.jsonl")).ok).toBe(true);
+});
+
+test("hash-bound receipts auto-invalidate on gate_changed and rank/demote pointers by REROUTED-OK lift", () => {
+  const fx = hookGuidance as Record<string, any>;
+  const g1 = fx.sha256Hex("gate-v1"), g2 = fx.sha256Hex("gate-v2"), cHigh = fx.sha256Hex("card-high"), cLow = fx.sha256Hex("card-low");
+  const t0 = 1_700_000_000_000;
+  const events: any[] = [];
+  let prev = fx.WAL_GENESIS_HASH, seq = 0;
+  const add = (p: any) => { const e = fx.createWalEntry(prev, ++seq, { ts: t0 + seq, ...p }); prev = e.entryHash; events.push(e); };
+
+  // High-lift bundle (hi1 <-> hi2): 3 rerouted_ok, 1 redenied => lift = 0.75
+  add({ kind: "deny", sessionId: "s1", tool: "Edit", stem: "edit::hi1", rule: "Read target file before edit.", gateSha256: g1, cardSha256: cHigh });
+  add({ kind: "deny", sessionId: "s1", tool: "Edit", stem: "edit::hi2", rule: "Verify branch worktree before edit.", gateSha256: g1, cardSha256: cHigh });
+  add({ kind: "redenied", sessionId: "s1", tool: "Edit", stem: "edit::hi1", rule: "Read target file before edit.", gateSha256: g1, cardSha256: cHigh });
+  add({ kind: "rerouted_ok", sessionId: "s1", tool: "Edit", stem: "edit::hi1" });
+  add({ kind: "rerouted_ok", sessionId: "s2", tool: "Edit", stem: "edit::hi1" });
+  add({ kind: "rerouted_ok", sessionId: "s2", tool: "Edit", stem: "edit::hi2" });
+
+  // Low-lift bundle (lo1 <-> lo2): 0 rerouted_ok, 3 redenied => lift = 0.0 (demoted)
+  add({ kind: "deny", sessionId: "s3", tool: "Edit", stem: "edit::lo1", rule: "Avoid wide regex edits in repo.", gateSha256: g1, cardSha256: cLow });
+  add({ kind: "deny", sessionId: "s3", tool: "Edit", stem: "edit::lo2", rule: "Keep diff below four hundred lines.", gateSha256: g1, cardSha256: cLow });
+  add({ kind: "redenied", sessionId: "s3", tool: "Edit", stem: "edit::lo1", rule: "Avoid wide regex edits in repo.", gateSha256: g1, cardSha256: cLow });
+  add({ kind: "redenied", sessionId: "s3", tool: "Edit", stem: "edit::lo1", rule: "Avoid wide regex edits in repo.", gateSha256: g1, cardSha256: cLow });
+  add({ kind: "redenied", sessionId: "s3", tool: "Edit", stem: "edit::lo2", rule: "Keep diff below four hundred lines.", gateSha256: g1, cardSha256: cLow });
+
+  const idx = fx.projectWal(events);
+  const ranked = fx.rankCoupledPointers(idx, "Edit", { nowMs: t0 + 100 });
+  expect(ranked.length).toBe(2);
+  expect([ranked[0].lift, ranked[0].demoted, ranked[0].cardSha256 === cHigh]).toEqual([0.75, false, true]);
+  expect([ranked[1].lift, ranked[1].demoted, ranked[1].cardSha256 === cLow]).toEqual([0, true, true]);
+  expect(ranked[0].pointer).toContain(`@${cHigh.slice(0, 12)} -> .claude/gate-cards/edit.md#`);
+  // Session s2 already proved hi1+hi2 via rerouted_ok -> suppressed in s2
+  expect(fx.rankCoupledPointers(idx, "Edit", { sessionId: "s2", nowMs: t0 + 100 }).some((p: any) => p.cardSha256 === cHigh)).toBe(false);
+  // gate_changed with new gateSha256 auto-invalidates stale rules
+  add({ kind: "gate_changed", sessionId: "s4", tool: "Edit", stem: "*", gateSha256: g2 });
+  fx.projectWal(events.slice(-1), idx);
+  expect(fx.rankCoupledPointers(idx, "Edit", { nowMs: t0 + 200 })).toEqual([]);
+});
+
+test("prompt.context surfaces Stop and SubagentHandback coupled pointers from WAL and gate cards", async ($, on) => {
+  const fx = hookGuidance as Record<string, any>;
+  const t0 = Date.now();
+  const e1 = fx.createWalEntry(fx.WAL_GENESIS_HASH, 1, { ts: t0, kind: "deny", sessionId: "s0", tool: "Stop", stem: "stop::verify-tests", rule: "Run full test suite before Stop." });
+  const e2 = fx.createWalEntry(e1.entryHash, 2, { ts: t0 + 1, kind: "deny", sessionId: "s0", tool: "Stop", stem: "stop::check-clean", rule: "Verify git status clean before Stop." });
+  const walText = [e1, e2].map((e) => JSON.stringify(e)).join("\n") + "\n";
+  const handbackCard = "# SubagentHandback Gate Card\n\n## handback-receipt\nAlways include branch SHA and test summary.\n";
+  const fsMem = new Map<string, string>([
+    ["/work/ctx/.claude/hook-guidance-wal.jsonl", walText],
+    ["/work/ctx/.claude/gate-cards/subagenthandback.md", handbackCard],
+  ]);
+
+  on("session.start", () => ({ cwd: "/work/ctx" }));
+  on("session.cwd" as any, () => ({ value: "/work/ctx" }));
+  on("fs.stat" as any, (_, e: any) => fsMem.has(normMockPath(e.path)) ? { value: { kind: "file", size: fsMem.get(normMockPath(e.path))!.length } } : { value: undefined });
+  on("fs.read" as any, (_, e: any) => fsMem.has(normMockPath(e.path)) ? { value: fsMem.get(normMockPath(e.path)) } : { deny: "ENOENT" });
+  on("store.get" as any, () => ({ value: undefined }));
+  on("prompt.context", (_, event) => ({ blocks: event.blocks }));
+
+  await ($.session as any).start({ source: "startup", cwd: "/work/ctx", sessionId: "s-live" });
+  const res = await $.prompt.context({ blocks: [] });
+  const ptrBlock = res.blocks.find((b: any) => b.name === "coupled-gate-pointers");
+  expect(ptrBlock).toBeDefined();
+  expect(ptrBlock.text).toMatch(/wal:Stop:bundle-[0-9a-f]{8}@[0-9a-f]{12}/);
+  expect(ptrBlock.text).not.toContain(".claude/gate-cards/stop.md");
+  expect(ptrBlock.text).toContain(`ptr:handback-receipt@${fx.sha256Hex(handbackCard).slice(0, 12)} -> .claude/gate-cards/subagenthandback.md#handback-receipt`);
+  expect((await $.prompt.context({ blocks: res.blocks })).blocks).toEqual(res.blocks);
+
+  fsMem.delete("/work/ctx/.claude/gate-cards/subagenthandback.md");
+  await ($.session as any).start({ source: "clear", cwd: "/work/ctx" });
+  const refreshed = await $.prompt.context({ blocks: res.blocks });
+  const fresh = await $.prompt.context({ blocks: [] });
+  expect(fresh.blocks.find((b: any) => b.name === "coupled-gate-pointers").text).toContain("wal:Stop:");
+  expect(refreshed.blocks).toEqual(fresh.blocks);
+
+  fsMem.set("/work/ctx/.claude/hook-guidance-wal.jsonl", walText + "{broken\n");
+  await ($.session as any).start({ source: "clear", cwd: "/work/ctx" });
+  expect((await $.prompt.context({ blocks: refreshed.blocks })).blocks).toEqual([EVIDENCE_INVARIANT]);
+});
+
+test("prompt.context drops the stale pointer block when no pointers qualify", async ($, on) => {
+  on("prompt.context", (_, event) => ({ blocks: event.blocks }));
+  const stale = { name: "coupled-gate-pointers", text: "Coupled gate pointers: old" };
+  const upstream = { name: "fixture", text: stale.text };
+  const blocks = [stale, upstream, EVIDENCE_INVARIANT];
+  expect((await $.prompt.context({ blocks })).blocks).toEqual([upstream, EVIDENCE_INVARIANT]);
+  expect(blocks).toEqual([stale, upstream, EVIDENCE_INVARIANT]);
+});
+
+test("gate changes revoke only the affected receipts across sessions", () => {
+  const fx = hookGuidance as Record<string, any>;
+  const g1 = fx.sha256Hex("gate-v1"), g2 = fx.sha256Hex("gate-v2");
+  const stems = ["edit::read", "edit::verify"];
+  for (const explicit of [false, true]) {
+    const idx = fx.createWalIndex();
+    const add = (kind: string, sessionId: string, stem: string, gateSha256: string) =>
+      fx.applyWalEntry(idx, fx.createWalEntry(idx.headHash, idx.cursor + 1, { kind, sessionId, tool: "Edit", stem, gateSha256 }));
+    const pointers = () => fx.rankCoupledPointers(idx, "Edit", { sessionId: "a" });
+
+    for (const stem of stems) add("deny", "a", stem, g1);
+    expect(pointers().length).toBe(1);
+    for (const stem of stems) add("rerouted_ok", "a", stem, g1);
+    add("deny", "b", stems[0], g1);
+    expect(pointers()).toEqual([]);
+
+    if (explicit) add("gate_changed", "b", stems[0], g2);
+    add("redenied", "b", stems[0], g2);
+    expect(fx.isSuppressedInSession(idx, "a", stems[1])).toBe(true);
+    if (explicit) add("gate_changed", "b", "*", g2);
+    add("deny", "b", stems[1], g2);
+    expect(pointers().length).toBe(1);
+    for (const stem of stems) expect(fx.isSuppressedInSession(idx, "a", stem)).toBe(false);
+  }
+});
+
+test("WAL bundle digests stay separate from gate-card hashes", () => {
+  const fx = hookGuidance as Record<string, any>;
+  const records = [
+    { stem: "edit::one", rule: "Read target before edit.", gateSha256: "", lastSeen: 1 },
+    { stem: "edit::two", rule: "Verify branch before edit.", gateSha256: "", lastSeen: 2 },
+  ];
+  const bundle = fx.formatCoupledPointer("Edit", records);
+  expect(bundle.cardSha256).toBe("");
+  expect(bundle.bundleSha256).toBe(fx.sha256Hex("edit::one|Read target before edit.|\nedit::two|Verify branch before edit.|"));
+  expect(bundle.pointer).toContain(`wal:Edit:${bundle.bundleId}@${bundle.bundleSha256.slice(0, 12)}`);
+  const mixed = fx.formatCoupledPointer("Edit", [{ ...records[0], cardSha256: fx.sha256Hex("partial card") }, records[1]]);
+  expect(mixed.pointer).toBe(bundle.pointer);
+
+  const idx = fx.createWalIndex();
+  const add = (record: any, cardSha256 = "") => fx.applyWalEntry(idx, fx.createWalEntry(idx.headHash, idx.cursor + 1,
+    { ...record, sessionId: "s", tool: "Edit", cardSha256 }));
+  for (const record of records) add(record, fx.sha256Hex("old card"));
+  add(records[0]);
+  expect(fx.rankCoupledPointers(idx, "Edit")[0].pointer).toBe(bundle.pointer);
+});
+
+test("tool.call excludes expired neighbors until each is denied again within the configured TTL", async ($, on) => {
+  const fx = hookGuidance as Record<string, any>;
+  const rules = ["Run secret scan before push.", "Push feature branch never main."];
+  const old = { ts: Date.now() - 2 * 86400000, kind: "deny", sessionId: "old", tool: "Bash" };
+  const payload = (rule: string) => ({ ...old, rule, stem: fx.canonicalizeDenialStem("Bash", rule) });
+  const first = fx.createWalEntry(fx.WAL_GENESIS_HASH, 1, payload(rules[0]));
+  const second = fx.createWalEntry(first.entryHash, 2, payload(rules[1]));
+  const { io, start, deny } = walPersistenceHarness($, on);
+  io.config = JSON.stringify({ learning: { mode: "auto", ttlDays: 1 } });
+  io.file = [first, second].map(e => JSON.stringify(e)).join("\n") + "\n";
+  await start();
+  io.hint = rules[0];
+  expect((await deny("one")).result).toBe("PreToolUse:Bash hook error: Policy.\nHINT: " + rules[0]);
+  io.hint = rules[1];
+  const refreshed = await deny("two");
+  expect(refreshed.result).toContain("wal:Bash:bundle-");
+  expect(refreshed.result).toContain(rules[0]);
+});
+
 export { DEFERRED_HINTS, EAGER_HINTS };
