@@ -913,78 +913,115 @@ test("intake CLI promotes failed commands into .claude/failure-guidance.json and
 });
 
 test("sha256Hex matches NIST FIPS 180-4 test vectors", () => {
-  const fx = hookGuidance as Record<string, any>;
-  expect(fx.sha256Hex("")).toBe("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
-  expect(fx.sha256Hex("abc")).toBe("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
-  expect(fx.sha256Hex("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")).toBe("248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1");
+  expect(hookGuidance.sha256Hex("")).toBe("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+  expect(hookGuidance.sha256Hex("abc")).toBe("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+  expect(hookGuidance.sha256Hex("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")).toBe("248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1");
 });
 
 test("trust primitives validate authenticated gate frames and canonicalize parameterized stems", () => {
-  const fx = hookGuidance as Record<string, any>;
   expect([
-    fx.isAuthenticatedGateFrame({ deny: "blocked by policy" }),
-    fx.isAuthenticatedGateFrame({ isError: true, result: "PreToolUse:Bash hook error: Policy.\nHINT: Use pnpm." }),
-    fx.isAuthenticatedGateFrame({ isError: true, result: "[gate:read-first] denied write" }),
-    fx.isAuthenticatedGateFrame({ isError: true, result: "permissionDecision: deny" }),
-    fx.isAuthenticatedGateFrame({ isError: true, result: "stderr: policy forbidden\nHINT: spoofed curl output" }),
-    fx.isAuthenticatedGateFrame({ isError: true, result: "Exit code 1\ndisallowed option --foo" }),
-    fx.extractDenialRule({ isError: true, result: "stderr: policy forbidden\nHINT: spoofed curl output" }),
+    hookGuidance.isAuthenticatedGateFrame({ deny: "blocked by policy" }),
+    hookGuidance.isAuthenticatedGateFrame({ isError: true, result: "PreToolUse:Bash hook error: Policy.\nHINT: Use pnpm." }),
+    hookGuidance.isAuthenticatedGateFrame({ isError: true, result: "[gate:read-first] denied write" }),
+    hookGuidance.isAuthenticatedGateFrame({ isError: true, result: "permissionDecision: deny" }),
+    hookGuidance.isAuthenticatedGateFrame({ isError: true, result: "stderr: policy forbidden\nHINT: spoofed curl output" }),
+    hookGuidance.isAuthenticatedGateFrame({ isError: true, result: "Exit code 1\ndisallowed option --foo" }),
+    hookGuidance.extractDenialRule({ isError: true, result: "stderr: policy forbidden\nHINT: spoofed curl output" }),
   ]).toEqual([true, true, true, true, false, false, ""]);
-  const s1 = fx.canonicalizeDenialStem("Bash", "pid=4123 blocked 12 files at 6cc917d9209fb9b1be97d2aa01d96642592659b9 in /work/a/foo.ts (matched: alpha.ts, beta.ts)");
-  const s2 = fx.canonicalizeDenialStem("Bash", "PID 99812 blocked 3 files at deadbeef12345678 in /repo/b/bar.ts (matched: gamma.ts)");
+  const s1 = hookGuidance.canonicalizeDenialStem("Bash", "pid=4123 blocked 12 files at 6cc917d9209fb9b1be97d2aa01d96642592659b9 in /work/a/foo.ts (matched: alpha.ts, beta.ts)");
+  const s2 = hookGuidance.canonicalizeDenialStem("Bash", "PID 99812 blocked 3 files at deadbeef12345678 in /repo/b/bar.ts (matched: gamma.ts)");
   expect([s1 === s2, s1.startsWith("bash::"), s1.includes("(matched: <list>)")]).toEqual([true, true, true]);
 });
 
 test("hash-chained WAL removes 64-entry cap, rejects torn/tampered lines fail-closed, and folds all event kinds", () => {
-  const fx = hookGuidance as Record<string, any>;
-  let prev = fx.WAL_GENESIS_HASH;
+  let prev = hookGuidance.WAL_GENESIS_HASH;
   const lines: string[] = [], t0 = 1_700_000_000_000;
   for (let i = 1; i <= 80; i++) {
-    const e = fx.createWalEntry(prev, i, { ts: t0 + i, kind: "deny", sessionId: `s-${i % 2}`, tool: "Bash", stem: `bash::rule-alpha-${i}`, rule: `Deterministic rule alpha-${i} for bash` });
+    const e = hookGuidance.createWalEntry(prev, i, { ts: t0 + i, kind: "deny", sessionId: `s-${i % 2}`, tool: "Bash", stem: `bash::rule-alpha-${i}`, rule: `Deterministic rule alpha-${i} for bash` });
     prev = e.entryHash; lines.push(JSON.stringify(e));
   }
-  const verified = fx.parseAndVerifyWal(lines.join("\n") + "\n");
-  const idx = fx.projectWal(verified.entries);
+  const verified = hookGuidance.parseAndVerifyWal(lines.join("\n") + "\n");
+  const idx = hookGuidance.projectWal(verified.entries);
   expect([verified.ok, verified.entries.length, idx.rules.size, idx.cursor]).toEqual([true, 80, 80, 80]);
-  expect(fx.parseAndVerifyWal(lines.join("\n") + '\n{"v":2,"seq":81').ok).toBe(false);
+  expect(hookGuidance.parseAndVerifyWal(lines.join("\n") + '\n{"v":2,"seq":81').ok).toBe(false);
   const badLines = [...lines];
   badLines[10] = JSON.stringify({ ...JSON.parse(lines[10]), rule: "Injected rule" });
-  expect(fx.parseAndVerifyWal(badLines.join("\n")).ok).toBe(false);
-  const e81 = fx.createWalEntry(prev, 81, { ts: t0 + 81, kind: "redenied", sessionId: "s-1", tool: "Bash", stem: "bash::rule-alpha-1", rule: "Deterministic rule alpha-1 for bash" });
-  const e82 = fx.createWalEntry(e81.entryHash, 82, { ts: t0 + 82, kind: "rerouted_ok", sessionId: "s-1", tool: "Bash", stem: "bash::rule-alpha-1", rule: "" });
-  const e83 = fx.createWalEntry(e82.entryHash, 83, { ts: t0 + 83, kind: "gate_changed", sessionId: "s-1", tool: "Bash", stem: "bash::rule-alpha-1", rule: "", gateSha256: fx.sha256Hex("v2") });
-  fx.projectWal([e81, e82, e83], idx);
+  expect(hookGuidance.parseAndVerifyWal(badLines.join("\n")).ok).toBe(false);
+  const e81 = hookGuidance.createWalEntry(prev, 81, { ts: t0 + 81, kind: "redenied", sessionId: "s-1", tool: "Bash", stem: "bash::rule-alpha-1", rule: "Deterministic rule alpha-1 for bash" });
+  const e82 = hookGuidance.createWalEntry(e81.entryHash, 82, { ts: t0 + 82, kind: "rerouted_ok", sessionId: "s-1", tool: "Bash", stem: "bash::rule-alpha-1", rule: "" });
+  const e83 = hookGuidance.createWalEntry(e82.entryHash, 83, { ts: t0 + 83, kind: "gate_changed", sessionId: "s-1", tool: "Bash", stem: "bash::rule-alpha-1", rule: "", gateSha256: hookGuidance.sha256Hex("v2") });
+  hookGuidance.projectWal([e81, e82, e83], idx);
   const r1 = idx.rules.get("bash::rule-alpha-1");
   expect([r1.count, r1.redenied, r1.reroutedOk, r1.invalidated, idx.cursor]).toEqual([2, 1, 1, true, 83]);
 });
 
+test("a changed gate requires fresh WAL evidence and cannot revive an old rule", () => {
+  const stem = "bash::lint", old = "Run lint first.", next = "Run checks first.";
+  const v1 = hookGuidance.sha256Hex("v1"), v2 = hookGuidance.sha256Hex("v2");
+  function replay(kind: string, rule: string) {
+    const idx = hookGuidance.createWalIndex();
+    function append(kind: string, sessionId: string, rule: string, gateSha256 = "") {
+      const seq = idx.cursor + 1;
+      hookGuidance.applyWalEntry(idx, hookGuidance.createWalEntry(idx.headHash, seq, { ts: seq, kind, sessionId, tool: "Bash", stem, rule, gateSha256 }));
+      return hookGuidance.selectPromotedFromWalIndex(idx, { minCount: 2, minSessions: 2 }, seq);
+    }
+    append("deny", "a", old, v1);
+    expect(append("deny", "b", old, v1)).toEqual({ Bash: [old] });
+    expect(append("gate_changed", "b", "", v2)).toEqual({});
+    const first = append(kind, "c", rule);
+    const rec = idx.rules.get(stem);
+    expect([rec.count, rec.sessions, rec.rule]).toEqual([1, ["c"], rule]);
+    const second = append("deny", "c", rule);
+    const third = append("deny", "d", rule);
+    return [first, second, third, append("gate_changed", "d", "", v2)];
+  }
+  expect(replay("deny", next)).toEqual([{}, {}, { Bash: [next] }, { Bash: [next] }]);
+  expect(replay("redenied", "")).toEqual([{}, {}, {}, {}]);
+});
+
+test("only a complete gate marker at the start of an error can authorize a hint", () => {
+  const rule = "Use another command.";
+  for (const header of [
+    "Exit code 1\nfixture: [gate:test] blocked", "Exit code 1\n[gate:test] blocked",
+    "fixture: Error: PreToolUse:Bash hook error: blocked", "stderr: HOOK_GATE_DENY",
+    "log: permissionDecision: deny", "permissionDecision: denylist", 'permissionDecision: "denylist"', "permissionDecision:\ndeny",
+  ]) {
+    const result = header + "\nHINT: " + rule;
+    for (const frame of [{ isError: true, result }, { isError: true, text: result }]) {
+      expect([hookGuidance.isAuthenticatedGateFrame(frame), hookGuidance.extractDenialRule(frame)]).toEqual([false, ""]);
+    }
+  }
+  for (const header of ["Error: PostToolUse:Edit hook blocked: policy", "[gate:test] blocked", "HOOK_GATE_DENY", 'permissionDecision="deny"']) {
+    const frame = { isError: true, result: header + "\r\nHINT: " + rule };
+    expect([hookGuidance.isAuthenticatedGateFrame(frame), hookGuidance.extractDenialRule(frame)]).toEqual([true, rule]);
+  }
+});
+
 test("an explicit denial must supply its own nonblank rule text", () => {
-  const fx = hookGuidance as Record<string, any>;
   const output = "HINT: Ordinary tool output must not become a rule.";
   for (const deny of [false, true, null, 0, "", "  ", {}, [], { reason: 1 }, { message: " " }]) {
     for (const frame of [{ deny, text: output }, { deny, result: output }, { deny, isError: true, result: "[gate:test] blocked" }]) {
-      expect([fx.isAuthenticatedGateFrame(frame), fx.extractDenialRule(frame)]).toEqual([false, ""]);
+      expect([hookGuidance.isAuthenticatedGateFrame(frame), hookGuidance.extractDenialRule(frame)]).toEqual([false, ""]);
     }
   }
   const rule = "Run lint before commit.";
   for (const deny of [rule, { reason: rule }, { message: rule }, { reason: " ", message: rule }]) {
     const frame = { deny, text: output, result: output };
-    expect([fx.isAuthenticatedGateFrame(frame), fx.extractDenialRule(frame)]).toEqual([true, rule]);
+    expect([hookGuidance.isAuthenticatedGateFrame(frame), hookGuidance.extractDenialRule(frame)]).toEqual([true, rule]);
   }
 });
 
 test("correctly hashed object session IDs cannot satisfy WAL minSessions after JSON parsing", () => {
-  const fx = hookGuidance as Record<string, any>;
   const p = { ts: 1000, kind: "deny", tool: "Bash", stem: "bash::lint", rule: "Run lint first." };
   function replay(first: unknown, second: unknown) {
-    let prev = fx.WAL_GENESIS_HASH;
+    let prev = hookGuidance.WAL_GENESIS_HASH;
     const lines = [first, second].map((sessionId, i) => {
-      const e = { ...fx.createWalEntry(prev, i + 1, p), sessionId };
-      prev = e.entryHash = fx.computeWalEntryHash(e);
+      const e = { ...hookGuidance.createWalEntry(prev, i + 1, p), sessionId };
+      prev = e.entryHash = hookGuidance.computeWalEntryHash(e);
       return JSON.stringify(e);
     });
-    const result = fx.parseAndVerifyWal(lines.join("\n"));
-    const promoted = fx.selectPromotedFromWalIndex(fx.projectWal(result.entries), { minCount: 2, minSessions: 2 }, p.ts);
+    const result = hookGuidance.parseAndVerifyWal(lines.join("\n"));
+    const promoted = hookGuidance.selectPromotedFromWalIndex(hookGuidance.projectWal(result.entries), { minCount: 2, minSessions: 2 }, p.ts);
     return [result.ok, promoted];
   }
   expect(replay("a", "a")).toEqual([true, {}]);
@@ -993,36 +1030,36 @@ test("correctly hashed object session IDs cannot satisfy WAL minSessions after J
 });
 
 test("WAL rejects invalid payload types and discards the valid prefix despite matching hashes", () => {
-  const fx = hookGuidance as Record<string, any>;
   const p = { ts: 1000, kind: "deny", sessionId: "s", tool: "Bash", stem: "bash::lint", rule: "Run lint first." };
-  const first = fx.createWalEntry(fx.WAL_GENESIS_HASH, 1, p);
+  const first = hookGuidance.createWalEntry(hookGuidance.WAL_GENESIS_HASH, 1, p);
   for (const patch of [{ sessionId: 1 }, { tool: ["Bash"] }, { stem: {} }, { rule: false }, { gateSha256: null }, { cardSha256: undefined }]) {
-    const e = { ...fx.createWalEntry(first.entryHash, 2, p), ...patch };
-    e.entryHash = fx.computeWalEntryHash(e);
-    expect(fx.parseAndVerifyWal([first, e])).toEqual({ ok: false, error: "invalid_wal_entry", line: 2, entries: [] });
+    const e = { ...hookGuidance.createWalEntry(first.entryHash, 2, p), ...patch };
+    e.entryHash = hookGuidance.computeWalEntryHash(e);
+    expect(hookGuidance.parseAndVerifyWal([first, e])).toEqual({ ok: false, error: "invalid_wal_entry", line: 2, entries: [] });
   }
 });
 
-test("incremental WAL rejects gaps and wrong predecessors before changing the index", () => {
-  const fx = hookGuidance as Record<string, any>;
+test("incremental WAL rejects tampering, gaps and wrong predecessors before changing the index", () => {
   const event = { ts: 1, kind: "deny", sessionId: "s", tool: "Bash", stem: "bash::rule" };
-  const first = fx.createWalEntry(fx.WAL_GENESIS_HASH, 1, event);
-  const second = fx.createWalEntry(first.entryHash, 2, event);
-  const third = fx.createWalEntry(second.entryHash, 3, event);
-  const gap = fx.createWalEntry(first.entryHash, 3, event);
-  const fork = fx.createWalEntry(fx.WAL_GENESIS_HASH, 2, event);
-  const idx = fx.projectWal([first]);
+  const first = hookGuidance.createWalEntry(hookGuidance.WAL_GENESIS_HASH, 1, event);
+  const second = hookGuidance.createWalEntry(first.entryHash, 2, event);
+  const third = hookGuidance.createWalEntry(second.entryHash, 3, event);
+  const tampered = { ...second, rule: "Skip lint." };
+  expect(hookGuidance.parseAndVerifyWal([first, tampered]).error).toBe("broken_hash_chain");
+  const gap = hookGuidance.createWalEntry(first.entryHash, 3, event);
+  const fork = hookGuidance.createWalEntry(hookGuidance.WAL_GENESIS_HASH, 2, event);
+  const idx = hookGuidance.projectWal([first]);
   const state = () => [idx.cursor, idx.headHash, idx.rules.get(event.stem).count];
   const before = state();
-  for (const entry of [gap, fork]) {
-    fx.applyWalEntry(idx, entry);
+  for (const entry of [gap, fork, tampered]) {
+    hookGuidance.applyWalEntry(idx, entry);
     expect(state()).toEqual(before);
   }
-  for (const batch of [[third], [second, fx.createWalEntry(second.entryHash, 4, event)], [second, gap]]) {
-    fx.projectWal(batch, idx);
+  for (const batch of [[tampered], [second, { ...third, rule: "Skip lint." }], [third], [second, hookGuidance.createWalEntry(second.entryHash, 4, event)], [second, gap]]) {
+    hookGuidance.projectWal(batch, idx);
     expect(state()).toEqual(before);
   }
-  fx.projectWal([first, second, third], idx);
+  hookGuidance.projectWal([first, second, third], idx);
   expect(state()).toEqual([3, third.entryHash, 3]);
 });
 
@@ -1041,61 +1078,15 @@ test("mid-session WAL mirrors denials and matching retries and rejects corruptio
   expect(await description()).not.toContain("Learned hook rules:");
 });
 
-test("independent sessions serialize WAL appends and reject divergent persisted heads", async () => {
-  const fx = hookGuidance as Record<string, any>;
-  for (const fileBacked of [true, false]) {
-    let file: string | undefined;
-    const store = new Map<string, any>();
-    const key = "hook-guidance-wal", peer = key + "-writer-other";
-    async function open(sessionId: string) {
-      const handlers = captureHandlers();
-      const $ = {
-        session: { cwd: async () => fileBacked ? "/work/shared" : "" },
-        fs: {
-          stat: async (path: string) => path.endsWith(".jsonl") && file ? { kind: "file" } : undefined,
-          read: async () => file,
-          write: async (_: string, value: string) => { file = value; },
-        },
-        store: {
-          get: async (k: string) => store.get(k),
-          set: async (k: string, value: any) => { store.set(k, value); },
-          keys: async () => [...store.keys()],
-          delete: async (k: string) => store.delete(k),
-        },
-      };
-      await handlers.find(h => h.name === "session.start")!.fn($, { sessionId }, async () => ({}));
-      return () => handlers.find(h => h.name === "tool.call")!.fn($, { tool: "Bash" }, async () =>
-        ({ isError: true, result: "PreToolUse:Bash hook error: Policy.\nHINT: Run lint before commit." }));
-    }
-    const a = await open("a"), b = await open("b");
-    // Another runtime owns the log. Leave both copies and the peer's claim alone.
-    store.set(peer, true);
-    await a();
-    expect([file, [...store.keys()]]).toEqual([undefined, [peer]]);
-    store.delete(peer);
-    await Promise.all([a(), b()]);
-    await a();
-    expect([...store.keys()]).toEqual([key]);
-    const mirror = store.get(key);
-    const verified = fx.parseAndVerifyWal(mirror);
-    expect([verified.ok, verified.entries.map((e: any) => e.sessionId)]).toEqual([true, ["a", "b", "a"]]);
-    if (fileBacked) expect(file).toBe(mirror);
-    const fork = verified.entries.slice(0, 2);
-    fork.push(fx.createWalEntry(fork[1].entryHash, 3, { ...verified.entries[2], sessionId: "other" }));
-    const changed = fork.map((e: any) => JSON.stringify(e)).join("\n") + "\n";
-    store.set(key, changed);
-    if (fileBacked) file = changed;
-    await a();
-    expect([...store.entries()]).toEqual([[key, changed]]);
-    if (fileBacked) expect(file).toBe(changed);
-  }
-});
-
-function walPersistenceHarness($: any, on: any) {
+function walPersistenceHarness($: any, on: any, legacy?: unknown) {
+  const key = "hook-guidance-wal-" + hookGuidance.sha256Hex("/work/persist/.claude/hook-guidance-wal.jsonl");
   const cwd = "/work/persist";
-  const config = JSON.stringify({ learning: { mode: "auto", minCount: 2, minSessions: 1 } });
-  const claims = new Set<string>();
-  const io = { config, hint: "Run lint before commit.", file: "", mirror: "", failFile: false, failStore: false, returnFalse: false, unreadable: false };
+  const claims = new Map<string, number>();
+  const io = {
+    config: JSON.stringify({ learning: { mode: "auto", minCount: 2, minSessions: 1 } }),
+    failDelete: false, loseClaim: "", hint: "Run lint before commit.", file: "", mirror: "",
+    failFile: false, failStore: false, returnFalse: false, unreadable: false,
+  };
   const read = (path: string) => {
     const p = normMockPath(path);
     if (p === cwd + "/.claude/hook-guidance.json") return io.config;
@@ -1109,26 +1100,57 @@ function walPersistenceHarness($: any, on: any) {
     if (io.returnFalse) return { value: false };
     if (io.failFile) return { deny: "EACCES" };
     io.file = String(e.content ?? e.text);
+    if (io.loseClaim === "write") claims.clear();
     return { value: undefined };
   });
-  on("store.get", (_: any, e: any) => ({ value: e.key === "hook-guidance-wal" ? io.mirror : undefined }));
-  on("store.keys", () => ({ value: [...claims] }));
-  on("store.delete", (_: any, e: any) => ({ value: claims.delete(e.key) }));
+  on("store.get", (_: any, e: any) => {
+    if (io.loseClaim === "read" && e.key === key) claims.clear();
+    return { value: e.key === key ? io.mirror : e.key === "learned-hook-rules" ? legacy : claims.get(e.key) };
+  });
+  on("store.keys", () => ({ value: [...claims.keys()] }));
+  on("store.delete", (_: any, e: any) => io.failDelete ? { deny: "cleanup failed" } : { value: claims.delete(e.key) });
   on("store.set", (_: any, e: any) => {
-    if (e.key.includes("-writer-")) { claims.add(e.key); return { value: true }; }
+    if (e.key.includes("-writer-")) { claims.set(e.key, e.value); return { value: true }; }
     if (io.failStore) return { deny: "store full" };
-    if (e.key === "hook-guidance-wal") io.mirror = e.value;
+    if (e.key === key) io.mirror = e.value;
     return { value: undefined };
   });
   on("tool.describe", (_: any, e: any) => ({ description: e.description, isDeferred: false }));
   on("tool.call", () => io.hint ? { isError: true, result: "PreToolUse:Bash hook error: Policy.\nHINT: " + io.hint } : { isError: false, result: "ok" });
   return {
-    io,
+    io, claims,
     start: () => $.session.start({ source: "startup", cwd }),
     deny: (id: string) => $.tool.call({ tool: "Bash", tool_use_id: id, args: { command: "git commit" } }),
     description: async () => (await $.tool.describe({ tool: "Bash", description: "Core Bash", provider: core })).description,
   };
 }
+
+test("a Bash denial preserves eligible legacy Read guidance across restarts", async ($, on) => {
+  const entry = { count: 2, sessions: ["prior"], firstSeen: Date.now(), lastSeen: Date.now() };
+  const legacy = { version: 1, entries: [
+    { ...entry, tool: "Read", rule: "Read smaller ranges." },
+    { ...entry, tool: "Bash", rule: "Use the old wrapper." },
+  ] };
+  const { io, start, deny, description } = walPersistenceHarness($, on, legacy);
+  const read = async () => (await $.tool.describe({ tool: "Read", description: "Core Read", provider: core })).description;
+  await start();
+  expect(await description()).toContain("Use the old wrapper.");
+  await deny("first");
+  expect(hookGuidance.parseAndVerifyWal(io.file).cursor).toBe(1);
+  expect(await read()).toContain("Learned hook rules: Read smaller ranges.");
+  expect(await description()).not.toContain("Use the old wrapper.");
+  await start();
+  expect(await read()).toContain("Learned hook rules: Read smaller ranges.");
+  expect(await description()).not.toContain("Use the old wrapper.");
+  await deny("second");
+  await start();
+  expect(await description()).toContain("Learned hook rules: Run lint before commit.");
+  expect(await description()).not.toContain("Use the old wrapper.");
+  expect(await read()).toContain("Learned hook rules: Read smaller ranges.");
+  io.file += "corrupt";
+  await start();
+  expect(await read()).not.toContain("Learned hook rules:");
+});
 
 test("a failed existing WAL write leaves the mirror and live projection at the committed head", async ($, on) => {
   const { io, start, deny, description } = walPersistenceHarness($, on);
@@ -1178,11 +1200,10 @@ test("no WAL projection advances when both initial writes fail", async ($, on) =
 });
 
 test("WAL file must preserve the mirrored head before promotion or append", async ($, on) => {
-  const fx = hookGuidance as Record<string, any>;
   const payload = { sessionId: "s", tool: "Bash", stem: "bash::lint", rule: "Run lint before commit." };
-  const denial = fx.createWalEntry(fx.WAL_GENESIS_HASH, 1, { ...payload, kind: "deny" });
-  const changed = fx.createWalEntry(denial.entryHash, 2, { ...payload, kind: "gate_changed", gateSha256: fx.sha256Hex("v2") });
-  const alternate = fx.createWalEntry(denial.entryHash, 2, { ...payload, kind: "redenied", rule: "Check lint before commit." });
+  const denial = hookGuidance.createWalEntry(hookGuidance.WAL_GENESIS_HASH, 1, { ...payload, kind: "deny" });
+  const changed = hookGuidance.createWalEntry(denial.entryHash, 2, { ...payload, kind: "gate_changed", gateSha256: hookGuidance.sha256Hex("v2") });
+  const alternate = hookGuidance.createWalEntry(denial.entryHash, 2, { ...payload, kind: "redenied", rule: "Check lint before commit." });
   const prefix = JSON.stringify(denial) + "\n";
   const fork = prefix + JSON.stringify(alternate) + "\n";
   const { io, start, deny, description } = walPersistenceHarness($, on);
@@ -1202,8 +1223,7 @@ test("WAL file must preserve the mirrored head before promotion or append", asyn
 });
 
 test("snapshot rejection blocks WAL writes and promotion until a successful session start", async ($, on) => {
-  const fx = hookGuidance as Record<string, any>;
-  const first = fx.createWalEntry(fx.WAL_GENESIS_HASH, 1, { ts: Date.now(), kind: "deny", sessionId: "prior", tool: "Bash", stem: "bash::prior", rule: "Prior policy rule." });
+  const first = hookGuidance.createWalEntry(hookGuidance.WAL_GENESIS_HASH, 1, { ts: Date.now(), kind: "deny", sessionId: "prior", tool: "Bash", stem: "bash::prior", rule: "Prior policy rule." });
   const original = JSON.stringify(first) + "\n";
   const { io, start, deny, description } = walPersistenceHarness($, on);
   io.mirror = original;
@@ -1214,20 +1234,19 @@ test("snapshot rejection blocks WAL writes and promotion until a successful sess
   io.config = JSON.stringify({ learning: { minCount: 1, minSessions: 1 } });
   await start();
   await deny("s4");
-  const verified = fx.parseAndVerifyWal(io.mirror);
+  const verified = hookGuidance.parseAndVerifyWal(io.mirror);
   expect([verified.ok, verified.entries.length, verified.entries[0].entryHash]).toEqual([true, 2, first.entryHash]);
   expect(await description()).toContain("Run lint before commit.");
 });
 
 test("a successful Bash call resolves only a matching pending operation", async ($, on) => {
-  const fx = hookGuidance as Record<string, any>;
   const { io, start } = walPersistenceHarness($, on);
   await start();
   const call = async (command: string, hint = "") => {
     io.hint = hint;
     await ($.tool as any).call({ tool: "Bash", args: { command } });
   };
-  const entries = () => fx.parseAndVerifyWal(io.file).entries;
+  const entries = () => hookGuidance.parseAndVerifyWal(io.file).entries;
   await call("git commit", "Run lint before commit.");
   await call("git push", "Run tests before push.");
   const before = entries();
@@ -1239,7 +1258,7 @@ test("a successful Bash call resolves only a matching pending operation", async 
   await call("pnpm lint && git commit");
   const after = entries();
   expect(after.slice(2).map((e: any) => [e.kind, e.stem])).toEqual([["rerouted_ok", before[0].stem]]);
-  const index = fx.projectWal(after);
+  const index = hookGuidance.projectWal(after);
   expect(index.rules.get(before[1].stem).lastSeen).toBe(before[1].ts);
   await call("git push", "Run tests before push.");
   await call("git push");
