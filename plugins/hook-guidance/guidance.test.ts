@@ -718,26 +718,17 @@ test("malformed config and throwing store/env/fs APIs degrade safely without bre
 
 test("DEFAULT_FAILURE_GUIDANCE is deep-frozen and encodes acr-codex-review-model-id", () => {
   const fx = hookGuidance as Record<string, any>;
-  expect(Object.isFrozen(fx.DEFAULT_FAILURE_GUIDANCE)).toBe(true);
-  expect(Object.isFrozen(fx.DEFAULT_FAILURE_GUIDANCE.entries)).toBe(true);
   const first = fx.DEFAULT_FAILURE_GUIDANCE.entries[0];
-  expect(Object.isFrozen(first)).toBe(true);
-  expect(Object.isFrozen(first.where)).toBe(true);
-  expect(Object.isFrozen(first.where.tools)).toBe(true);
-  expect(Object.isFrozen(first.failureSignature)).toBe(true);
+  for (const obj of [fx.DEFAULT_FAILURE_GUIDANCE, fx.DEFAULT_FAILURE_GUIDANCE.entries, first, first.where, first.where.tools, first.failureSignature]) {
+    expect(Object.isFrozen(obj)).toBe(true);
+  }
   expect(first.id).toBe("acr-codex-review-model-id");
-  expect(first.failureSignature.exitCodes).toEqual([2]);
-  expect(first.failureSignature.substrings).toEqual([
-    "Codex rejected model gpt-6.3-astra for this ChatGPT account",
-  ]);
+  expect(first.failureSignature).toEqual({ exitCodes: [2], substrings: ["Codex rejected model gpt-6.3-astra for this ChatGPT account"] });
   expect(first.passingShape).toContain("--review-model codex:gpt-6.2-astra");
 });
 
 test("failure guidance remedies aer/acr codex model rejection on Bash/PowerShell tool.call and pre-populates tool.describe", async ($, on) => {
-  let reply: any = {
-    isError: true,
-    result: "Exit code 2\nERROR: Codex rejected model gpt-6.3-astra for this ChatGPT account",
-  };
+  let reply: any = { isError: true, result: "Exit code 2\nERROR: Codex rejected model gpt-6.3-astra for this ChatGPT account" };
   on("session.cwd" as any, () => ({ value: "/work/proj" }));
   on("fs.stat" as any, () => ({ value: undefined }));
   on("tool.describe", (_, event) => ({ description: event.description, isDeferred: false }));
@@ -754,7 +745,7 @@ test("failure guidance remedies aer/acr codex model rejection on Bash/PowerShell
       "aesop-code-review pr-check --pr 42 --review-model codex",
       "aesop-code-review pr-check --review-model=codex --pr 42",
       'aesop-code-review --review-model "codex" pr-check --pr 42',
-      "aesop-code-review pr-check --review-model codex:gpt-6.3-astra",
+      'aesop-code-review pr-check --review-model="codex:gpt-6.3-astra"',
     ]) {
       const res = await ($.tool as any).call({ tool, tool_use_id: `${tool}-${cmd}`, args: { command: cmd } });
       expect(res.isError).toBe(true);
@@ -763,59 +754,40 @@ test("failure guidance remedies aer/acr codex model rejection on Bash/PowerShell
     }
   }
 
-  // Idempotent if already annotated, and negative cases leave reply untouched
-  reply = {
-    isError: true,
-    result:
-      "Exit code 2\nCodex rejected model gpt-6.3-astra for this ChatGPT account\n\n" +
-      "Failure guidance [acr-codex-review-model-id]: exit 2 matched",
-  };
-  expect(
-    await ($.tool as any).call({ tool: "Bash", tool_use_id: "dup", args: { command: "aesop-code-review pr-check --review-model codex" } }),
-  ).toEqual(reply);
-
-  reply = { isError: true, result: "Exit code 2\nCodex rejected model gpt-6.3-astra for this ChatGPT account" };
-  expect(
-    await ($.tool as any).call({
-      tool: "Bash",
-      tool_use_id: "ok-model",
-      args: { command: "aesop-code-review pr-check --review-model codex:gpt-6.2-astra" },
-    }),
-  ).toEqual(reply);
-
-  reply = { isError: true, result: "Exit code 1\nCodex rejected model gpt-6.3-astra for this ChatGPT account" };
-  expect(
-    await ($.tool as any).call({ tool: "Bash", tool_use_id: "exit1", args: { command: "aesop-code-review pr-check --review-model codex" } }),
-  ).toEqual(reply);
-
+  const annotated = "Exit code 2\nCodex rejected model gpt-6.3-astra for this ChatGPT account\n\nFailure guidance [acr-codex-review-model-id]: exit 2 matched";
+  for (const [id, cmd, mockReply] of [
+    ["dup", "aesop-code-review pr-check --review-model codex", { isError: true, result: annotated }],
+    ["ok-model", "aesop-code-review pr-check --review-model codex:gpt-6.2-astra", { isError: true, result: "Exit code 2\nCodex rejected model gpt-6.3-astra for this ChatGPT account" }],
+    ["exit1", "aesop-code-review pr-check --review-model codex", { isError: true, result: "Exit code 1\nCodex rejected model gpt-6.3-astra for this ChatGPT account" }],
+  ] as const) {
+    reply = mockReply;
+    expect(await ($.tool as any).call({ tool: "Bash", tool_use_id: id, args: { command: cmd } })).toEqual(reply);
+  }
   reply = { isError: false, result: "Exit code 2\nCodex rejected model gpt-6.3-astra for this ChatGPT account" };
-  expect(
-    (await ($.tool as any).call({ tool: "Bash", tool_use_id: "cat-log", args: { command: "aesop-code-review pr-check --review-model codex" } }))
-      .result,
-  ).toBe(reply.result);
+  expect((await ($.tool as any).call({ tool: "Bash", tool_use_id: "cat-log", args: { command: "aesop-code-review pr-check --review-model codex" } })).result).toBe(reply.result);
 });
 
-test("custom .claude/failure-guidance.json merges entries, supports id disable/override, and fails closed on unsafe regexes, malformed constraints, or oversized catalogs while keeping large hook-guidance.json off mode", async ($, on) => {
+test("custom .claude/failure-guidance.json uses linear O(N) flagValues/glob matching and fails closed on regex, null constraints, malformed exitCode, or oversized catalogs", async ($, on) => {
   const fx = hookGuidance as Record<string, any>;
-  for (const unsafe of ["(a+)+$", "(a|aa)+$", "([a-z]|a){2,}", ".*.*end", "foo\\1bar"]) {
-    expect(fx.isSafeRegexPattern(unsafe)).toBe(false);
+  expect(fx.matchLinearGlob("*pr-check*--review-model?codex*", "aesop-code-review pr-check --review-model=codex")).toBe(true);
+  expect(fx.matchLinearGlob("*pr-check*--review-model?codex*", "aesop-code-review pr-check --review-model=other")).toBe(false);
+  for (const bad of [
+    { id: "wild", where: { tools: ["Bash"] }, failureSignature: {}, passingShape: "use valid flag" },
+    { id: "no-regex", where: { tools: ["Bash"], commandRegex: "foo+" }, failureSignature: { substrings: ["boom"] }, passingShape: "use linear glob or flagValues" },
+    { id: "quoted-exit", where: { tools: ["Bash"] }, failureSignature: { exitCodes: ["2"], substrings: ["boom"] }, passingShape: "use valid integer exit code" },
+    { id: "null-exit", where: { tools: ["Bash"] }, failureSignature: { exitCodes: null, substrings: ["boom"] }, passingShape: "reject explicit null exitCodes" },
+    { id: "null-inc", where: { tools: ["Bash"], commandIncludes: null }, failureSignature: { substrings: ["boom"] }, passingShape: "reject explicit null includes" },
+    { id: "null-ev", where: { tools: ["Bash"], events: null }, failureSignature: { substrings: ["boom"] }, passingShape: "reject explicit null events" },
+    { id: "bad-tools", where: { tools: ["Bash", "UnknownTool"] }, failureSignature: { substrings: ["boom"] }, passingShape: "use valid tool name" },
+  ]) {
+    expect(fx.validateFailureEntry(bad)).toBeNull();
   }
-  expect(fx.validateFailureEntry({ id: "wild", where: { tools: ["Bash"] }, failureSignature: {}, passingShape: "use valid flag" })).toBeNull();
+  // Structured exitCode: "1" must fail closed to null rather than extracting "Exit code 2" from diagnostic log text
   expect(
-    fx.validateFailureEntry({
-      id: "quoted-exit",
-      where: { tools: ["Bash"] },
-      failureSignature: { exitCodes: ["2"], substrings: ["boom"] },
-      passingShape: "use valid integer exit code",
-    }),
-  ).toBeNull();
-  expect(
-    fx.validateFailureEntry({
-      id: "bad-tools",
-      where: { tools: ["Bash", "UnknownTool"] },
-      failureSignature: { substrings: ["boom"] },
-      passingShape: "use valid tool name",
-    }),
+    fx.extractFailureObservation(
+      { tool: "Bash", args: { command: "aesop-code-review pr-check --review-model codex" } },
+      { isError: true, exitCode: "1", result: "Exit code 2\nCodex rejected model gpt-6.3-astra for this ChatGPT account" },
+    ).exitCode,
   ).toBeNull();
 
   const customJson = JSON.stringify({
@@ -824,7 +796,7 @@ test("custom .claude/failure-guidance.json merges entries, supports id disable/o
       { id: "acr-codex-review-model-id", enabled: false },
       {
         id: "gh-pr-create-head",
-        where: { tools: ["Bash"], commandIncludes: ["gh pr create"], events: ["tool.call", "tool.describe"] },
+        where: { tools: ["Bash"], commandGlob: "*gh*pr*create*", events: ["tool.call", "tool.describe"] },
         failureSignature: { exitCodes: [1], substrings: ["must push the current branch to a remote"] },
         passingShape: "Push branch first: git push -u origin HEAD && gh pr create --head <branch>",
       },
@@ -865,7 +837,6 @@ test("custom .claude/failure-guidance.json merges entries, supports id disable/o
   expect(failedGh.result).toContain("Failure guidance [gh-pr-create-head]: exit 1 matched");
   expect(storeWrites).toBe(0);
 
-  // Oversized failure-guidance.json without stat.size is rejected by UTF-8 byte check, falling back to defaults
   failJson = JSON.stringify({ version: 1, pad: "y".repeat(70000), entries: [{ id: "acr-codex-review-model-id", enabled: false }] });
   await ($.session as any).start({ source: "clear", cwd: "/work/custom" });
   const fallbackDesc = await $.tool.describe({ tool: "Bash", description: "Core Bash", provider: core });
