@@ -1,4 +1,4 @@
-# hook-guidance 0.6.1
+# hook-guidance 0.7.0
 
 This Claude Code plugin adds guidance to built-in tool descriptions, selected tool results and the prompt context. It leaves enforcement to your permission settings and validators.
 
@@ -48,6 +48,19 @@ A valid `HOOK_GUIDANCE_LEARN` value overrides the configured mode. For example, 
 ```bash
 HOOK_GUIDANCE_LEARN=observe claude
 HOOK_GUIDANCE_LEARN=off claude
+```
+
+## Command failure guidance & intake
+
+Structured entries in shipped defaults and `.claude/failure-guidance.json` append `Known command shapes:` hints to `Bash`/`PowerShell` descriptions and `Failure guidance [<id>]:` remediation blocks when a matching command exits nonzero. Unmatched nonzero command exits record sanitized candidates in `$.store` (`failure-guidance-candidates`, up to 32 entries) without auto-promoting.
+
+Promote or manage entries with the deterministic intake command from your project directory:
+
+```bash
+npm --prefix ./node_modules/@matt82198/hook-guidance run intake -- add --id acr-codex-review-model-id --tool Bash,PowerShell \
+  --command-include aesop-code-review --command-include pr-check --flag-value --review-model=codex,codex:gpt-6.2-astra --exit-code 2 \
+  --substring "Codex rejected model" --passing-shape "Pass an explicit supported model ID: aesop-code-review pr-check ... --review-model codex:gpt-6.3-astra"
+npm --prefix ./node_modules/@matt82198/hook-guidance run intake -- list
 ```
 
 ## Quick Install

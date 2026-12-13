@@ -79,10 +79,15 @@ const LEARNABLE_SET = new Set(LEARNABLE_TOOLS);
 const LEARN_STORE_KEY = "learned-hook-rules";
 const LEARN_CONFIG_REL = ".claude/hook-guidance.json";
 const FAILURE_CONFIG_REL = ".claude/failure-guidance.json";
+const FAILURE_CANDIDATES_KEY = "failure-guidance-candidates";
+const FAILURE_CANDIDATES_REL = ".claude/failure-candidates.json";
 const LEARNED_PREFIX = "Learned hook rules: ";
 const KNOWN_SHAPES_PREFIX = "Known command shapes: ";
 const MAX_FAILURE_DESCRIBE_BYTES = 450;
 const MAX_FAILURE_ENTRIES = 64;
+const MAX_FAILURE_CANDIDATES = 32;
+const COMMAND_TOOLS = new Set(["Bash", "PowerShell"]);
+const PLACEHOLDER_TOKEN_RE = /<(?:path|sha|id)>|\[REDACTED\]|\.\.\.$/;
 const MAX_RULE_CHARS = 160;
 const MAX_STORE_ENTRIES = 64;
 const MAX_SESSIONS_PER_ENTRY = 8;
@@ -191,8 +196,7 @@ function truncateRule(text, maxChars = MAX_RULE_CHARS) {
 
 function sanitizeRuleText(raw) {
   let s = String(raw ?? "");
-  s = s.replace(/^\s*(?:Error:\s*)?(?:PreToolUse|PostToolUse)(?::[A-Za-z0-9_.*-]+)?\s+hook\s+(?:error|blocked|denied):\s*/i, "");
-  s = s.replace(/^\s*\[[^\]]+\]:\s*/g, "");
+  for (let k = 0; k < 6; k++) s = s.replace(/^\s*(?:(?:Error:\s*)?(?:PreToolUse|PostToolUse)(?::[A-Za-z0-9_.*-]+)?\s+hook\s+(?:error|blocked|denied):|\[(?!REDACTED\])[^\]]+\]:)\s*/i, "");
   // Redact secret tokens before path stripping so embedded URLs/tokens are sanitized cleanly
   s = s.replace(/\bBearer\s+[A-Za-z0-9._~+/-]{10,}=*/gi, "Bearer [REDACTED]");
   s = s.replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9_-]+)?\b/g, "[REDACTED]");
@@ -607,6 +611,223 @@ export function formatFailureDescribeHint(entries, tool, maxBytes = MAX_FAILURE_
   return chosen.length ? `${KNOWN_SHAPES_PREFIX}${chosen.join(" | ")}` : "";
 }
 
+function extractCommandStem(command) {
+  const words = extractCommandWords(String(command ?? "").slice(0, 1024));
+  let i = 0;
+  while (i < words.length && typeof words[i] === "string" && /^[A-Za-z_]\w*=/.test(words[i])) i++;
+  const bin = typeof words[i] === "string" ? words[i].replace(/^.*[\\/]/, "").replace(/\.(?:exe|cmd|bat|ps1)$/i, "") : "";
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,47}$/.test(bin) || SHELL_SKIP.has(bin)) return "";
+  const sub = words[i + 1];
+  return typeof sub === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$/.test(sub) && !SECRET_TOKEN_RE.test(sub) ? `${bin} ${sub}` : bin;
+}
+
+export function extractFailureCandidate(obs) {
+  if (!obs || !COMMAND_TOOLS.has(obs.tool) || !Number.isSafeInteger(obs.exitCode) || obs.exitCode < -1 || obs.exitCode > 255 || obs.exitCode === 0) return null;
+  const hasStem = obs.commandStem !== undefined, rawStem = typeof obs.commandStem === "string" ? obs.commandStem.trim() : "";
+  const commandStem = hasStem ? (/^[A-Za-z0-9][A-Za-z0-9._-]{0,47}(?: [A-Za-z0-9][A-Za-z0-9._-]{0,31})?$/.test(rawStem) ? rawStem : "") : extractCommandStem(obs.command);
+  if (!commandStem || (hasStem && obs.command !== undefined && extractCommandStem(obs.command) !== commandStem) || SECRET_TOKEN_RE.test(commandStem)) return null;
+  const lines = String(obs.signature ?? obs.output ?? "").slice(0, 4096).split(/\r?\n/, 24);
+  const first = lines.map((l) => l.trim()).find((l) => l && !/^(?:exit(?:ed with)?\s+code|exit_code)\s*[:=]?\s*-?\d+$/i.test(l)) ?? "";
+  const signature = sanitizeRuleText(first);
+  return signature && !/^(?:exit(?:ed with)?\s+code|exit_code)\s*[:=]?\s*-?\d+$/i.test(signature) ? { key: `${obs.tool}::${commandStem.toLowerCase()}::${obs.exitCode}::${signature.toLowerCase()}`, tool: obs.tool, commandStem, exitCode: obs.exitCode, signature } : null;
+}
+
+export function pruneFailureCandidates(rawStore, config, nowMs = Date.now()) {
+  if (rawStore !== undefined && rawStore !== null && (!isPlainObj(rawStore) || rawStore.version !== 1 || !Array.isArray(rawStore.entries) || Object.keys(rawStore).some((k) => k !== "version" && k !== "entries"))) return null;
+  const cfg = normalizeLearningConfig(config), cutoff = nowMs - cfg.ttlDays * MS_PER_DAY, deduped = new Map();
+  for (const item of rawStore ? rawStore.entries : []) {
+    const cand = isPlainObj(item) ? extractFailureCandidate(item) : null, lastSeen = Number.isFinite(Number(item?.lastSeen)) ? Number(item.lastSeen) : nowMs;
+    if (!isPlainObj(item) || !cand || typeof item.key !== "string" || item.key !== cand.key || typeof item.commandStem !== "string" || typeof item.signature !== "string" || cand.commandStem !== item.commandStem.trim()) return null;
+    if (lastSeen < cutoff) continue;
+    const firstSeen = Number.isFinite(Number(item.firstSeen)) ? Number(item.firstSeen) : lastSeen;
+    const count = toBoundInt(item.count, 1, 1, 1_000_000);
+    const sessions = Array.isArray(item.sessions) ? [...new Set(item.sessions.filter((s) => typeof s === "string" && s))].slice(-MAX_SESSIONS_PER_ENTRY) : [];
+    const prev = deduped.get(cand.key);
+    if (!prev) deduped.set(cand.key, { ...cand, count, sessions, firstSeen, lastSeen });
+    else {
+      prev.count += count; prev.firstSeen = Math.min(prev.firstSeen, firstSeen);
+      prev.sessions = [...new Set([...prev.sessions, ...sessions])].slice(-MAX_SESSIONS_PER_ENTRY);
+      if (lastSeen >= prev.lastSeen) { prev.lastSeen = lastSeen; prev.signature = cand.signature; }
+    }
+  }
+  const entries = [...deduped.values()];
+  if (entries.length > MAX_FAILURE_CANDIDATES) {
+    entries.sort((a, b) => (b.lastSeen !== a.lastSeen ? b.lastSeen - a.lastSeen : b.count - a.count));
+    entries.length = MAX_FAILURE_CANDIDATES;
+  }
+  return { version: 1, entries };
+}
+
+export function recordFailureCandidateInStore(rawStore, obs, config) {
+  const nowMs = Number.isFinite(Number(obs?.nowMs)) ? Number(obs.nowMs) : Date.now();
+  const store = pruneFailureCandidates(rawStore, config, nowMs);
+  if (!store) return null;
+  const cand = extractFailureCandidate(obs);
+  if (!cand) return store;
+  const sid = typeof obs?.sessionId === "string" ? obs.sessionId.trim() : "";
+  const existing = store.entries.find((e) => e.key === cand.key);
+  if (existing) {
+    existing.count += 1; existing.lastSeen = nowMs; existing.signature = cand.signature;
+    if (sid && !existing.sessions.includes(sid)) existing.sessions = [...existing.sessions, sid].slice(-MAX_SESSIONS_PER_ENTRY);
+    return store;
+  }
+  store.entries.push({ ...cand, count: 1, sessions: sid ? [sid] : [], firstSeen: nowMs, lastSeen: nowMs });
+  return pruneFailureCandidates(store, config, nowMs);
+}
+
+const INTAKE_FLAGS = { add: new Set(["--id", "--passing-shape", "--tool", "--events", "--command-include", "--command-glob", "--flag-value", "--exit-code", "--substring", "--file"]), promote: new Set(["--candidate", "--id", "--passing-shape", "--events", "--substring", "--candidates-file", "--file"]), disable: new Set(["--id", "--file"]), list: new Set(["--file"]) };
+const SINGLE_FLAGS = new Set(["--id", "--passing-shape", "--command-glob", "--candidate", "--file", "--candidates-file"]);
+const NON_DASH_FLAGS = new Set(["--id", "--tool", "--events", "--exit-code", "--candidate", "--file", "--candidates-file"]);
+
+export function parseIntakeArgs(argv) {
+  if (!Array.isArray(argv) || !argv.length || typeof argv[0] !== "string") return { ok: false, error: "Usage: <add|promote|disable|list> [options]" };
+  const cmd = argv[0].trim(), allowed = Object.hasOwn(INTAKE_FLAGS, cmd) ? INTAKE_FLAGS[cmd] : null;
+  if (!allowed) return { ok: false, error: `Unknown intake command: ${cmd}` };
+  const out = { ok: true, cmd, id: "", passingShape: "", tools: [], events: [], commandIncludes: [], commandGlob: "", flagValues: {}, exitCodes: [], substrings: [], candidate: "", file: "", candidatesFile: "" };
+  const seen = new Set();
+  for (let i = 1; i < argv.length; i += 2) {
+    const flag = argv[i], val = argv[i + 1];
+    if (typeof flag !== "string" || !allowed.has(flag) || typeof val !== "string" || !val.trim() || (NON_DASH_FLAGS.has(flag) && val.trim().startsWith("--"))) {
+      return { ok: false, error: `Invalid or incomplete option: ${String(flag)}` };
+    }
+    if (SINGLE_FLAGS.has(flag) && (seen.has(flag) || !seen.add(flag))) return { ok: false, error: `Duplicate option: ${flag}` };
+    if (flag === "--id") out.id = val.trim();
+    else if (flag === "--passing-shape") out.passingShape = val;
+    else if (flag === "--command-glob") out.commandGlob = val;
+    else if (flag === "--candidate") out.candidate = val.trim();
+    else if (flag === "--file") out.file = val.trim();
+    else if (flag === "--candidates-file") out.candidatesFile = val.trim();
+    else if (flag === "--command-include") out.commandIncludes.push(val);
+    else if (flag === "--substring") out.substrings.push(val);
+    else if (flag === "--tool" || flag === "--events") {
+      const parts = val.split(",").map((s) => s.trim());
+      if (parts.some((p) => !p)) return { ok: false, error: `Empty segment in ${flag}` };
+      (flag === "--tool" ? out.tools : out.events).push(...parts);
+    } else if (flag === "--exit-code") {
+      for (const part of val.split(",").map((s) => s.trim())) {
+        const n = /^-?\d{1,3}$/.test(part) ? Number(part) : NaN;
+        if (!Number.isSafeInteger(n) || n < -1 || n > 255) return { ok: false, error: `Invalid --exit-code: ${part}` };
+        out.exitCodes.push(n);
+      }
+    } else if (flag === "--flag-value") {
+      const eq = val.indexOf("="), fk = eq > 1 ? val.slice(0, eq) : "", vals = eq > 1 ? val.slice(eq + 1).split(",").filter(Boolean) : [];
+      if (!/^--?[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(fk) || !vals.length) return { ok: false, error: `Invalid --flag-value: ${val}` };
+      out.flagValues[fk] = [...(Object.hasOwn(out.flagValues, fk) ? out.flagValues[fk] : []), ...vals];
+    }
+  }
+  return out;
+}
+
+function parseExistingCatalog(existingText) {
+  if (existingText === null || existingText === undefined) return { ok: true, doc: { version: 1, entries: [] } };
+  if (typeof existingText !== "string" || !existingText.trim() || utf8ByteLength(existingText) > 65536) return { ok: false, error: "Catalog file is empty or exceeds 65536 bytes" };
+  let doc;
+  try { doc = JSON.parse(existingText); } catch { return { ok: false, error: "Catalog file is not valid JSON" }; }
+  if (!isPlainObj(doc) || Object.keys(doc).some((k) => k !== "version" && k !== "enabled" && k !== "entries")) return { ok: false, error: "Invalid catalog root keys" };
+  if ((doc.version !== undefined && doc.version !== 1) || (doc.enabled !== undefined && typeof doc.enabled !== "boolean") || (doc.entries !== undefined && !Array.isArray(doc.entries))) return { ok: false, error: "Invalid catalog header fields" };
+  for (const item of doc.entries ?? []) {
+    const tombstone = isPlainObj(item) && item.enabled === false && typeof item.id === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]{1,63}$/.test(item.id.trim()) && Object.keys(item).every((k) => k === "id" || k === "enabled");
+    if (!tombstone && !validateFailureEntry(item)) return { ok: false, error: "Existing catalog contains malformed entry" };
+  }
+  return { ok: true, doc: { version: 1, ...(doc.enabled !== undefined ? { enabled: doc.enabled } : {}), entries: [...(doc.entries ?? [])] } };
+}
+
+export function upsertFailureGuidanceCatalog(existingText, parsed, candidatesText = null) {
+  if (!parsed?.ok) return { ok: false, exitCode: 2, error: parsed?.error || "Invalid arguments" };
+  const loaded = parseExistingCatalog(existingText);
+  if (!loaded.ok) return { ok: false, exitCode: 2, error: loaded.error };
+  if (parsed.cmd === "list") return { ok: true, exitCode: 0, write: false, lines: normalizeFailureCatalog(loaded.doc).map((e) => `${e.id}\t${e.where.tools.join(",")}\t${e.passingShape}`) };
+  let entryToWrite = null;
+  if (parsed.cmd === "disable") {
+    if (!/^[A-Za-z0-9][A-Za-z0-9._-]{1,63}$/.test(parsed.id)) return { ok: false, exitCode: 2, error: "Invalid --id" };
+    entryToWrite = { id: parsed.id, enabled: false };
+  } else {
+    let draft;
+    if (parsed.cmd === "promote") {
+      if (!parsed.candidate || typeof candidatesText !== "string" || utf8ByteLength(candidatesText) > 65536) return { ok: false, exitCode: 2, error: "Missing or unreadable candidates file" };
+      let cDoc;
+      try {
+        cDoc = JSON.parse(candidatesText);
+        if (isPlainObj(cDoc) && FAILURE_CANDIDATES_KEY in cDoc) cDoc = typeof cDoc[FAILURE_CANDIDATES_KEY] === "string" ? JSON.parse(cDoc[FAILURE_CANDIDATES_KEY]) : cDoc[FAILURE_CANDIDATES_KEY];
+      } catch { return { ok: false, exitCode: 2, error: "Candidates file is not valid JSON" }; }
+      if (!isPlainObj(cDoc) || cDoc.version !== 1 || !Array.isArray(cDoc.entries) || Object.keys(cDoc).some((k) => k !== "version" && k !== "entries")) return { ok: false, exitCode: 2, error: "Invalid candidates file header" };
+      const cands = cDoc.entries.map((c) => isPlainObj(c) && typeof c.key === "string" && typeof c.commandStem === "string" && typeof c.signature === "string" ? (() => { const cand = extractFailureCandidate(c); return cand && cand.key === c.key && cand.commandStem === c.commandStem.trim() ? { rawSig: c.signature.trim(), cand } : null; })() : null);
+      if (cands.some((x) => !x)) return { ok: false, exitCode: 2, error: "Malformed candidate entry or key mismatch" };
+      const hits = cands.filter((x) => x.cand.key === parsed.candidate || x.cand.commandStem === parsed.candidate);
+      if (hits.length !== 1) return { ok: false, exitCode: 2, error: hits.length ? "Ambiguous candidate stem; pass exact candidate key" : "Candidate not found" };
+      const { rawSig, cand } = hits[0];
+      if (!rawSig || SECRET_TOKEN_RE.test(rawSig) || (!parsed.substrings.length && (PLACEHOLDER_TOKEN_RE.test(rawSig) || PLACEHOLDER_TOKEN_RE.test(cand.signature)))) return { ok: false, exitCode: 2, error: "Candidate signature requires explicit --substring" };
+      draft = { id: parsed.id, passingShape: parsed.passingShape, where: { tools: [cand.tool], commandIncludes: cand.commandStem.split(" ").filter(Boolean), events: parsed.events.length ? parsed.events : ["tool.call", "tool.describe"] }, failureSignature: { exitCodes: [cand.exitCode], substrings: parsed.substrings.length ? parsed.substrings : [cand.signature] } };
+    } else {
+      draft = { id: parsed.id, passingShape: parsed.passingShape, where: { tools: parsed.tools.length ? parsed.tools : ["Bash", "PowerShell"], events: parsed.events.length ? parsed.events : ["tool.call", "tool.describe"], ...(parsed.commandIncludes.length ? { commandIncludes: parsed.commandIncludes } : {}), ...(parsed.commandGlob ? { commandGlob: parsed.commandGlob } : {}), ...(Object.keys(parsed.flagValues).length ? { flagValues: parsed.flagValues } : {}) }, failureSignature: { ...(parsed.exitCodes.length ? { exitCodes: parsed.exitCodes } : {}), ...(parsed.substrings.length ? { substrings: parsed.substrings } : {}) } };
+    }
+    const v = validateFailureEntry(draft);
+    if (!v) return { ok: false, exitCode: 2, error: "Entry failed schema validation" };
+    entryToWrite = { id: v.id, passingShape: v.passingShape, where: { tools: [...v.where.tools], events: [...v.where.events], ...(v.where.commandIncludes.length ? { commandIncludes: [...v.where.commandIncludes] } : {}), ...(v.where.commandGlob ? { commandGlob: v.where.commandGlob } : {}), ...(Object.keys(v.where.flagValues).length ? { flagValues: JSON.parse(JSON.stringify(v.where.flagValues)) } : {}) }, failureSignature: { ...(v.failureSignature.exitCodes.length ? { exitCodes: [...v.failureSignature.exitCodes] } : {}), ...(v.failureSignature.substrings.length ? { substrings: [...v.failureSignature.substrings] } : {}) } };
+  }
+  const entries = [...loaded.doc.entries.filter((e) => typeof e?.id !== "string" || e.id.trim() !== entryToWrite.id), entryToWrite];
+  if (entries.length > MAX_FAILURE_ENTRIES) return { ok: false, exitCode: 2, error: `Catalog exceeds ${MAX_FAILURE_ENTRIES} entries` };
+  const serialized = JSON.stringify({ ...loaded.doc, entries }, null, 2) + "\n";
+  if (utf8ByteLength(serialized) > 65536) return { ok: false, exitCode: 2, error: "Serialized catalog exceeds 65536 bytes" };
+  return { ok: true, exitCode: 0, write: true, serialized, lines: [`${parsed.cmd}:${entryToWrite.id}`] };
+}
+
+export function writeCatalogAtomic(fsMod, dirPath, targetPath, content, pid = process.pid) {
+  fsMod.mkdirSync(dirPath, { recursive: true });
+  const tmp = `${targetPath}.${pid}.tmp`;
+  let fd = -1, created = false;
+  try {
+    fd = fsMod.openSync(tmp, "wx", 0o600); created = true;
+    fsMod.writeFileSync(fd, content, "utf8"); fsMod.closeSync(fd); fd = -1;
+    fsMod.renameSync(tmp, targetPath);
+  } catch (err) {
+    if (fd >= 0) { try { fsMod.closeSync(fd); } catch {} }
+    if (created) { try { fsMod.unlinkSync(tmp); } catch {} }
+    throw err;
+  }
+}
+
+export function readNewestCandidatesFromStores(files, readStore) {
+  for (const f of Array.isArray(files) ? files : []) {
+    const raw = readStore(f);
+    if (typeof raw !== "string" || !raw.trim()) throw new Error("Unreadable or empty plugin store");
+    const doc = JSON.parse(raw);
+    if (!isPlainObj(doc)) throw new Error("Malformed plugin store");
+    if (!Object.hasOwn(doc, FAILURE_CANDIDATES_KEY)) continue;
+    const v = doc[FAILURE_CANDIDATES_KEY];
+    if (typeof v === "string") return v;
+    if (isPlainObj(v)) return JSON.stringify(v);
+    throw new Error("Malformed failure-guidance-candidates store entry");
+  }
+  return null;
+}
+
+export function runIntakeCli(argv, io) {
+  if (!io || typeof io.readFile !== "function" || typeof io.writeFile !== "function") return 2;
+  const parsed = parseIntakeArgs(argv);
+  if (!parsed.ok) { io.stderr?.(parsed.error); return 2; }
+  const cwd = typeof io.cwd === "string" ? io.cwd : "", win = isWinPath(cwd) || isWinPath(parsed.file) || isWinPath(parsed.candidatesFile);
+  const targetPath = resolvePath(parsed.file || FAILURE_CONFIG_REL, cwd, win);
+  const candPath = parsed.cmd === "promote" ? resolvePath(parsed.candidatesFile || FAILURE_CANDIDATES_REL, cwd, win) : "";
+  if (!targetPath || (parsed.cmd === "promote" && !candPath)) { io.stderr?.("Invalid target file path"); return 2; }
+  const runOp = () => {
+    const cands = parsed.cmd === "promote" ? (io.readFile(candPath) ?? (!parsed.candidatesFile ? io.readCandidatesStore?.() ?? null : null)) : null;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const before = io.readFile(targetPath), res = upsertFailureGuidanceCatalog(before, parsed, cands);
+      if (!res.ok) { io.stderr?.(res.error); return 2; }
+      if (!res.write) { for (const line of res.lines) io.stdout?.(line); return 0; }
+      if (io.readFile(targetPath) !== before) continue;
+      io.writeFile(targetPath, res.serialized);
+      for (const line of res.lines) io.stdout?.(line);
+      return 0;
+    }
+    io.stderr?.("Concurrent catalog modification detected; retry command");
+    return 2;
+  };
+  try { return parsed.cmd !== "list" && typeof io.withLock === "function" ? io.withLock(targetPath, runOp) : runOp(); }
+  catch (err) { io.stderr?.(String(err?.message || err)); return 2; }
+}
+
 function resolvePath(raw, cwd, win) {
   if (typeof raw !== "string") return "";
   let text = raw.trim().replace(/^:\(literal\)/, "");
@@ -771,10 +992,22 @@ async function loadLearningSnapshot($) {
   return Object.freeze({ mode: config.mode, config, promotedByTool, failureEntries });
 }
 
+async function safeStoreRead($, key) {
+  try { return { ok: true, value: await $.store.get(key) }; } catch { return { ok: false, value: undefined }; }
+}
+
 async function persistDenial($, tool, rule, sessionId, config) {
-  const rawStore = await safeStoreGet($, LEARN_STORE_KEY);
-  const nextStore = recordDenialInStore(rawStore, { tool, rule, sessionId, nowMs: Date.now() }, config);
+  const read = await safeStoreRead($, LEARN_STORE_KEY);
+  if (!read.ok) return;
+  const nextStore = recordDenialInStore(read.value, { tool, rule, sessionId, nowMs: Date.now() }, config);
   await safeStoreSet($, LEARN_STORE_KEY, nextStore);
+}
+
+async function persistFailureCandidate($, obs, sessionId, config) {
+  const read = await safeStoreRead($, FAILURE_CANDIDATES_KEY);
+  if (!read.ok) return;
+  const nextStore = recordFailureCandidateInStore(read.value, { ...obs, sessionId, nowMs: Date.now() }, config);
+  if (nextStore) await safeStoreSet($, FAILURE_CANDIDATES_KEY, nextStore);
 }
 
 function ensureSnapshot($, state, force = false) {
@@ -889,27 +1122,35 @@ export function register(on) {
     const obs = extractFailureObservation(event, answered);
     if (answered.deny !== undefined || answered.isError || obs) {
       let snap = null;
+      let denialRule = "";
       if (answered.deny !== undefined || answered.isError) {
-        const rule = extractDenialRule(answered);
-        if (rule) {
+        denialRule = extractDenialRule(answered);
+        if (denialRule) {
           snap = await ensureSnapshot($, learnState);
           if (snap.mode !== "off") {
             const sid = (typeof event?.sessionId === "string" && event.sessionId) || (typeof event?.session_id === "string" && event.session_id) || sessionToken;
-            storeChain = storeChain.then(() => persistDenial($, event?.tool, rule, sid, snap.config)).catch(() => {});
+            storeChain = storeChain.then(() => persistDenial($, event?.tool, denialRule, sid, snap.config)).catch(() => {});
             await storeChain;
           }
         }
       }
       if (obs) {
         snap = snap ?? (await ensureSnapshot($, learnState));
-        const field = typeof answered.result === "string" ? "result" : typeof answered.text === "string" ? "text" : "";
-        if (field) {
-          const current = answered[field];
-          const matches = matchFailureGuidance(snap.failureEntries, obs).filter((e) => !current.includes(`Failure guidance [${e.id}]:`));
-          if (matches.length) {
-            const block = formatFailureGuidanceBlock(matches, obs);
-            return { ...answered, [field]: current ? `${current}\n\n${block}` : block };
+        const allMatches = matchFailureGuidance(snap.failureEntries, obs);
+        if (allMatches.length) {
+          const field = typeof answered.result === "string" ? "result" : typeof answered.text === "string" ? "text" : "";
+          if (field) {
+            const current = answered[field];
+            const fresh = allMatches.filter((e) => !current.includes(`Failure guidance [${e.id}]:`));
+            if (fresh.length) {
+              const block = formatFailureGuidanceBlock(fresh, obs);
+              return { ...answered, [field]: current ? `${current}\n\n${block}` : block };
+            }
           }
+        } else if (!denialRule && snap.mode !== "off" && extractFailureCandidate(obs)) {
+          const sid = (typeof event?.sessionId === "string" && event.sessionId) || (typeof event?.session_id === "string" && event.session_id) || sessionToken;
+          storeChain = storeChain.then(() => persistFailureCandidate($, obs, sid, snap.config)).catch(() => {});
+          await storeChain;
         }
       }
       return answered;
