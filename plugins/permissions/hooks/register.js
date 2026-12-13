@@ -220,8 +220,18 @@ export function register(on) {
       if (!isPermissionDenial(answered)) return answered;
       const scope = scopeFor(event?.agentId), args = getEventArgs(event), rawCwd = await resolveLiveRawCwd($, event);
       await recordDenial($, scope, event?.tool, args, rawCwd);
-      const isFile = event?.tool === "Edit" || event?.tool === "Write" || event?.tool === "Read", rc = isFile ? await resolveRealDir($, rawCwd) : "", rawT = isFile ? (args?.file_path ?? args?.path) : "";
-      const res = rc && typeof rawT === "string" ? await resolveCheckedPath($, rawT, rc) : null, guidance = formatDenialGuidance(event, { suppressNarrow: Boolean(isFile && (!res?.path || res.hitProtected || res.hitAncestor)) });
+      const isFile = event?.tool === "Edit" || event?.tool === "Write" || event?.tool === "Read", isShell = event?.tool === "Bash" || event?.tool === "PowerShell";
+      const rc = isFile || isShell ? await resolveRealDir($, rawCwd) : "", rawT = isFile ? (args?.file_path ?? args?.path) : "";
+      let suppressNarrow = false;
+      if (isFile) { const res = rc && typeof rawT === "string" ? await resolveCheckedPath($, rawT, rc) : null; suppressNarrow = !res?.path || res.hitProtected || res.hitAncestor; }
+      else if (isShell && typeof args?.command === "string") {
+        const toks = args.command.trim().split(/\s+/);
+        if (toks[0]?.toLowerCase() === "git" && toks.length >= 3) {
+          if (!rc) suppressNarrow = true;
+          else for (const op of toks.slice(2)) { const r = await resolveCheckedPath($, op, rc); if (!r.path || r.hitProtected || r.hitAncestor) { suppressNarrow = true; break; } }
+        }
+      }
+      const guidance = formatDenialGuidance(event, { suppressNarrow });
       if (typeof answered.deny === "string") return answered.deny.includes("Permission guidance:") ? answered : { ...answered, deny: `${answered.deny}\n\n${guidance}` };
       if (typeof answered.result === "string") return answered.result.includes("Permission guidance:") ? answered : { ...answered, result: `${answered.result}\n\n${guidance}` };
       return answered;
