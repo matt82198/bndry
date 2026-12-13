@@ -1,0 +1,12 @@
+{
+  "name": "review-workflow",
+  "version": "0.1.0",
+  "license": "MIT",
+  "description": "Opt-in PR review and worker-routing workflow hints for Claude Code, decoupled from mechanical hook-guidance.",
+  "network": {
+    "hosts": []
+  },
+  "author": {
+    "name": "Matt Culliton"
+  }
+}
