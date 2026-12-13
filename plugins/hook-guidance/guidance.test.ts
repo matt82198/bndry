@@ -53,6 +53,7 @@ test("CAPABILITIES exports frozen 0.6.1 capability tokens", () => {
     "worker-routing",
     "adaptive-learning",
     "pr-review-guidance",
+    "failure-guidance",
   ]);
   expect(DEFAULT_LEARNING_CONFIG).toEqual({
     mode: "auto",
@@ -713,6 +714,139 @@ test("malformed config and throwing store/env/fs APIs degrade safely without bre
     description: "Core Glob",
     isDeferred: false,
   });
+});
+
+test("DEFAULT_FAILURE_GUIDANCE is deep-frozen and encodes acr-codex-review-model-id", () => {
+  const fx = hookGuidance as Record<string, any>;
+  expect(Object.isFrozen(fx.DEFAULT_FAILURE_GUIDANCE)).toBe(true);
+  expect(Object.isFrozen(fx.DEFAULT_FAILURE_GUIDANCE.entries)).toBe(true);
+  const first = fx.DEFAULT_FAILURE_GUIDANCE.entries[0];
+  expect(Object.isFrozen(first)).toBe(true);
+  expect(Object.isFrozen(first.where)).toBe(true);
+  expect(Object.isFrozen(first.where.tools)).toBe(true);
+  expect(Object.isFrozen(first.failureSignature)).toBe(true);
+  expect(first.id).toBe("acr-codex-review-model-id");
+  expect(first.failureSignature.exitCodes).toEqual([2]);
+  expect(first.failureSignature.substrings).toEqual([
+    "Codex rejected model gpt-6.3-astra for this ChatGPT account",
+  ]);
+  expect(first.passingShape).toContain("--review-model codex:gpt-6.2-astra");
+});
+
+test("failure guidance remedies aer/acr codex model rejection on Bash/PowerShell tool.call and pre-populates tool.describe", async ($, on) => {
+  let reply: any = {
+    isError: true,
+    result: "Exit code 2\nERROR: Codex rejected model gpt-6.3-astra for this ChatGPT account",
+  };
+  on("session.cwd" as any, () => ({ value: "/work/proj" }));
+  on("fs.stat" as any, () => ({ value: undefined }));
+  on("tool.describe", (_, event) => ({ description: event.description, isDeferred: false }));
+  on("tool.call", () => reply);
+
+  for (const tool of ["Bash", "PowerShell"]) {
+    const desc = await $.tool.describe({ tool, description: `Core ${tool}`, provider: core });
+    expect(desc.isDeferred).toBe(false);
+    expect(desc.description).toContain("Known command shapes:");
+    expect(desc.description).toContain("[acr-codex-review-model-id]");
+    expect(desc.description).toContain("--review-model codex:gpt-6.2-astra");
+
+    for (const cmd of [
+      "aesop-code-review pr-check --pr 42 --review-model codex",
+      "aesop-code-review pr-check --review-model=codex --pr 42",
+      'aesop-code-review --review-model "codex" pr-check --pr 42',
+      "aesop-code-review pr-check --review-model codex:gpt-6.3-astra",
+    ]) {
+      const res = await ($.tool as any).call({ tool, tool_use_id: `${tool}-${cmd}`, args: { command: cmd } });
+      expect(res.isError).toBe(true);
+      expect(res.result).toContain("Failure guidance [acr-codex-review-model-id]: exit 2 matched");
+      expect(res.result).toContain("--review-model codex:gpt-6.2-astra");
+    }
+  }
+
+  // Idempotent if already annotated, and negative cases leave reply untouched
+  reply = {
+    isError: true,
+    result:
+      "Exit code 2\nCodex rejected model gpt-6.3-astra for this ChatGPT account\n\n" +
+      "Failure guidance [acr-codex-review-model-id]: exit 2 matched",
+  };
+  expect(
+    await ($.tool as any).call({ tool: "Bash", tool_use_id: "dup", args: { command: "aesop-code-review pr-check --review-model codex" } }),
+  ).toEqual(reply);
+
+  reply = { isError: true, result: "Exit code 2\nCodex rejected model gpt-6.3-astra for this ChatGPT account" };
+  expect(
+    await ($.tool as any).call({
+      tool: "Bash",
+      tool_use_id: "ok-model",
+      args: { command: "aesop-code-review pr-check --review-model codex:gpt-6.2-astra" },
+    }),
+  ).toEqual(reply);
+
+  reply = { isError: true, result: "Exit code 1\nCodex rejected model gpt-6.3-astra for this ChatGPT account" };
+  expect(
+    await ($.tool as any).call({ tool: "Bash", tool_use_id: "exit1", args: { command: "aesop-code-review pr-check --review-model codex" } }),
+  ).toEqual(reply);
+
+  reply = { isError: false, result: "Exit code 2\nCodex rejected model gpt-6.3-astra for this ChatGPT account" };
+  expect(
+    (await ($.tool as any).call({ tool: "Bash", tool_use_id: "cat-log", args: { command: "aesop-code-review pr-check --review-model codex" } }))
+      .result,
+  ).toBe(reply.result);
+});
+
+test("custom .claude/failure-guidance.json merges entries, supports id disable/override, and rejects unsafe regexes or wildcards", async ($, on) => {
+  const fx = hookGuidance as Record<string, any>;
+  expect(fx.isSafeRegexPattern("(a+)+$")).toBe(false);
+  expect(fx.isSafeRegexPattern("foo\\1bar")).toBe(false);
+  expect(fx.validateFailureEntry({ id: "wild", where: { tools: ["Bash"] }, failureSignature: {}, passingShape: "use valid flag" })).toBeNull();
+
+  const customJson = JSON.stringify({
+    version: 1,
+    entries: [
+      { id: "acr-codex-review-model-id", enabled: false },
+      {
+        id: "unsafe-redos",
+        where: { tools: ["Bash"], commandRegex: "(a+)+$", events: ["tool.call"] },
+        failureSignature: { exitCodes: [1], substrings: ["boom"] },
+        passingShape: "never accepted due to unsafe regex",
+      },
+      {
+        id: "gh-pr-create-head",
+        where: { tools: ["Bash"], commandIncludes: ["gh pr create"], events: ["tool.call", "tool.describe"] },
+        failureSignature: { exitCodes: [1], substrings: ["must push the current branch to a remote"] },
+        passingShape: "Push branch first: git push -u origin HEAD && gh pr create --head <branch>",
+      },
+    ],
+  });
+
+  on("session.cwd" as any, () => ({ value: "/work/custom" }));
+  on("fs.stat" as any, (_, e: any) =>
+    normMockPath(e.path) === "/work/custom/.claude/failure-guidance.json"
+      ? { value: { kind: "file", size: customJson.length } }
+      : { value: undefined },
+  );
+  on("fs.read" as any, (_, e: any) =>
+    normMockPath(e.path) === "/work/custom/.claude/failure-guidance.json" ? { value: customJson } : { deny: "ENOENT" },
+  );
+  on("tool.describe", (_, event) => ({ description: event.description, isDeferred: false }));
+  on("tool.call", () => ({
+    isError: true,
+    exitCode: 1,
+    result: "GraphQL: must push the current branch to a remote",
+  }));
+
+  const desc = await $.tool.describe({ tool: "Bash", description: "Core Bash", provider: core });
+  expect(desc.description).not.toContain("[acr-codex-review-model-id]");
+  expect(desc.description).toContain("[gh-pr-create-head]");
+
+  const failedGh = await ($.tool as any).call({
+    tool: "Bash",
+    tool_use_id: "gh1",
+    args: { command: "gh pr create --fill" },
+  });
+  expect(failedGh.result).toContain("Failure guidance [gh-pr-create-head]: exit 1 matched");
+  expect(failedGh.result).toContain("git push -u origin HEAD");
 });
 
 export { DEFERRED_HINTS, EAGER_HINTS };
