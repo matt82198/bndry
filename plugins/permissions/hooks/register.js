@@ -19,7 +19,7 @@ const PROTECTED_COMPONENT_RE = /(?:^|[\\/\s"'=:])(?:\.claude|\.git|\.ssh|\.aws|\
 const CREDENTIAL_RE = /(?:^|[\\/\s"'])(?:\.env(?:\.|$|[\s"'])|\.(?:git|ssh|aws|gnupg)(?:[\\/]|$)|managed-settings\.json\b)|\.(?:pem|key|p12|pfx)\b|\bid_(?:rsa|ed25519)\b|\bcredentials?\b|\.claude(?:[\\/]+\.)*[\\/]+(?:settings[^\\/\s]*\.json|hooks\b)/i;
 const DEPLOY_RE = /\b(?:deploy|kubectl\s+apply|terraform\s+apply|helm\s+(?:install|upgrade)|npm\s+publish|cargo\s+publish|twine\s+upload|gh\s+release\s+create)\b/i;
 const SPEND_RE = /--confirm-spend|\b(?:aws\s+ec2\s+run-instances|gcloud\s+[^\n]*\bcreate\b|stripe\s+charges)\b/i;
-const DELETE_RE = /(?:^|[\s;|&(])(?:rm|unlink|rmdir|remove-item|del|erase|shred)\b|\bgit\s+(?:rm\b|push\b[^\n]*(?:--force|-f\b)|reset\s+--hard|clean\b[^\n]*-[^\n]*[fd]|branch\s+-D|stash\s+(?:drop|clear))\b|\bdrop\s+(?:table|database|schema)\b/i;
+const DELETE_RE = /(?:^|[\s;|&("'])(?:rm|unlink|rmdir|remove-item|del|erase|shred)\b|\bgit\s+(?:rm\b|push\b[^\n]*(?:--force|-f\b)|reset\s+--hard|clean\b[^\n]*-[^\n]*[fd]|branch\s+-D|stash\s+(?:drop|clear))\b|\bdrop\s+(?:table|database|schema)\b/i;
 const EXTERNAL_MSG_RE = /\b(?:sendmail|gh\s+(?:pr\s+merge|issue\s+comment|pr\s+comment))\b|\bcurl\b[^\n]*(?:slack|discord|webhook|mail)/i;
 
 const isPlainObj = (v) => Boolean(v && typeof v === "object" && !Array.isArray(v)), hasEdgeWs = (s) => typeof s !== "string" || !s || /^\s|\s$/.test(s), isTier = (v) => typeof v === "string" && Object.prototype.hasOwnProperty.call(RANK, v);
@@ -34,7 +34,8 @@ const isProtectedSeg = (s) => s === ".claude" || s === ".git" || s === ".ssh" ||
 const isProtectedSelf = (p) => { const low = trimPath(p).toLowerCase(); return !low || low === "/" || /^[a-z]:\/$/.test(low) || low.split("/").filter(Boolean).some(isProtectedSeg); };
 const isProtectedAncestor = (p, realCwd) => { const low = trimPath(p).toLowerCase(), cwdLow = trimPath(realCwd).toLowerCase(), base = cwdLow === "/" ? "" : cwdLow; return !low || low === "/" || /^[a-z]:\/$/.test(low) || [`${base}/.claude`, `${base}/.git`, `${base}/.git/hooks`].some((t) => low === t || t.startsWith(low + "/")); };
 const getEventArgs = (e) => { if (!isPlainObj(e)) return null; const hasA = e.args !== undefined, hasI = e.input !== undefined; if (hasA && hasI && e.args !== e.input) return null; const cand = hasA ? e.args : hasI ? e.input : null; return isPlainObj(cand) ? cand : null; };
-const normalizeCmdVerbs = (cmd) => cmd.replace(/(^|[;&|(\r\n]\s*|-c\s+["']?)(?:(?:sudo|env|command|nohup|time)(?:\s+-[A-Za-z0-9]+(?:\s+[^\s;&|()"'-][^\s;&|()"']*)?)*\s+|[A-Za-z_][A-Za-z0-9_]*=[^\s;&|()]*\s+)*["']?(?:[^\s;&|()"']*[\\/])([A-Za-z0-9._-]+?)(?:\.(?:exe|cmd|bat|ps1|sh))?["']?(?=$|[\s;&|)])/gi, "$1$2");
+const isSafeGlob = (s) => typeof s === "string" && !hasEdgeWs(s) && /^[A-Za-z0-9._/*-]+$/.test(s) && !UNSAFE_PATH_RE.test(s) && !/(?:^|\/)\.|(?:\.(?:claude|git|ssh|aws|gnupg|env))|(?:[*./]|^)(?:pem|key|p12|pfx)(?:$|\/)|settings|hooks|credentials?|id_(?:rsa|ed25519)/i.test(s);
+const normalizeCmdVerbs = (cmd) => { let s = cmd; for (let i = 0; i < 4; i++) { const n = s.replace(/(^|[;&|(\r\n]\s*|-(?:c|command)\s+["']?)(?:(?:(?:[^\s;&|()"']*[\\/])?(?:sudo|env|command|nohup|time)(?:\s+(?:--|-[A-Za-z0-9_-]+(?:\s+[^\s;&|()"'-][^\s;&|()"']*)?))*\s+)|[A-Za-z_][A-Za-z0-9_]*=[^\s;&|()]*\s+)*["']?(?:[^\s;&|()"']*[\\/])([A-Za-z0-9._-]+?)(?:\.(?:exe|cmd|bat|ps1|sh))?["']?(?=$|[\s;&|)"'])/gi, "$1$2"); if (n === s) break; s = n; } return s; };
 
 async function statReal($, p) {
   try {
@@ -163,7 +164,7 @@ export async function evaluateAskGuard($, tool, args, scope, rawCwd = "") {
     return null;
   }
   if (tool === "Glob" || tool === "Grep") {
-    const pat = args.pattern, isSafeGlob = (s) => typeof s === "string" && !hasEdgeWs(s) && /^[A-Za-z0-9._/*-]+$/.test(s) && !UNSAFE_PATH_RE.test(s) && !/(?:^|\/)\.|(?:\.(?:claude|git|ssh|aws|gnupg|env|pem|key|p12|pfx))|settings|hooks|credentials?|id_(?:rsa|ed25519)/i.test(s);
+    const pat = args.pattern;
     if (typeof pat !== "string" || !pat.trim() || isProtectedSelf(realCwd)) return ask(askControl);
     if (tool === "Glob" && (args.glob !== undefined || !isSafeGlob(pat))) return ask(askControl);
     if (tool === "Grep" && args.glob !== undefined && !isSafeGlob(args.glob)) return ask(askControl);
@@ -183,9 +184,9 @@ async function recordDenial($, scope, tool, args, rawCwd) {
   const a = isPlainObj(args) ? args : {}, realCwd = await resolveRealDir($, rawCwd), blockRead = READ_ONLY_TOOLS.has(tool) || tool === "Bash" || tool === "PowerShell";
   if (tool === "Glob" || tool === "Grep") {
     const g = tool === "Glob" ? a.pattern : a.glob;
-    if ((tool === "Glob" && typeof g !== "string") || (g !== undefined && (typeof g !== "string" || hasEdgeWs(g) || UNSAFE_PATH_RE.test(g) || /[{}~$`[\]]/.test(g)))) { scope.overflowed = true; return; }
+    if ((tool === "Glob" && !isSafeGlob(g)) || (tool === "Grep" && g !== undefined && !isSafeGlob(g))) { scope.overflowed = true; return; }
     let root = a.path === undefined ? realCwd : (typeof a.path === "string" && !hasEdgeWs(a.path) && realCwd ? await resolveRealPath($, a.path, realCwd) : "");
-    if (tool === "Glob" && root) { const sub = staticGlobSubdir(a.pattern); if (sub) root = await resolveRealPath($, joinPath(root, sub), realCwd); }
+    if (tool === "Glob" && root) { const sub = staticGlobSubdir(a.pattern); if (sub) { const sr = await resolveCheckedPath($, joinPath(root, sub), realCwd); root = sr.exists && sr.kind === "dir" ? sr.path : ""; } }
     if (!root) scope.overflowed = true; else rememberDenial(scope, { pathKey: canonKey(root), base: "", blockRead: true });
     return;
   }
