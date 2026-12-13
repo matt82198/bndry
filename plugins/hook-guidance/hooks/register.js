@@ -727,7 +727,7 @@ function parseExistingCatalog(existingText) {
   if (!isPlainObj(doc) || Object.keys(doc).some((k) => k !== "version" && k !== "enabled" && k !== "entries")) return { ok: false, error: "Invalid catalog root keys" };
   if ((doc.version !== undefined && doc.version !== 1) || (doc.enabled !== undefined && typeof doc.enabled !== "boolean") || (doc.entries !== undefined && !Array.isArray(doc.entries))) return { ok: false, error: "Invalid catalog header fields" };
   for (const item of doc.entries ?? []) {
-    const tombstone = isPlainObj(item) && item.enabled === false && /^[A-Za-z0-9][A-Za-z0-9._-]{1,63}$/.test(String(item.id ?? "").trim()) && Object.keys(item).every((k) => k === "id" || k === "enabled");
+    const tombstone = isPlainObj(item) && item.enabled === false && typeof item.id === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]{1,63}$/.test(item.id.trim()) && Object.keys(item).every((k) => k === "id" || k === "enabled");
     if (!tombstone && !validateFailureEntry(item)) return { ok: false, error: "Existing catalog contains malformed entry" };
   }
   return { ok: true, doc: { version: 1, ...(doc.enabled !== undefined ? { enabled: doc.enabled } : {}), entries: [...(doc.entries ?? [])] } };
@@ -749,51 +749,42 @@ export function upsertFailureGuidanceCatalog(existingText, parsed, candidatesTex
       let cDoc;
       try {
         cDoc = JSON.parse(candidatesText);
-        if (isPlainObj(cDoc) && FAILURE_CANDIDATES_KEY in cDoc) {
-          cDoc = typeof cDoc[FAILURE_CANDIDATES_KEY] === "string" ? JSON.parse(cDoc[FAILURE_CANDIDATES_KEY]) : cDoc[FAILURE_CANDIDATES_KEY];
-        }
+        if (isPlainObj(cDoc) && FAILURE_CANDIDATES_KEY in cDoc) cDoc = typeof cDoc[FAILURE_CANDIDATES_KEY] === "string" ? JSON.parse(cDoc[FAILURE_CANDIDATES_KEY]) : cDoc[FAILURE_CANDIDATES_KEY];
       } catch { return { ok: false, exitCode: 2, error: "Candidates file is not valid JSON" }; }
-      if (!isPlainObj(cDoc) || cDoc.version !== 1 || !Array.isArray(cDoc.entries) || Object.keys(cDoc).some((k) => k !== "version" && k !== "entries")) {
-        return { ok: false, exitCode: 2, error: "Invalid candidates file header" };
-      }
-      const hits = cDoc.entries.filter((c) => isPlainObj(c) && (c.key === parsed.candidate || c.commandStem === parsed.candidate));
+      if (!isPlainObj(cDoc) || cDoc.version !== 1 || !Array.isArray(cDoc.entries) || Object.keys(cDoc).some((k) => k !== "version" && k !== "entries")) return { ok: false, exitCode: 2, error: "Invalid candidates file header" };
+      if (cDoc.entries.some((c) => !isPlainObj(c) || typeof c.key !== "string" || c.key !== extractFailureCandidate(c)?.key)) return { ok: false, exitCode: 2, error: "Malformed candidate entry or key mismatch" };
+      const hits = cDoc.entries.filter((c) => c.key === parsed.candidate || c.commandStem === parsed.candidate);
       if (hits.length !== 1) return { ok: false, exitCode: 2, error: hits.length ? "Ambiguous candidate stem; pass exact candidate key" : "Candidate not found" };
       const rawSig = typeof hits[0].signature === "string" ? hits[0].signature.trim() : "", cand = extractFailureCandidate(hits[0]);
-      if (!cand || !rawSig || SECRET_TOKEN_RE.test(rawSig) || (!parsed.substrings.length && (PLACEHOLDER_TOKEN_RE.test(rawSig) || PLACEHOLDER_TOKEN_RE.test(cand.signature)))) {
-        return { ok: false, exitCode: 2, error: "Candidate signature requires explicit --substring" };
-      }
-      draft = {
-        id: parsed.id, passingShape: parsed.passingShape,
-        where: { tools: [cand.tool], commandIncludes: cand.commandStem.split(" ").filter(Boolean), events: parsed.events.length ? parsed.events : ["tool.call", "tool.describe"] },
-        failureSignature: { exitCodes: [cand.exitCode], substrings: parsed.substrings.length ? parsed.substrings : [cand.signature] },
-      };
+      if (!cand || (hits[0].key === parsed.candidate && cand.key !== parsed.candidate) || !rawSig || SECRET_TOKEN_RE.test(rawSig) || (!parsed.substrings.length && (PLACEHOLDER_TOKEN_RE.test(rawSig) || PLACEHOLDER_TOKEN_RE.test(cand.signature)))) return { ok: false, exitCode: 2, error: "Candidate signature requires explicit --substring" };
+      draft = { id: parsed.id, passingShape: parsed.passingShape, where: { tools: [cand.tool], commandIncludes: cand.commandStem.split(" ").filter(Boolean), events: parsed.events.length ? parsed.events : ["tool.call", "tool.describe"] }, failureSignature: { exitCodes: [cand.exitCode], substrings: parsed.substrings.length ? parsed.substrings : [cand.signature] } };
     } else {
-      draft = {
-        id: parsed.id, passingShape: parsed.passingShape,
-        where: {
-          tools: parsed.tools.length ? parsed.tools : ["Bash", "PowerShell"], events: parsed.events.length ? parsed.events : ["tool.call", "tool.describe"],
-          ...(parsed.commandIncludes.length ? { commandIncludes: parsed.commandIncludes } : {}), ...(parsed.commandGlob ? { commandGlob: parsed.commandGlob } : {}),
-          ...(Object.keys(parsed.flagValues).length ? { flagValues: parsed.flagValues } : {}),
-        },
-        failureSignature: { ...(parsed.exitCodes.length ? { exitCodes: parsed.exitCodes } : {}), ...(parsed.substrings.length ? { substrings: parsed.substrings } : {}) },
-      };
+      draft = { id: parsed.id, passingShape: parsed.passingShape, where: { tools: parsed.tools.length ? parsed.tools : ["Bash", "PowerShell"], events: parsed.events.length ? parsed.events : ["tool.call", "tool.describe"], ...(parsed.commandIncludes.length ? { commandIncludes: parsed.commandIncludes } : {}), ...(parsed.commandGlob ? { commandGlob: parsed.commandGlob } : {}), ...(Object.keys(parsed.flagValues).length ? { flagValues: parsed.flagValues } : {}) }, failureSignature: { ...(parsed.exitCodes.length ? { exitCodes: parsed.exitCodes } : {}), ...(parsed.substrings.length ? { substrings: parsed.substrings } : {}) } };
     }
     const v = validateFailureEntry(draft);
     if (!v) return { ok: false, exitCode: 2, error: "Entry failed schema validation" };
-    entryToWrite = {
-      id: v.id, passingShape: v.passingShape,
-      where: {
-        tools: [...v.where.tools], events: [...v.where.events], ...(v.where.commandIncludes.length ? { commandIncludes: [...v.where.commandIncludes] } : {}),
-        ...(v.where.commandGlob ? { commandGlob: v.where.commandGlob } : {}), ...(Object.keys(v.where.flagValues).length ? { flagValues: JSON.parse(JSON.stringify(v.where.flagValues)) } : {}),
-      },
-      failureSignature: { ...(v.failureSignature.exitCodes.length ? { exitCodes: [...v.failureSignature.exitCodes] } : {}), ...(v.failureSignature.substrings.length ? { substrings: [...v.failureSignature.substrings] } : {}) },
-    };
+    entryToWrite = { id: v.id, passingShape: v.passingShape, where: { tools: [...v.where.tools], events: [...v.where.events], ...(v.where.commandIncludes.length ? { commandIncludes: [...v.where.commandIncludes] } : {}), ...(v.where.commandGlob ? { commandGlob: v.where.commandGlob } : {}), ...(Object.keys(v.where.flagValues).length ? { flagValues: JSON.parse(JSON.stringify(v.where.flagValues)) } : {}) }, failureSignature: { ...(v.failureSignature.exitCodes.length ? { exitCodes: [...v.failureSignature.exitCodes] } : {}), ...(v.failureSignature.substrings.length ? { substrings: [...v.failureSignature.substrings] } : {}) } };
   }
-  const entries = [...loaded.doc.entries.filter((e) => String(e?.id ?? "").trim() !== entryToWrite.id), entryToWrite];
+  const entries = [...loaded.doc.entries.filter((e) => typeof e?.id !== "string" || e.id.trim() !== entryToWrite.id), entryToWrite];
   if (entries.length > MAX_FAILURE_ENTRIES) return { ok: false, exitCode: 2, error: `Catalog exceeds ${MAX_FAILURE_ENTRIES} entries` };
   const serialized = JSON.stringify({ ...loaded.doc, entries }, null, 2) + "\n";
   if (utf8ByteLength(serialized) > 65536) return { ok: false, exitCode: 2, error: "Serialized catalog exceeds 65536 bytes" };
   return { ok: true, exitCode: 0, write: true, serialized, lines: [`${parsed.cmd}:${entryToWrite.id}`] };
+}
+
+export function writeCatalogAtomic(fsMod, dirPath, targetPath, content, pid = process.pid) {
+  fsMod.mkdirSync(dirPath, { recursive: true });
+  const tmp = `${targetPath}.${pid}.tmp`;
+  let fd = -1, created = false;
+  try {
+    fd = fsMod.openSync(tmp, "wx", 0o600); created = true;
+    fsMod.writeFileSync(fd, content, "utf8"); fsMod.closeSync(fd); fd = -1;
+    fsMod.renameSync(tmp, targetPath);
+  } catch (err) {
+    if (fd >= 0) { try { fsMod.closeSync(fd); } catch {} }
+    if (created) { try { fsMod.unlinkSync(tmp); } catch {} }
+    throw err;
+  }
 }
 
 export function readNewestCandidatesFromStores(files, readStore) {
