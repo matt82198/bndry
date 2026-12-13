@@ -16,7 +16,7 @@ const DENIAL_RESULT_RE = /\b(?:permission|denied|not allowed|disallowed|blocked 
 const CHAIN_OR_WRAP_RE = /[\r\n;&|`<>]|&&|\|\||\$\(|\beval\b|\b(?:sh|bash|zsh|pwsh|powershell)\s+-(?:c|command|enc|encodedcommand|file)\b/i;
 const UNSAFE_PATH_RE = /^[\\/~]|^[A-Za-z]:|\/Users\/|\/home\/|\.\./i, SHELL_META_RE = /[\0\r\n*?[\];&|<>()$`{}]/;
 const PROTECTED_COMPONENT_RE = /(?:^|[\\/\s"'=:])(?:\.claude|\.git|\.ssh|\.aws|\.gnupg|(?:managed-)?settings(?:\.[A-Za-z0-9_-]+)*|hooks)(?:$|[\\/\s"'=:/\\])/i;
-const CREDENTIAL_RE = /(?:^|[\\/\s"'])(?:\.env(?:\.|$|[\s"'])|\.(?:git|ssh|aws|gnupg)(?:[\\/]|$)|managed-settings\.json\b)|\.(?:pem|key|p12|pfx)\b|\bid_(?:rsa|ed25519)\b|\bcredentials?\b|\.claude(?:[\\/]+\.)*[\\/]+(?:settings[^\\/\s]*\.json|hooks\b)/i;
+const CREDENTIAL_RE = /(?:^|[\\/\s"'])(?:\.env|env\.\*|\.(?:git|ssh|aws|gnupg)(?:[\\/]|$)|managed-settings\.json\b)|\*\.?env|\.(?:pem|key|p12|pfx)\b|\bid_(?:rsa|ed25519)\b|\bcredentials?\b|\.claude(?:[\\/]+\.)*[\\/]+(?:settings[^\\/\s]*\.json|hooks\b)/i;
 const DEPLOY_RE = /\b(?:deploy|kubectl\s+apply|terraform\s+apply|helm\s+(?:install|upgrade)|npm\s+publish|cargo\s+publish|twine\s+upload|gh\s+release\s+create)\b/i;
 const SPEND_RE = /--confirm-spend|\b(?:aws\s+ec2\s+run-instances|gcloud\s+[^\n]*\bcreate\b|stripe\s+charges)\b/i;
 const DELETE_RE = /(?:^|[\s;|&("'])(?:rm|unlink|rmdir|remove-item|del|erase|shred)\b|\bgit\s+(?:rm\b|push\b[^\n]*(?:--force|-f\b)|reset\s+--hard|clean\b[^\n]*-[^\n]*[fd]|branch\s+-D|stash\s+(?:drop|clear))\b|\bdrop\s+(?:table|database|schema)\b/i;
@@ -30,11 +30,11 @@ const parentOf = (p) => { const m = p.match(/^([A-Za-z]:\/|\/)(.*)$/); if (!m ||
 const basenameOf = (raw) => { const s = String(raw ?? "").trim().replace(/\\/g, "/").replace(/\/+$/, ""); if (!s || s === "/" || /^[A-Za-z]:$/.test(s)) return ""; const b = s.slice(s.lastIndexOf("/") + 1); return !b || b === "." || b === ".." || /[*?[\]]/.test(b) ? "" : b.toLowerCase(); };
 const textMentionsBase = (text, base) => Boolean(base && new RegExp(`(?:^|[\\\\/\\s"'=:,*])${escapeRe(base)}(?:$|[\\\\/\\s"'=:,*])`, "i").test(text));
 const withSlash = (p) => (p.endsWith("/") ? p : `${p}/`), treesOverlap = (a, b) => Boolean(a && b && (a === b || a.startsWith(withSlash(b)) || b.startsWith(withSlash(a))));
-const isProtectedSeg = (s) => s === ".claude" || s === ".git" || s === ".ssh" || s === ".aws" || s === ".gnupg" || s === "hooks" || /^(?:managed-)?settings(?:\..+)?$/.test(s) || s === ".env" || s.startsWith(".env.") || /\.(?:pem|key|p12|pfx)$/.test(s) || s === "id_rsa" || s === "id_ed25519" || /^credentials?(?:\..+)?$/.test(s);
+const isProtectedSeg = (s) => s === ".claude" || s === ".git" || s === ".ssh" || s === ".aws" || s === ".gnupg" || s === "hooks" || /^(?:managed-)?settings(?:\..+)?$/.test(s) || s.startsWith(".env") || /\.(?:pem|key|p12|pfx)$/.test(s) || s === "id_rsa" || s === "id_ed25519" || /^credentials?(?:\..+)?$/.test(s);
 const isProtectedSelf = (p) => { const low = trimPath(p).toLowerCase(); return !low || low === "/" || /^[a-z]:\/$/.test(low) || low.split("/").filter(Boolean).some(isProtectedSeg); };
 const isProtectedAncestor = (p, realCwd) => { const low = trimPath(p).toLowerCase(), cwdLow = trimPath(realCwd).toLowerCase(), base = cwdLow === "/" ? "" : cwdLow; return !low || low === "/" || /^[a-z]:\/$/.test(low) || [`${base}/.claude`, `${base}/.git`, `${base}/.git/hooks`].some((t) => low === t || t.startsWith(low + "/")); };
 const getEventArgs = (e) => { if (!isPlainObj(e)) return null; const hasA = e.args !== undefined, hasI = e.input !== undefined; if (hasA && hasI && e.args !== e.input) return null; const cand = hasA ? e.args : hasI ? e.input : null; return isPlainObj(cand) ? cand : null; };
-const isSafeGlob = (s) => typeof s === "string" && !hasEdgeWs(s) && /^[A-Za-z0-9._/*-]+$/.test(s) && !UNSAFE_PATH_RE.test(s) && !/(?:^|\/)\.|(?:[*./]|^)(?:claude|git|ssh|aws|gnupg|env|pem|key|p12|pfx)(?:$|[/*])|settings|hooks|credentials?|id_(?:rsa|ed25519)/i.test(s);
+const isSafeGlob = (s) => typeof s === "string" && !hasEdgeWs(s) && /^[A-Za-z0-9._/*-]+$/.test(s) && !UNSAFE_PATH_RE.test(s) && !/(?:^|\/)\.|(?:[*./]|^)(?:claude|git|ssh|aws|gnupg|env|pem|key|p12|pfx)(?:$|[/*])|(?:\*|\.)env|\benv\.\*|settings|hooks|credentials?|id_(?:rsa|ed25519)/i.test(s);
 const normalizeCmdVerbs = (cmd) => { let s = cmd; for (let i = 0; i < 4; i++) { const n = s.replace(/(^|[;&|(\r\n]\s*|-(?:[a-z]*c|command)\s+["']?)(?:(?:(?:[^\s;&|()"']*[\\/])?(?:sudo|env|command|nohup|time)(?:\s+(?:--|-[A-Za-z0-9_=-]+(?:\s+[^\s;&|()"'-][^\s;&|()"']*)?))*\s+)|[A-Za-z_][A-Za-z0-9_]*=[^\s;&|()]*\s+)*["']?(?:[^\s;&|()"']*[\\/])?([A-Za-z0-9._-]+?)(?:\.(?:exe|cmd|bat|ps1|sh))?["']?(?=$|[\s;&|)"'])/gi, "$1$2"); if (n === s) break; s = n; } return s; };
 
 async function statReal($, p) {
@@ -79,7 +79,7 @@ function tokenizeUnambiguous(cmd) {
     while (i < cmd.length && (cmd[i] === " " || cmd[i] === "\t")) i += 1;
     if (i >= cmd.length) break;
     const ch = cmd[i];
-    if (ch === "'" || ch === '"') { const end = cmd.indexOf(ch, i + 1), val = end < 0 ? "" : cmd.slice(i + 1, end); if (end < 0 || (end + 1 < cmd.length && cmd[end + 1] !== " " && cmd[end + 1] !== "\t") || (ch === '"' && val.includes("\\"))) return null; tokens.push(val); i = end + 1; }
+    if (ch === "'" || ch === '"') { const end = cmd.indexOf(ch, i + 1), val = end < 0 ? "" : cmd.slice(i + 1, end); if (end < 0 || (end + 1 < cmd.length && cmd[end + 1] !== " " && cmd[end + 1] !== "\t") || val.includes("\\")) return null; tokens.push(val); i = end + 1; }
     else { let end = i; while (end < cmd.length && cmd[end] !== " " && cmd[end] !== "\t") end += 1; const tok = cmd.slice(i, end); if (tok.startsWith("~") || tok.includes("'") || tok.includes('"') || tok.includes("\\") || !/^[A-Za-z0-9._/=@:+-]+$/.test(tok)) return null; tokens.push(tok); i = end; }
   }
   return tokens.length ? tokens : null;
@@ -94,7 +94,7 @@ function extractDenialTargets(tool, args) {
     for (let idx = 0; idx < seg.length; idx += 1) { const tok = seg[idx].trim().replace(/^[<>]+/, ""), eq = tok.indexOf("="); if (!tok || (idx === 0 && seg.length > 1 && !/[\\/]/.test(tok))) continue; if (tok.startsWith("-")) { if (eq > 0 && eq < tok.length - 1) out.push(tok.slice(eq + 1)); continue; } out.push(tok); if (eq > 0 && eq < tok.length - 1) out.push(tok.slice(eq + 1)); }
     seg = [];
   };
-  for (const m of cmd.matchAll(/&&|\|\||[;|\r\n]|'([^']*)'|"((?:\\.|[^"\\])*)"|((?:\\.|[^\s;&|<>()\r\n'"])+)/g)) { if (m[1] !== undefined) seg.push(m[1]); else if (m[2] !== undefined) seg.push(m[2].replace(/\\(["\\])/g, "$1")); else if (m[3] !== undefined) seg.push(tool === "PowerShell" ? m[3] : m[3].replace(/\\(.)/g, "$1")); else flush(); }
+  let cur = null, end = -1; for (const m of cmd.matchAll(/&&|\|\||[;|\r\n]|'([^']*)'|"((?:\\.|[^"\\])*)"|((?:\\.|[^\s;&|<>()\r\n'"])+)/g)) { const part = m[1] !== undefined ? m[1] : m[2] !== undefined ? m[2].replace(/\\(["\\])/g, "$1") : m[3] !== undefined ? (tool === "PowerShell" ? m[3] : m[3].replace(/\\(.)/g, "$1")) : null; if (part === null) { if (cur !== null) { seg.push(cur); cur = null; } flush(); } else { if (m.index > end && cur !== null) { seg.push(cur); cur = null; } cur = (cur ?? "") + part; end = m.index + m[0].length; } } if (cur !== null) seg.push(cur);
   flush(); return out;
 }
 const fileMatchesDenied = (active, key, base) => active.some((d) => treesOverlap(key, d.pathKey) || (d.base && base === d.base));
@@ -170,13 +170,13 @@ export async function evaluateAskGuard($, tool, args, scope, rawCwd = "") {
     if (tool === "Grep" && args.glob !== undefined && !isSafeGlob(args.glob)) return ask(askControl);
     let baseRoot = realCwd;
     if (args.path !== undefined) { if (typeof args.path !== "string" || !args.path.trim()) return ask(askControl); const r = await resolveCheckedPath($, args.path, realCwd), okKind = tool === "Grep" ? (r.kind === "dir" || r.kind === "file") : r.kind === "dir"; if (!r.path || !r.exists || !okKind || r.hitProtected || (r.path !== realCwd && r.hitAncestor)) return ask(askControl); baseRoot = r.path; }
-    if (tool === "Glob") { const sub = staticGlobSubdir(pat); if (sub) { const sr = await resolveCheckedPath($, joinPath(baseRoot, sub), realCwd); if (!sr.path || !sr.exists || sr.kind !== "dir" || sr.hitProtected) return ask(askControl); baseRoot = sr.path; } }
+    if (tool === "Glob") { const sub = staticGlobSubdir(pat); if (sub) { const sr = await resolveCheckedPath($, joinPath(baseRoot, sub), realCwd); if (!sr.path || !sr.exists || sr.kind !== "dir" || sr.hitProtected || (sr.path !== realCwd && sr.hitAncestor)) return ask(askControl); baseRoot = sr.path; } }
     const rootKey = canonKey(baseRoot), rootBase = basenameOf(baseRoot), searchText = `${pat} ${args.glob ?? ""}`;
     return active.some((d) => !d.pathKey || treesOverlap(rootKey, d.pathKey) || (d.base && (rootBase === d.base || textMentionsBase(searchText, d.base)))) ? ask(askDenied) : null;
   }
   return ask(askControl);
 }
-const safeCwd = async ($) => { try { const r = await $.session.cwd(); return typeof r === "string" ? r : typeof r?.value === "string" ? r.value : ""; } catch { return ""; } };
+const safeCwd = async ($) => { try { const r = await $.session.cwd(); return typeof r === "string" ? r : isPlainObj(r) && r.deny === undefined && !r.isError && r.error === undefined && typeof r.value === "string" ? r.value : ""; } catch { return ""; } };
 const resolveLiveRawCwd = async ($, event) => (event?.cwd !== undefined ? (typeof event.cwd === "string" ? event.cwd : "") : await safeCwd($));
 const failDeny = 'Permission check failed; denying fail-closed under onFailure: "block" and allowManagedHooksOnly.';
 function rememberDenial(scope, entry) { const id = entry.pathKey || (entry.base ? `base:${entry.base}` : ""); if (!id) { scope.overflowed = true; return; } const prev = scope.denied.get(id); if (!prev && scope.denied.size >= MAX_DENIED_PATHS) { scope.overflowed = true; return; } if (prev) scope.denied.delete(id); scope.denied.set(id, { pathKey: entry.pathKey || prev?.pathKey || "", base: entry.base || prev?.base || "", blockRead: Boolean(prev?.blockRead || entry.blockRead) }); }
@@ -190,12 +190,12 @@ async function recordDenial($, scope, tool, args, rawCwd) {
     if (!root) scope.overflowed = true; else rememberDenial(scope, { pathKey: canonKey(root), base: "", blockRead: true });
     return;
   }
-  if ((tool === "Bash" || tool === "PowerShell") && typeof a.command === "string" && (/[$`~{}]/.test(a.command) || CHAIN_OR_WRAP_RE.test(a.command))) scope.overflowed = true;
+  if ((tool === "Bash" || tool === "PowerShell") && typeof a.command === "string" && (/[$`~{}]/.test(a.command) || CHAIN_OR_WRAP_RE.test(a.command) || /(?:[^\s;&|<>()\r\n'"]['"]|['"][^\s;&|<>()\r\n'"]|'"|"')/.test(a.command))) scope.overflowed = true;
   const targets = extractDenialTargets(tool, a), cats = classifyNeverAutoAllowAll(tool, a); let recorded = 0;
   for (const cand of targets) {
     if (/[$`~{}]/.test(cand)) { scope.overflowed = true; continue; }
     if (/[*?[\]]/.test(cand)) { if (/(?:^|[\\/])\.\.(?:$|[\\/])/.test(cand)) { scope.overflowed = true; continue; } const sub = staticGlobSubdir(cand), sr = realCwd && sub ? await resolveCheckedPath($, sub, realCwd) : null, dir = sub ? (sr?.exists && sr.kind === "dir" ? sr.path : "") : realCwd; if (!dir) scope.overflowed = true; else { rememberDenial(scope, { pathKey: canonKey(dir), base: "", blockRead: true }); recorded += 1; } continue; }
-    const real = realCwd ? await resolveRealPath($, cand, realCwd) : ""; rememberDenial(scope, { pathKey: canonKey(real), base: basenameOf(real || cand), blockRead }); recorded += 1;
+    const real = realCwd ? await resolveRealPath($, cand, realCwd) : ""; if (!real) scope.overflowed = true; else { rememberDenial(scope, { pathKey: canonKey(real), base: basenameOf(real), blockRead }); recorded += 1; }
   }
   for (const cat of cats) scope.deniedCategories.add(cat);
   if (!recorded && !cats.length) scope.overflowed = true;
