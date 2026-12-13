@@ -634,8 +634,9 @@ export function extractFailureCandidate(obs) {
 }
 
 export function pruneFailureCandidates(rawStore, config, nowMs = Date.now()) {
+  if (rawStore !== undefined && rawStore !== null && (!isPlainObj(rawStore) || rawStore.version !== 1 || !Array.isArray(rawStore.entries) || Object.keys(rawStore).some((k) => k !== "version" && k !== "entries"))) return null;
   const cfg = normalizeLearningConfig(config), cutoff = nowMs - cfg.ttlDays * MS_PER_DAY, deduped = new Map();
-  for (const item of Array.isArray(rawStore?.entries) ? rawStore.entries : []) {
+  for (const item of rawStore ? rawStore.entries : []) {
     const cand = extractFailureCandidate(item);
     const lastSeen = Number.isFinite(Number(item?.lastSeen)) ? Number(item.lastSeen) : nowMs;
     if (!cand || lastSeen < cutoff) continue;
@@ -660,7 +661,9 @@ export function pruneFailureCandidates(rawStore, config, nowMs = Date.now()) {
 
 export function recordFailureCandidateInStore(rawStore, obs, config) {
   const nowMs = Number.isFinite(Number(obs?.nowMs)) ? Number(obs.nowMs) : Date.now();
-  const store = pruneFailureCandidates(rawStore, config, nowMs), cand = extractFailureCandidate(obs);
+  const store = pruneFailureCandidates(rawStore, config, nowMs);
+  if (!store) return null;
+  const cand = extractFailureCandidate(obs);
   if (!cand) return store;
   const sid = typeof obs?.sessionId === "string" ? obs.sessionId.trim() : "";
   const existing = store.entries.find((e) => e.key === cand.key);
@@ -673,18 +676,13 @@ export function recordFailureCandidateInStore(rawStore, obs, config) {
   return pruneFailureCandidates(store, config, nowMs);
 }
 
-const INTAKE_FLAGS = {
-  add: new Set(["--id", "--passing-shape", "--tool", "--events", "--command-include", "--command-glob", "--flag-value", "--exit-code", "--substring", "--file"]),
-  promote: new Set(["--candidate", "--id", "--passing-shape", "--events", "--substring", "--candidates-file", "--file"]),
-  disable: new Set(["--id", "--file"]),
-  list: new Set(["--file"]),
-};
+const INTAKE_FLAGS = { add: new Set(["--id", "--passing-shape", "--tool", "--events", "--command-include", "--command-glob", "--flag-value", "--exit-code", "--substring", "--file"]), promote: new Set(["--candidate", "--id", "--passing-shape", "--events", "--substring", "--candidates-file", "--file"]), disable: new Set(["--id", "--file"]), list: new Set(["--file"]) };
 const SINGLE_FLAGS = new Set(["--id", "--passing-shape", "--command-glob", "--candidate", "--file", "--candidates-file"]);
 const NON_DASH_FLAGS = new Set(["--id", "--tool", "--events", "--exit-code", "--candidate", "--file", "--candidates-file"]);
 
 export function parseIntakeArgs(argv) {
   if (!Array.isArray(argv) || !argv.length || typeof argv[0] !== "string") return { ok: false, error: "Usage: <add|promote|disable|list> [options]" };
-  const cmd = argv[0].trim(), allowed = INTAKE_FLAGS[cmd];
+  const cmd = argv[0].trim(), allowed = Object.hasOwn(INTAKE_FLAGS, cmd) ? INTAKE_FLAGS[cmd] : null;
   if (!allowed) return { ok: false, error: `Unknown intake command: ${cmd}` };
   const out = { ok: true, cmd, id: "", passingShape: "", tools: [], events: [], commandIncludes: [], commandGlob: "", flagValues: {}, exitCodes: [], substrings: [], candidate: "", file: "", candidatesFile: "" };
   const seen = new Set();
@@ -713,9 +711,9 @@ export function parseIntakeArgs(argv) {
         out.exitCodes.push(n);
       }
     } else if (flag === "--flag-value") {
-      const eq = val.indexOf("="), vals = eq > 1 ? val.slice(eq + 1).split(",").filter(Boolean) : [];
-      if (eq <= 1 || !vals.length) return { ok: false, error: `Invalid --flag-value: ${val}` };
-      out.flagValues[val.slice(0, eq)] = [...(out.flagValues[val.slice(0, eq)] ?? []), ...vals];
+      const eq = val.indexOf("="), fk = eq > 1 ? val.slice(0, eq) : "", vals = eq > 1 ? val.slice(eq + 1).split(",").filter(Boolean) : [];
+      if (!/^--?[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(fk) || !vals.length) return { ok: false, error: `Invalid --flag-value: ${val}` };
+      out.flagValues[fk] = [...(Object.hasOwn(out.flagValues, fk) ? out.flagValues[fk] : []), ...vals];
     }
   }
   return out;
@@ -798,6 +796,21 @@ export function upsertFailureGuidanceCatalog(existingText, parsed, candidatesTex
   return { ok: true, exitCode: 0, write: true, serialized, lines: [`${parsed.cmd}:${entryToWrite.id}`] };
 }
 
+export function readNewestCandidatesFromStores(files, readStore) {
+  for (const f of Array.isArray(files) ? files : []) {
+    const raw = readStore(f);
+    if (typeof raw !== "string" || !raw.trim()) throw new Error("Unreadable or empty plugin store");
+    const doc = JSON.parse(raw);
+    if (!isPlainObj(doc)) throw new Error("Malformed plugin store");
+    if (!Object.hasOwn(doc, FAILURE_CANDIDATES_KEY)) continue;
+    const v = doc[FAILURE_CANDIDATES_KEY];
+    if (typeof v === "string") return v;
+    if (isPlainObj(v)) return JSON.stringify(v);
+    throw new Error("Malformed failure-guidance-candidates store entry");
+  }
+  return null;
+}
+
 export function runIntakeCli(argv, io) {
   if (!io || typeof io.readFile !== "function" || typeof io.writeFile !== "function") return 2;
   const parsed = parseIntakeArgs(argv);
@@ -806,7 +819,7 @@ export function runIntakeCli(argv, io) {
   const targetPath = resolvePath(parsed.file || FAILURE_CONFIG_REL, cwd, win);
   const candPath = parsed.cmd === "promote" ? resolvePath(parsed.candidatesFile || FAILURE_CANDIDATES_REL, cwd, win) : "";
   if (!targetPath || (parsed.cmd === "promote" && !candPath)) { io.stderr?.("Invalid target file path"); return 2; }
-  const exec = () => {
+  const runOp = () => {
     const cands = parsed.cmd === "promote" ? (io.readFile(candPath) ?? (!parsed.candidatesFile ? io.readCandidatesStore?.() ?? null : null)) : null;
     for (let attempt = 0; attempt < 3; attempt++) {
       const before = io.readFile(targetPath), res = upsertFailureGuidanceCatalog(before, parsed, cands);
@@ -820,7 +833,7 @@ export function runIntakeCli(argv, io) {
     io.stderr?.("Concurrent catalog modification detected; retry command");
     return 2;
   };
-  try { return typeof io.withLock === "function" ? io.withLock(targetPath, exec) : exec(); }
+  try { return typeof io.withLock === "function" ? io.withLock(targetPath, runOp) : runOp(); }
   catch (err) { io.stderr?.(String(err?.message || err)); return 2; }
 }
 
@@ -1003,7 +1016,7 @@ async function persistFailureCandidate($, obs, sessionId, config) {
   const read = await safeStoreRead($, FAILURE_CANDIDATES_KEY);
   if (!read.ok) return;
   const nextStore = recordFailureCandidateInStore(read.value, { ...obs, sessionId, nowMs: Date.now() }, config);
-  await safeStoreSet($, FAILURE_CANDIDATES_KEY, nextStore);
+  if (nextStore) await safeStoreSet($, FAILURE_CANDIDATES_KEY, nextStore);
 }
 
 function ensureSnapshot($, state, force = false) {

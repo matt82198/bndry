@@ -57,12 +57,9 @@ Structured entries in shipped defaults and `.claude/failure-guidance.json` appen
 Promote or manage entries with the deterministic intake command from your project directory:
 
 ```bash
-npm --prefix ./node_modules/@matt82198/hook-guidance run intake -- add \
-  --id acr-codex-review-model-id --tool Bash,PowerShell \
-  --command-include aesop-code-review --command-include pr-check \
-  --flag-value --review-model=codex,codex:gpt-6.3-astra --exit-code 2 \
-  --substring "Codex rejected model gpt-6.3-astra for this ChatGPT account" \
-  --passing-shape "Pass an explicit account-supported model ID: aesop-code-review pr-check ... --review-model codex:gpt-6.2-astra"
+npm --prefix ./node_modules/@matt82198/hook-guidance run intake -- add --id acr-codex-review-model-id --tool Bash,PowerShell \
+  --command-include aesop-code-review --command-include pr-check --flag-value --review-model=codex,codex:gpt-6.2-astra --exit-code 2 \
+  --substring "Codex rejected model" --passing-shape "Pass an explicit supported model ID: aesop-code-review pr-check ... --review-model codex:gpt-6.3-astra"
 npm --prefix ./node_modules/@matt82198/hook-guidance run intake -- list
 ```
 

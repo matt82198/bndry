@@ -851,14 +851,10 @@ test("unmatched nonzero command failures record bounded sanitized candidates wit
   expect([sanitized.commandStem, sanitized.signature.includes("ghp_"), sanitized.signature.includes("alice")]).toEqual(["gh pr", false, false]);
 
   let capStore: any = { version: 1, entries: [] };
-  for (let i = 0; i < 36; i++) {
-    capStore = fx.recordFailureCandidateInStore(capStore, { tool: "Bash", command: `tool${i} sub`, exitCode: 2, output: `Command tool${i} failed with specific reason`, sessionId: `s${i % 10}`, nowMs: 1000 + i }, DEFAULT_LEARNING_CONFIG);
-  }
+  for (let i = 0; i < 36; i++) capStore = fx.recordFailureCandidateInStore(capStore, { tool: "Bash", command: `tool${i} sub`, exitCode: 2, output: `Command tool${i} failed with specific reason`, sessionId: `s${i % 10}`, nowMs: 1000 + i }, DEFAULT_LEARNING_CONFIG);
   expect([capStore.entries.length, capStore.entries.some((e: any) => e.commandStem === "tool0 sub"), capStore.entries.some((e: any) => e.commandStem === "tool35 sub")]).toEqual([32, false, true]);
-
   const storeMem = new Map<string, any>();
-  let throwStoreGet = false;
-  let envMode: string | undefined = "auto";
+  let throwStoreGet = false, envMode: string | undefined = "auto";
   let reply: any = { isError: true, result: "Exit code 128\nfatal: The current branch feat/x has no upstream branch." };
   on("session.start", () => ({ cwd: "/work/cand" }));
   on("session.cwd" as any, () => ({ value: "/work/cand" }));
@@ -868,11 +864,9 @@ test("unmatched nonzero command failures record bounded sanitized candidates wit
   on("store.set" as any, (_, e: any) => { storeMem.set(e.key, e.value); return { value: undefined }; });
   on("tool.describe", (_, event) => ({ description: event.description, isDeferred: false }));
   on("tool.call", () => reply);
-
   await ($.tool as any).call({ tool: "Bash", tool_use_id: "u1", args: { command: "git push" } });
-  const cands = storeMem.get("failure-guidance-candidates");
+  const cands = storeMem.get("failure-guidance-candidates"), promotedOut = new Map<string, string>();
   expect([cands?.entries?.length, cands.entries[0].commandStem, cands.entries[0].exitCode]).toEqual([1, "git push", 128]);
-  const promotedOut = new Map<string, string>();
   expect(fx.runIntakeCli(["promote", "--candidate", "git push", "--id", "store-git-push", "--passing-shape", "git push -u origin HEAD"], { cwd: "/work/cand", readFile: (p: string) => promotedOut.get(normMockPath(p)) ?? null, readCandidatesStore: () => JSON.stringify({ "failure-guidance-candidates": JSON.stringify(cands) }), writeFile: (p: string, s: string) => { promotedOut.set(normMockPath(p), s); } })).toBe(0);
   expect(promotedOut.get("/work/cand/.claude/failure-guidance.json")).toContain("\"store-git-push\"");
   throwStoreGet = true;
@@ -880,8 +874,13 @@ test("unmatched nonzero command failures record bounded sanitized candidates wit
   await ($.tool as any).call({ tool: "Bash", tool_use_id: "u1-err", args: { command: "npm publish" } });
   throwStoreGet = false;
   expect([storeMem.get("failure-guidance-candidates").entries.length, storeMem.get("failure-guidance-candidates").entries[0].commandStem]).toEqual([1, "git push"]);
+  const savedV1 = storeMem.get("failure-guidance-candidates"), futureV2 = { version: 2, entries: [{ key: "v2" }] };
+  expect(fx.recordFailureCandidateInStore(futureV2, { tool: "Bash", command: "npm publish", exitCode: 9, output: "fatal: boom" }, DEFAULT_LEARNING_CONFIG)).toBeNull();
+  storeMem.set("failure-guidance-candidates", futureV2);
+  await ($.tool as any).call({ tool: "Bash", tool_use_id: "u1-v2", args: { command: "npm publish" } });
+  expect(storeMem.get("failure-guidance-candidates")).toEqual(futureV2);
+  storeMem.set("failure-guidance-candidates", savedV1);
   expect((await $.tool.describe({ tool: "Bash", description: "Core Bash", provider: core })).description).not.toContain("has no upstream");
-
   reply = { isError: true, result: "Exit code 2\nCodex rejected model gpt-6.3-astra for this ChatGPT account" };
   await ($.tool as any).call({ tool: "Bash", tool_use_id: "u2", args: { command: "aesop-code-review pr-check --review-model codex" } });
   reply = { isError: true, result: "PreToolUse:Bash hook error: Policy.\nHINT: Use wrapper script instead." };
@@ -894,17 +893,10 @@ test("unmatched nonzero command failures record bounded sanitized candidates wit
 });
 
 test("intake CLI promotes failed commands into .claude/failure-guidance.json and fails closed on bad inputs", async ($, on) => {
-  const fx = hookGuidance as Record<string, any>;
-  const files = new Map<string, string>(), out: string[] = [], err: string[] = [];
+  const fx = hookGuidance as Record<string, any>, files = new Map<string, string>(), out: string[] = [], err: string[] = [];
   const io = { cwd: "/work/intake", readFile: (p: string) => files.get(normMockPath(p)) ?? null, writeFile: (p: string, s: string) => { files.set(normMockPath(p), s); }, stdout: (m: string) => out.push(m), stderr: (m: string) => err.push(m) };
-
   expect(fx.runIntakeCli(["add", "--id", "git-push-upstream", "--tool", "Bash,PowerShell", "--command-include", "git", "--command-include", "push", "--exit-code", "128", "--substring", "has no upstream branch", "--passing-shape", "Set upstream on first push: git push -u origin HEAD"], io)).toBe(0);
-  files.set("/work/intake/.claude/failure-candidates.json", JSON.stringify({ version: 1, entries: [
-    { key: "k1", tool: "Bash", commandStem: "npm test", exitCode: 1, signature: "Missing script: test" },
-    { key: "k2", tool: "Bash", commandStem: "cat", exitCode: 1, signature: "Failed reading /Users/alice/private.txt in workspace" },
-    { key: "k3", tool: "Bash", commandStem: "dup cmd", exitCode: 1, signature: "First failure reason" },
-    { key: "k4", tool: "Bash", commandStem: "dup cmd", exitCode: 2, signature: "Second failure reason" },
-  ] }));
+  files.set("/work/intake/.claude/failure-candidates.json", JSON.stringify({ version: 1, entries: [{ key: "k1", tool: "Bash", commandStem: "npm test", exitCode: 1, signature: "Missing script: test" }, { key: "k2", tool: "Bash", commandStem: "cat", exitCode: 1, signature: "Failed reading /Users/alice/private.txt in workspace" }, { key: "k3", tool: "Bash", commandStem: "dup cmd", exitCode: 1, signature: "First failure reason" }, { key: "k4", tool: "Bash", commandStem: "dup cmd", exitCode: 2, signature: "Second failure reason" }] }));
   expect(fx.runIntakeCli(["promote", "--candidate", "npm test", "--id", "npm-test-script", "--passing-shape", "Check scripts first: npm run"], io)).toBe(0);
   files.set("/work/intake/.claude/bad-ver.json", JSON.stringify({ version: 2, entries: [{ key: "k9", tool: "Bash", commandStem: "npm test", exitCode: 1, signature: "Missing script: test" }] }));
   expect(fx.runIntakeCli(["promote", "--candidates-file", ".claude/bad-ver.json", "--candidate", "npm test", "--id", "v2-reject", "--passing-shape", "Reject v2 schema"], io)).toBe(2);
@@ -915,20 +907,18 @@ test("intake CLI promotes failed commands into .claude/failure-guidance.json and
   expect(fx.runIntakeCli(["disable", "--id", "acr-codex-review-model-id"], io)).toBe(0);
   expect(fx.runIntakeCli(["list"], io)).toBe(0);
   expect([out.join("\n").includes("git-push-upstream"), out.join("\n").includes("npm-test-script")]).toEqual([true, true]);
-
   const snapAfterOk = files.get("/work/intake/.claude/failure-guidance.json")!;
   for (const badArgs of [
-    ["add", "--id", "x", "--unknown-flag", "1"],
-    ["add", "--id", "--passing-shape", "missing id value"],
-    ["add", "--id", "a", "--id", "b", "--substring", "boom", "--passing-shape", "duplicate single flag"],
+    ["constructor", "--id", "proto-cmd"], ["toString"], ["add", "--id", "x", "--unknown-flag", "1"],
+    ["add", "--id", "--passing-shape", "missing id value"], ["add", "--id", "a", "--id", "b", "--substring", "boom", "--passing-shape", "duplicate single flag"],
     ["add", "--id", "bad-exit", "--exit-code", "2.5", "--substring", "boom", "--passing-shape", "valid passing shape text"],
+    ["add", "--id", "proto-fv", "--flag-value", "constructor=a", "--substring", "boom", "--passing-shape", "valid passing shape text"],
+    ["add", "--id", "proto-fv2", "--flag-value", "__proto__=a", "--substring", "boom", "--passing-shape", "valid passing shape text"],
     ["add", "--id", "secret-shape", "--substring", "boom", "--passing-shape", "token ghp_1234567890abcdef"],
-  ]) {
-    expect(fx.runIntakeCli(badArgs, io)).toBe(2);
-  }
+  ]) expect(fx.runIntakeCli(badArgs, io)).toBe(2);
+  expect(fx.runIntakeCli(["promote", "--candidate", "git push", "--id", "stale-fallback", "--passing-shape", "Must reject corrupt newest store"], { cwd: "/work/cand", readFile: () => null, readCandidatesStore: () => fx.readNewestCandidatesFromStores(["new.json", "old.json"], (f: string) => f === "new.json" ? "{corrupt" : JSON.stringify({ "failure-guidance-candidates": { version: 1, entries: [{ key: "k", tool: "Bash", commandStem: "git push", exitCode: 128, signature: "fatal: no upstream" }] } })), writeFile: () => {} })).toBe(2);
   expect(fx.runIntakeCli(["disable", "--id", "npm-test-script"], { ...io, writeFile: () => { throw new Error("EACCES"); } })).toBe(2);
   expect(files.get("/work/intake/.claude/failure-guidance.json")).toBe(snapAfterOk);
-
   files.set("/work/intake/.claude/failure-guidance.json", "{corrupt");
   expect(fx.runIntakeCli(["add", "--id", "safe-entry", "--substring", "boom", "--passing-shape", "Use safe fallback command"], io)).toBe(2);
   expect(files.get("/work/intake/.claude/failure-guidance.json")).toBe("{corrupt");
