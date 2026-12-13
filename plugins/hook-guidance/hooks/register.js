@@ -48,6 +48,11 @@ const DEFERRED_TOOL_SET = new Set(["Agent", "Task", "SendMessage"]);
 const CUE_TOOLS = new Set(["Read", "Bash", "PowerShell", "Grep"]);
 const LEARNABLE_SET = new Set(LEARNABLE_TOOLS);
 const LEARN_STORE_KEY = "learned-hook-rules";
+const WAL_STORE_KEY = "hook-guidance-wal";
+const WAL_FILE_REL = ".claude/hook-guidance-wal.jsonl";
+export const WAL_GENESIS_HASH = "0".repeat(64);
+const WAL_KINDS = new Set(["deny", "rerouted_ok", "redenied", "gate_changed"]);
+const GATE_MARKER_RE = /\b(?:PreToolUse|PostToolUse|Stop|SubagentStop|SubagentHandback)(?::[A-Za-z0-9_.*-]+)?\s+hook\s+(?:error|blocked|denied|rejected)\b|\bpermissionDecision\s*[:=]\s*["']?deny["']?|\bHOOK_GATE_DENY\b|\[gate:[A-Za-z0-9._-]+\]/i;
 const LEARN_CONFIG_REL = ".claude/hook-guidance.json";
 const FAILURE_CONFIG_REL = ".claude/failure-guidance.json";
 const FAILURE_CANDIDATES_KEY = "failure-guidance-candidates";
@@ -113,6 +118,42 @@ const canonKey = (p, win) => (!p ? "" : win || /^[A-Za-z]:\//.test(p) ? p.toLowe
 function utf8ByteLength(str) {
   if (UTF8_ENCODER) return UTF8_ENCODER.encode(str).length;
   return unescape(encodeURIComponent(str)).length;
+}
+
+const SHA256_K = [
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+];
+const rotr = (x, n) => (x >>> n) | (x << (32 - n));
+
+export function sha256Hex(str) {
+  const s = String(str ?? "");
+  const bytes = UTF8_ENCODER ? UTF8_ENCODER.encode(s) : Uint8Array.from(unescape(encodeURIComponent(s)), (c) => c.charCodeAt(0));
+  const bitLen = bytes.length * 8, total = Math.ceil((bytes.length + 9) / 64) * 64, buf = new Uint8Array(total);
+  buf.set(bytes); buf[bytes.length] = 0x80;
+  const dv = new DataView(buf.buffer), w = new Uint32Array(64);
+  dv.setUint32(total - 8, Math.floor(bitLen / 0x100000000), false);
+  dv.setUint32(total - 4, bitLen >>> 0, false);
+  let h0 = 0x6a09e667, h1 = 0xbb67ae85, h2 = 0x3c6ef372, h3 = 0xa54ff53a, h4 = 0x510e527f, h5 = 0x9b05688c, h6 = 0x1f83d9ab, h7 = 0x5be0cd19;
+  for (let off = 0; off < total; off += 64) {
+    for (let i = 0; i < 16; i++) w[i] = dv.getUint32(off + i * 4, false);
+    for (let i = 16; i < 64; i++) w[i] = (w[i - 16] + (rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >>> 3)) + w[i - 7] + (rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >>> 10))) >>> 0;
+    let a = h0, b = h1, c = h2, d = h3, e = h4, f = h5, g = h6, h = h7;
+    for (let i = 0; i < 64; i++) {
+      const t1 = (h + (rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25)) + ((e & f) ^ (~e & g)) + SHA256_K[i] + w[i]) >>> 0;
+      const t2 = ((rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22)) + ((a & b) ^ (a & c) ^ (b & c))) >>> 0;
+      h = g; g = f; f = e; e = (d + t1) >>> 0; d = c; c = b; b = a; a = (t1 + t2) >>> 0;
+    }
+    h0 = (h0 + a) >>> 0; h1 = (h1 + b) >>> 0; h2 = (h2 + c) >>> 0; h3 = (h3 + d) >>> 0;
+    h4 = (h4 + e) >>> 0; h5 = (h5 + f) >>> 0; h6 = (h6 + g) >>> 0; h7 = (h7 + h) >>> 0;
+  }
+  return [h0, h1, h2, h3, h4, h5, h6, h7].map((v) => v.toString(16).padStart(8, "0")).join("");
 }
 
 function createSessionToken() {
@@ -196,16 +237,36 @@ function sanitizeRuleText(raw) {
   return truncateRule(s, MAX_RULE_CHARS);
 }
 
-/** Extract a concise, sanitized policy rule from a tool denial (`HINT:` line first), or `""` for normal errors. */
+/** Fail-closed gate-frame validator: accepts explicit `deny` or structured hook/gate markers, rejecting generic stderr. */
+export function isAuthenticatedGateFrame(input) {
+  if (!input || typeof input !== "object" || input.unauthenticated === true) return false;
+  if (input.deny !== undefined) return true;
+  if (input.isError !== true) return false;
+  const text = typeof input.text === "string" && input.text.trim() ? input.text : typeof input.result === "string" ? input.result : "";
+  return GATE_MARKER_RE.test(text);
+}
+
+/** Parameterized stem canonicalizer normalizing dynamic numbers, counts, PIDs, SHAs, paths, and `(matched: ...)` lists. */
+export function canonicalizeDenialStem(tool, rule) {
+  const t = typeof tool === "string" ? tool.trim().toLowerCase() : "";
+  let s = sanitizeRuleText(rule).toLowerCase();
+  if (!t || !s) return "";
+  s = s.replace(/\(matched\s*:\s*[^)]*\)/gi, "(matched: <list>)");
+  s = s.replace(/\bpid\s*[:= ]\s*\d+\b/gi, "pid=<n>");
+  s = s.replace(/#\d+\b/g, "#<n>");
+  s = s.replace(/\b\d+(?:\.\d+)?(?:ms|s|m|kb|mb|gb|b)?\b/gi, "<n>");
+  s = s.replace(/\s+/g, " ").replace(/[.!?:;,\s]+$/, "").trim();
+  return s ? `${t}::${s}` : "";
+}
+
+/** Extract a concise, sanitized policy rule from an authenticated tool denial (`HINT:` line first), or `""` otherwise. */
 export function extractDenialRule(input) {
   let rawText = "";
-  let isExplicitDeny = false;
-
   if (typeof input === "string") {
     rawText = input;
   } else if (input && typeof input === "object") {
+    if (!isAuthenticatedGateFrame(input)) return "";
     if (input.deny !== undefined) {
-      isExplicitDeny = true;
       if (typeof input.deny === "string") rawText = input.deny;
       else if (typeof input.deny?.reason === "string") rawText = input.deny.reason;
       else if (typeof input.deny?.message === "string") rawText = input.deny.message;
@@ -221,22 +282,11 @@ export function extractDenialRule(input) {
 
   const hintMatch = rawText.match(/(?:^|\r?\n)\s*HINT\s*:\s*(.+)/i);
   const hasHint = Boolean(hintMatch && hintMatch[1].trim());
-  const hasHookPrefix = /\b(?:PreToolUse|PostToolUse)(?::[A-Za-z0-9_.*-]+)?\s+hook\b/i.test(rawText);
-  const hasPolicyMarker =
-    isExplicitDeny ||
-    hasHint ||
-    hasHookPrefix ||
-    /\b(?:hook\s+(?:error|blocked|denied|rejected)|policy\b|permissionDecision\s*[:=]\s*deny|forbidden|disallowed|prohibited)\b/i.test(
-      rawText,
-    );
-
-  if (typeof input !== "string" && !hasPolicyMarker) return "";
-
   const isNonPolicyError =
     /\b(?:file does not exist|enoent|no such file or directory|eisdir|enotdir|string to replace not found|old_string not found|not found in file|command not found|not recognized as an internal|exit code \d+)\b/i.test(
       rawText,
     );
-  if (isNonPolicyError && !hasHint && !isExplicitDeny && !hasHookPrefix) return "";
+  if (typeof input === "string" && isNonPolicyError && !hasHint && !GATE_MARKER_RE.test(rawText)) return "";
 
   let candidate = "";
   if (hasHint) {
@@ -416,6 +466,122 @@ export function selectPromotedRules(rawStore, config, nowMs = Date.now()) {
       if (utf8ByteLength(candidate) <= cfg.maxBytesPerTool) {
         chosen.push(entry.rule);
       }
+    }
+    if (chosen.length) out[tool] = chosen;
+  }
+  return out;
+}
+
+export function computeWalEntryHash(e) {
+  return sha256Hex(JSON.stringify([2, e.seq, e.ts, e.kind, e.sessionId, e.tool, e.stem, e.rule, e.gateSha256, e.cardSha256, e.prevHash]));
+}
+
+export function createWalEntry(prevHash, seq, p) {
+  const base = {
+    v: 2, seq, ts: Number.isFinite(Number(p?.ts)) ? Math.trunc(Number(p.ts)) : Date.now(),
+    kind: WAL_KINDS.has(p?.kind) ? p.kind : "deny",
+    sessionId: typeof p?.sessionId === "string" ? p.sessionId : "",
+    tool: typeof p?.tool === "string" ? p.tool.trim() : "",
+    stem: typeof p?.stem === "string" ? p.stem.trim() : "",
+    rule: typeof p?.rule === "string" ? sanitizeRuleText(p.rule) : "",
+    gateSha256: typeof p?.gateSha256 === "string" ? p.gateSha256 : "",
+    cardSha256: typeof p?.cardSha256 === "string" ? p.cardSha256 : "",
+    prevHash: typeof prevHash === "string" && prevHash ? prevHash : WAL_GENESIS_HASH,
+  };
+  return { ...base, entryHash: computeWalEntryHash(base) };
+}
+
+export function parseAndVerifyWal(raw) {
+  if (raw === null || raw === undefined || raw === "") return { ok: true, entries: [], headHash: WAL_GENESIS_HASH, cursor: 0 };
+  let items = Array.isArray(raw) ? raw : null;
+  if (typeof raw === "string") {
+    const lines = raw.split(/\r?\n/);
+    if (lines.length && lines[lines.length - 1] === "") lines.pop();
+    items = [];
+    for (let i = 0; i < lines.length; i++) {
+      if (!lines[i].trim()) return { ok: false, error: "empty_wal_line", line: i + 1, entries: [] };
+      try { items.push(JSON.parse(lines[i])); } catch { return { ok: false, error: "malformed_wal_line", line: i + 1, entries: [] }; }
+    }
+  }
+  if (!items) return { ok: false, error: "invalid_wal_type", line: 0, entries: [] };
+  let prev = WAL_GENESIS_HASH;
+  const entries = [];
+  for (let i = 0; i < items.length; i++) {
+    const e = items[i];
+    if (!isPlainObj(e) || e.v !== 2 || !WAL_KINDS.has(e.kind) || e.seq !== i + 1 || !Number.isFinite(e.ts) || e.prevHash !== prev || typeof e.entryHash !== "string") {
+      return { ok: false, error: "invalid_wal_entry", line: i + 1, entries: [] };
+    }
+    if (computeWalEntryHash(e) !== e.entryHash) return { ok: false, error: "broken_hash_chain", line: i + 1, entries: [] };
+    prev = e.entryHash; entries.push(e);
+  }
+  return { ok: true, entries, headHash: prev, cursor: entries.length };
+}
+
+export function createWalIndex() {
+  return { cursor: 0, headHash: WAL_GENESIS_HASH, rules: new Map(), activeBySessionTool: new Map(), resolvedBySession: new Map(), edges: new Map() };
+}
+
+export function applyWalEntry(index, e) {
+  if (!index || !e || e.seq <= index.cursor) return index;
+  index.cursor = e.seq; index.headHash = e.entryHash;
+  const stKey = `${e.sessionId}::${e.tool}`;
+  if (e.kind === "deny" || e.kind === "redenied") {
+    if (!e.stem || !e.tool) return index;
+    let rec = index.rules.get(e.stem);
+    if (!rec) {
+      rec = { stem: e.stem, tool: e.tool, rule: e.rule, count: 0, sessions: [], firstSeen: e.ts, lastSeen: e.ts, reroutedOk: 0, redenied: 0, gateSha256: e.gateSha256, cardSha256: e.cardSha256, invalidated: false };
+      index.rules.set(e.stem, rec);
+    }
+    rec.count += 1;
+    if (e.kind === "redenied") rec.redenied += 1;
+    if (e.rule) rec.rule = e.rule;
+    if (e.gateSha256) rec.gateSha256 = e.gateSha256;
+    if (e.cardSha256) rec.cardSha256 = e.cardSha256;
+    rec.invalidated = false; rec.firstSeen = Math.min(rec.firstSeen, e.ts); rec.lastSeen = Math.max(rec.lastSeen, e.ts);
+    if (e.sessionId && !rec.sessions.includes(e.sessionId)) rec.sessions.push(e.sessionId);
+    let active = index.activeBySessionTool.get(stKey);
+    if (!active) { active = new Set(); index.activeBySessionTool.set(stKey, active); }
+    active.add(e.stem);
+  } else if (e.kind === "rerouted_ok") {
+    const rec = index.rules.get(e.stem);
+    if (rec) { rec.reroutedOk += 1; rec.lastSeen = Math.max(rec.lastSeen, e.ts); }
+    let res = index.resolvedBySession.get(e.sessionId);
+    if (!res) { res = new Set(); index.resolvedBySession.set(e.sessionId, res); }
+    if (e.stem) res.add(e.stem);
+    index.activeBySessionTool.get(stKey)?.delete(e.stem);
+  } else if (e.kind === "gate_changed") {
+    for (const rec of index.rules.values()) {
+      if (((e.stem === "*" && rec.tool === e.tool) || rec.stem === e.stem) && (!e.gateSha256 || rec.gateSha256 !== e.gateSha256)) {
+        rec.invalidated = true; rec.gateSha256 = e.gateSha256;
+      }
+    }
+  }
+  return index;
+}
+
+export function projectWal(entries, existingIndex = null) {
+  const index = existingIndex ?? createWalIndex();
+  if (Array.isArray(entries)) for (const e of entries) applyWalEntry(index, e);
+  return index;
+}
+
+export function selectPromotedFromWalIndex(index, config, nowMs = Date.now()) {
+  const cfg = normalizeLearningConfig(config);
+  if (!index || cfg.maxRulesPerTool <= 0 || cfg.maxBytesPerTool <= utf8ByteLength(LEARNED_PREFIX)) return {};
+  const cutoff = nowMs - cfg.ttlDays * MS_PER_DAY, byTool = new Map();
+  for (const rec of index.rules.values()) {
+    if (rec.invalidated || !rec.rule || rec.lastSeen < cutoff || rec.count < cfg.minCount || rec.sessions.length < cfg.minSessions) continue;
+    let bucket = byTool.get(rec.tool);
+    if (!bucket) { bucket = []; byTool.set(rec.tool, bucket); }
+    bucket.push(rec);
+  }
+  const out = {};
+  for (const [tool, bucket] of byTool.entries()) {
+    bucket.sort((a, b) => (b.count - a.count) || (b.sessions.length - a.sessions.length) || (b.lastSeen - a.lastSeen) || a.rule.localeCompare(b.rule));
+    const chosen = [];
+    for (const rec of bucket) {
+      if (chosen.length >= cfg.maxRulesPerTool) break;
+      if (utf8ByteLength(`${LEARNED_PREFIX}${[...chosen, rec.rule].join(" | ")}`) <= cfg.maxBytesPerTool) chosen.push(rec.rule);
     }
     if (chosen.length) out[tool] = chosen;
   }
@@ -899,6 +1065,15 @@ async function safeRead($, target) {
   }
 }
 
+async function safeWrite($, target, content) {
+  try {
+    await $.fs.write(target, content);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 async function safeEnvLearnMode($) {
   try {
     return await $.env.get("HOOK_GUIDANCE_LEARN");
@@ -938,24 +1113,45 @@ async function readJsonFileIfSmall($, relPath, cwd, maxBytes = 65536) {
 async function loadLearningSnapshot($) {
   const envMode = await safeEnvLearnMode($);
   const cwd = await safeCwd($);
-  const [parsedFile, parsedFailures] = await Promise.all([
+  const walPath = cwd ? resolvePath(WAL_FILE_REL, cwd, isWinPath(cwd)) : "";
+  const [parsedFile, parsedFailures, walStat] = await Promise.all([
     readJsonFileIfSmall($, LEARN_CONFIG_REL, cwd, 0),
     readJsonFileIfSmall($, FAILURE_CONFIG_REL, cwd, 65536),
+    walPath ? safeStat($, walPath) : Promise.resolve(undefined),
   ]);
+  const walFileRaw = walStat?.kind === "file" ? await safeRead($, walPath) : undefined;
   const config = normalizeLearningConfig(parsedFile, envMode);
   const failureEntries = Object.freeze(normalizeFailureCatalog(parsedFailures));
+  const walStoreRaw = walFileRaw === undefined ? await safeStoreGet($, WAL_STORE_KEY) : undefined;
+  const walSource = walFileRaw !== undefined ? walFileRaw : walStoreRaw;
+  const verified = parseAndVerifyWal(walSource);
+  const walIndex = verified.ok ? projectWal(verified.entries) : createWalIndex();
+  const walLines = verified.ok ? verified.entries.map((e) => JSON.stringify(e)) : [];
+  let legacyPromoted = {};
   let promotedByTool = {};
-  if (config.mode === "auto") {
-    const rawStore = await safeStoreGet($, LEARN_STORE_KEY);
-    promotedByTool = selectPromotedRules(rawStore, config, Date.now());
+  if (config.mode === "auto" && verified.ok) {
+    promotedByTool = selectPromotedFromWalIndex(walIndex, config, Date.now());
+    if (walIndex.rules.size === 0) {
+      legacyPromoted = selectPromotedRules(await safeStoreGet($, LEARN_STORE_KEY), config, Date.now());
+      promotedByTool = { ...legacyPromoted };
+    }
   }
-  return Object.freeze({ mode: config.mode, config, promotedByTool, failureEntries });
+  return { mode: config.mode, config, promotedByTool, legacyPromoted, failureEntries, walIndex, walLines, walCorrupt: !verified.ok, walPath };
 }
 
-async function persistDenial($, tool, rule, sessionId, config) {
-  const rawStore = await safeStoreGet($, LEARN_STORE_KEY);
-  const nextStore = recordDenialInStore(rawStore, { tool, rule, sessionId, nowMs: Date.now() }, config);
-  await safeStoreSet($, LEARN_STORE_KEY, nextStore);
+async function appendWalAndProject($, snap, payloads) {
+  if (!snap || snap.walCorrupt || snap.mode === "off" || !payloads.length) return;
+  for (const p of payloads) {
+    const entry = createWalEntry(snap.walIndex.headHash, snap.walIndex.cursor + 1, p);
+    applyWalEntry(snap.walIndex, entry);
+    snap.walLines.push(JSON.stringify(entry));
+  }
+  if (snap.mode === "auto") {
+    snap.promotedByTool = { ...(snap.legacyPromoted ?? {}), ...selectPromotedFromWalIndex(snap.walIndex, snap.config, Date.now()) };
+  }
+  const serialized = snap.walLines.join("\n") + "\n";
+  if (snap.walPath) await safeWrite($, snap.walPath, serialized);
+  await safeStoreSet($, WAL_STORE_KEY, serialized);
 }
 
 async function persistFailureCandidate($, obs, sessionId, config) {
@@ -974,12 +1170,16 @@ function ensureSnapshot($, state, force = false) {
       return snap;
     },
     () => {
-      const fallback = Object.freeze({
+      const fallback = {
         mode: DEFAULT_LEARNING_CONFIG.mode,
         config: DEFAULT_LEARNING_CONFIG,
         promotedByTool: {},
         failureEntries: DEFAULT_NORMALIZED_FAILURES,
-      });
+        walIndex: createWalIndex(),
+        walLines: [],
+        walCorrupt: false,
+        walPath: "",
+      };
       state.activeSnapshot = fallback;
       if (state.snapshotPromise === pending) state.snapshotPromise = null;
       return fallback;
@@ -1073,6 +1273,7 @@ export function register(on) {
     const answered = await next(event);
     if (!answered) return answered;
 
+    const sid = (typeof event?.sessionId === "string" && event.sessionId) || (typeof event?.session_id === "string" && event.session_id) || sessionToken;
     const obs = extractFailureObservation(event, answered);
     if (answered.deny !== undefined || answered.isError || obs) {
       let snap = null;
@@ -1081,10 +1282,14 @@ export function register(on) {
         denialRule = extractDenialRule(answered);
         if (denialRule) {
           snap = await ensureSnapshot($, learnState);
-          if (snap.mode !== "off") {
-            const sid = (typeof event?.sessionId === "string" && event.sessionId) || (typeof event?.session_id === "string" && event.session_id) || sessionToken;
-            storeChain = storeChain.then(() => persistDenial($, event?.tool, denialRule, sid, snap.config)).catch(() => {});
-            await storeChain;
+          if (snap.mode !== "off" && !snap.walCorrupt) {
+            const stem = canonicalizeDenialStem(event?.tool, denialRule);
+            if (stem) {
+              const pending = snap.walIndex.activeBySessionTool.get(`${sid}::${event?.tool}`);
+              const kind = pending && pending.has(stem) ? "redenied" : "deny";
+              storeChain = storeChain.then(() => appendWalAndProject($, snap, [{ ts: Date.now(), kind, sessionId: sid, tool: event?.tool, stem, rule: denialRule }])).catch(() => {});
+              await storeChain;
+            }
           }
         }
       }
@@ -1102,12 +1307,19 @@ export function register(on) {
             }
           }
         } else if (!denialRule && snap.mode !== "off" && extractFailureCandidate(obs)) {
-          const sid = (typeof event?.sessionId === "string" && event.sessionId) || (typeof event?.session_id === "string" && event.session_id) || sessionToken;
           storeChain = storeChain.then(() => persistFailureCandidate($, obs, sid, snap.config)).catch(() => {});
           await storeChain;
         }
       }
       return answered;
+    }
+
+    const activeSnap = learnState.activeSnapshot;
+    const pendingSet = activeSnap && !activeSnap.walCorrupt && activeSnap.mode !== "off" ? activeSnap.walIndex.activeBySessionTool.get(`${sid}::${event?.tool}`) : null;
+    if (pendingSet && pendingSet.size > 0) {
+      const resolvedPayloads = [...pendingSet].map((stem) => ({ ts: Date.now(), kind: "rerouted_ok", sessionId: sid, tool: event?.tool, stem, rule: "" }));
+      storeChain = storeChain.then(() => appendWalAndProject($, activeSnap, resolvedPayloads)).catch(() => {});
+      await storeChain;
     }
 
     if (!CUE_TOOLS.has(event?.tool)) return answered;
