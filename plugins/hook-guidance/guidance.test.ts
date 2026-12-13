@@ -1240,4 +1240,205 @@ test("a successful Bash call resolves only a matching pending operation", async 
   expect(entries().slice(3).map((e: any) => e.kind)).toEqual(["redenied", "rerouted_ok"]);
 });
 
+test("a shared store isolates workspace WALs, writer claims and store-only sessions", async () => {
+  const { store, open, file, files } = sharedWalHarness();
+  async function deny(sessionId: string, cwd: string) {
+    const call = await open(sessionId, cwd);
+    await call();
+  }
+  const sessions = (raw: string | undefined) => hookGuidance.parseAndVerifyWal(raw).entries.map((e: any) => e.sessionId);
+  await deny("a", "/work/a");
+  const keyA = [...store.keys()][0];
+  store.set("hook-guidance-wal", file("/work/a")); // An old global mirror has no known owner.
+  await deny("b", "/work/b");
+  expect(sessions(file("/work/b"))).toEqual(["b"]);
+  await deny("a2", "/work/a");
+  expect(sessions(file("/work/a"))).toEqual(["a", "a2"]);
+  expect(store.get(keyA)).toBe(file("/work/a"));
+
+  store.set(keyA + "-writer-peer", true);
+  const beforeAlias = [[...files], [...store]];
+  await deny("alias", "/work/other/../a/");
+  expect([[...files], [...store]]).toEqual(beforeAlias);
+  expect(sessions(file("/work/a"))).toEqual(["a", "a2"]);
+  await deny("b2", "/work/b");
+  expect(sessions(file("/work/b"))).toEqual(["b", "b2"]);
+
+  await deny("standalone", "");
+  expect(sessions(store.get("hook-guidance-wal-store-only"))).toEqual(["standalone"]);
+  expect(store.get(keyA + "-writer-peer")).toBe(true);
+  expect(sessions(store.get("hook-guidance-wal"))).toEqual(["a"]);
+
+  await deny("win", "C:\\Work\\Repo");
+  await deny("win2", "/c/work/repo");
+  expect(sessions(file("C:/work/repo"))).toEqual(["win", "win2"]);
+});
+
+test("WAL claims block live peers but a restart recovers after abandoned cleanup", async ($, on) => {
+  const { io, claims, start, deny } = walPersistenceHarness($, on);
+  await start();
+  io.failDelete = true;
+  const before = Date.now();
+  await deny("original");
+  const original = io.file;
+  expect(hookGuidance.parseAndVerifyWal(original).cursor).toBe(1);
+  expect(claims.size).toBe(1);
+  const [[peer, expiresAt]] = claims;
+  expect(expiresAt >= before + 60_000 && expiresAt <= Date.now() + 60_000).toBe(true);
+  io.failDelete = false;
+  await start();
+  await deny("contender");
+  expect([io.file, io.mirror, [...claims.keys()]]).toEqual([original, original, [peer]]);
+  // Simulate time passing with the abandoned key still present.
+  claims.set(peer, Date.now() - 1);
+  await start();
+  await deny("restarted");
+  expect(hookGuidance.parseAndVerifyWal(io.file).cursor).toBe(2);
+  expect(io.mirror).toBe(io.file);
+  expect(claims.size).toBe(0);
+  const recovered = io.file;
+  io.loseClaim = "read";
+  await deny("claim lost during read");
+  expect([io.file, io.mirror]).toEqual([recovered, recovered]);
+  io.loseClaim = "write";
+  await deny("claim lost during file write");
+  expect(hookGuidance.parseAndVerifyWal(io.file).cursor).toBe(3);
+  expect(io.mirror).toBe(recovered);
+});
+
+test("a Bash denial preserves eligible legacy Read guidance across restarts", async ($, on) => {
+  const entry = { count: 2, sessions: ["prior"], firstSeen: Date.now(), lastSeen: Date.now() };
+  const legacy = { version: 1, entries: [
+    { ...entry, tool: "Read", rule: "Read smaller ranges." },
+    { ...entry, tool: "Bash", rule: "Use the old wrapper." },
+  ] };
+  const { io, start, deny, description } = walPersistenceHarness($, on, legacy);
+  const read = async () => (await $.tool.describe({ tool: "Read", description: "Core Read", provider: core })).description;
+  await start();
+  expect(await description()).toContain("Use the old wrapper.");
+  await deny("first");
+  expect(hookGuidance.parseAndVerifyWal(io.file).cursor).toBe(1);
+  expect(await read()).toContain("Learned hook rules: Read smaller ranges.");
+  expect(await description()).not.toContain("Use the old wrapper.");
+  await start();
+  expect(await read()).toContain("Learned hook rules: Read smaller ranges.");
+  expect(await description()).not.toContain("Use the old wrapper.");
+  await deny("second");
+  await start();
+  expect(await description()).toContain("Learned hook rules: Run lint before commit.");
+  expect(await description()).not.toContain("Use the old wrapper.");
+  expect(await read()).toContain("Learned hook rules: Read smaller ranges.");
+  io.file += "corrupt";
+  await start();
+  expect(await read()).not.toContain("Learned hook rules:");
+});
+
+test("a failed existing WAL write leaves the mirror and live projection at the committed head", async ($, on) => {
+  const { io, start, deny, description } = walPersistenceHarness($, on);
+  await start();
+  await deny("first");
+  const committed = io.file;
+  expect(hookGuidance.parseAndVerifyWal(committed).cursor).toBe(1);
+  io.failFile = true;
+  await deny("failed");
+  expect([io.file === committed, io.mirror === committed, (await description()).includes("Learned hook rules:")]).toEqual([true, true, false]);
+  io.failFile = false;
+  io.returnFalse = true;
+  await deny("false");
+  expect(io.mirror).toBe(committed);
+  expect(await description()).not.toContain("Learned hook rules:");
+  io.returnFalse = false;
+  await deny("retry");
+  expect(hookGuidance.parseAndVerifyWal(io.file).cursor).toBe(2);
+  expect(io.mirror).toBe(io.file);
+  await start();
+  expect(await description()).toContain("Learned hook rules: Run lint before commit.");
+});
+
+test("an unreadable existing WAL cannot be replaced or masked by its mirror", async ($, on) => {
+  const { io, start, deny, description } = walPersistenceHarness($, on);
+  await start();
+  await deny("first");
+  await deny("second");
+  const committed = io.file;
+  io.unreadable = true;
+  await start();
+  expect(await description()).not.toContain("Learned hook rules:");
+  await deny("blocked");
+  expect([io.file, io.mirror]).toEqual([committed, committed]);
+});
+
+test("no WAL projection advances when both initial writes fail", async ($, on) => {
+  const { io, start, deny, description } = walPersistenceHarness($, on);
+  io.failStore = io.failFile = true;
+  await start();
+  await deny("first");
+  await deny("second");
+  expect(await description()).not.toContain("Learned hook rules:");
+  io.failStore = false;
+  await deny("retry");
+  expect(hookGuidance.parseAndVerifyWal(io.mirror).cursor).toBe(1);
+});
+
+test("WAL file must preserve the mirrored head before promotion or append", async ($, on) => {
+  const payload = { sessionId: "s", tool: "Bash", stem: "bash::lint", rule: "Run lint before commit." };
+  const denial = hookGuidance.createWalEntry(hookGuidance.WAL_GENESIS_HASH, 1, { ...payload, kind: "deny" });
+  const changed = hookGuidance.createWalEntry(denial.entryHash, 2, { ...payload, kind: "gate_changed", gateSha256: hookGuidance.sha256Hex("v2") });
+  const alternate = hookGuidance.createWalEntry(denial.entryHash, 2, { ...payload, kind: "redenied", rule: "Check lint before commit." });
+  const prefix = JSON.stringify(denial) + "\n";
+  const fork = prefix + JSON.stringify(alternate) + "\n";
+  const { io, start, deny, description } = walPersistenceHarness($, on);
+  io.config = JSON.stringify({ learning: { minCount: 1, minSessions: 1 } });
+  io.mirror = prefix;
+  io.file = fork;
+  const reload = async () => { await start(); return description(); };
+  expect(await reload()).toContain("Learned hook rules: Check lint before commit.");
+  const full = prefix + JSON.stringify(changed) + "\n";
+  io.mirror = full;
+  io.file = prefix;
+  expect(await reload()).not.toContain("Learned hook rules:");
+  await ($.tool as any).call({ tool: "Bash", tool_use_id: "rollback", args: { command: "git commit" } });
+  expect([io.file, io.mirror]).toEqual([prefix, full]);
+  io.file = fork;
+  expect(await reload()).not.toContain("Learned hook rules:");
+});
+
+test("snapshot rejection blocks WAL writes and promotion until a successful session start", async ($, on) => {
+  const first = hookGuidance.createWalEntry(hookGuidance.WAL_GENESIS_HASH, 1, { ts: Date.now(), kind: "deny", sessionId: "prior", tool: "Bash", stem: "bash::prior", rule: "Prior policy rule." });
+  const original = JSON.stringify(first) + "\n";
+  const { io, start, deny, description } = walPersistenceHarness($, on);
+  io.mirror = original;
+  io.config = JSON.stringify({ learning: { minCount: { toString: null } } });
+  await start();
+  for (const id of ["s1", "s2", "s3"]) await deny(id);
+  expect([io.file, io.mirror, (await description()).includes("Learned hook rules:")]).toEqual(["", original, false]);
+  io.config = JSON.stringify({ learning: { minCount: 1, minSessions: 1 } });
+  await start();
+  await deny("s4");
+  const verified = hookGuidance.parseAndVerifyWal(io.mirror);
+  expect([verified.ok, verified.entries.length, verified.entries[0].entryHash]).toEqual([true, 2, first.entryHash]);
+  expect(await description()).toContain("Run lint before commit.");
+});
+
+test("simultaneous runtimes serialize both denials even when both see both claims", async () => {
+  const data = new Map<string, any>();
+  const walKey = "hook-guidance-wal-store-only";
+  const lists: number[] = [];
+  const store = {
+    set: async (k: string, v: any) => { data.set(k, v); },
+    get: async (k: string) => data.get(k),
+    delete: async (k: string) => data.delete(k),
+    keys: async () => { lists.push(data.size); return [...data.keys()]; },
+  };
+  // Enter below the shared runtime queue. Both sets complete before either list.
+  const deny = (sessionId: string) => hookGuidance.withWalWriter({ store },
+    { walKey, walIndex: hookGuidance.createWalIndex() },
+    [{ ts: Date.now(), kind: "deny", sessionId, tool: "Bash", stem: "bash::lint", rule: "Run lint." }]);
+  await Promise.all([deny("a"), deny("b")]);
+  expect(lists.slice(0, 2)).toEqual([2, 2]);
+  const verified = hookGuidance.parseAndVerifyWal(data.get(walKey));
+  expect(verified.entries.map((e: any) => e.sessionId).sort()).toEqual(["a", "b"]);
+  expect([...data.keys()]).toEqual([walKey]);
+});
+
 export { DEFERRED_HINTS, EAGER_HINTS };
