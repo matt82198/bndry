@@ -1,20 +1,12 @@
 # hook-guidance 0.7.0
 
-This Claude Code plugin adds guidance to built-in tool descriptions, selected tool results and the prompt context. It leaves enforcement to your permission settings and validators.
-
-## Dispatch and review
-
-Agent, Task, Bash and PowerShell remind Claude to check the team roster if present before dispatching simple, well-scoped work to available headless workers. If the project uses a ledger, record decisions, failures and handbacks there.
-
-If no verifier is designated, Claude checks the evidence. Report any unavailable independent review as a gap.
-
-For every PR, get an in-context review and a separate blind review of the same commit. Rank the findings. The verifier checks the evidence against the current PR head and decides readiness. Repeat the reviews when the head changes. These hints do not start workers, update a ledger or run a review.
+This Claude Code plugin adds mechanical guidance to built-in tool descriptions, selected tool results and the prompt context. It leaves enforcement to your permission settings and validators, and leaves subjective PR review, worker routing, and grant policies to dedicated workflow plugins.
 
 ## When hints appear
 
-- **Agent, Task and SendMessage** stay deferred until discovery. Agent and Task include dispatch instructions. SendMessage reminds Claude to wait for a worker with a pending message.
+- **Agent, Task and SendMessage** stay deferred until discovery. SendMessage reminds Claude to wait for a worker with a pending message; Agent and Task carry only learned hook rules or structured failure guidance when present.
 - **Edit and Write** remind Claude to Read the exact file before editing or overwriting it. A new file can be written directly.
-- **Bash and PowerShell** include dispatch and review guidance and remind Claude to confirm sensitive actions with the user.
+- **Bash and PowerShell** preserve eager placement and carry structured known command shapes and learned hook rules.
 - **Bash, PowerShell and Grep results** can flag up to three existing unread files per call. Read history and prior cues are tracked separately for each agent and reset on session start.
 - **Prompt context** includes one reminder to check fresh evidence before reporting a state.
 
@@ -90,4 +82,4 @@ claude plugin test plugins/hook-guidance
 
 ## Customization
 
-Edit the top-level constants in [`hooks/register.js`](https://github.com/matt82198/hook-guidance/blob/main/plugins/hook-guidance/hooks/register.js) (`CAPABILITIES`, `DEFAULT_LEARNING_CONFIG`, `DISPATCH_HINT`, `HARD_STOPS_HINT`, `DEFERRED_HINTS`, `EAGER_HINTS`, `EVIDENCE_INVARIANT`) and update [`guidance.test.ts`](https://github.com/matt82198/hook-guidance/blob/main/plugins/hook-guidance/guidance.test.ts).
+Edit the top-level constants in [`hooks/register.js`](https://github.com/matt82198/hook-guidance/blob/main/plugins/hook-guidance/hooks/register.js) (`CAPABILITIES`, `DEFAULT_LEARNING_CONFIG`, `DEFERRED_HINTS`, `EAGER_HINTS`, `EVIDENCE_INVARIANT`) and update [`guidance.test.ts`](https://github.com/matt82198/hook-guidance/blob/main/plugins/hook-guidance/guidance.test.ts).

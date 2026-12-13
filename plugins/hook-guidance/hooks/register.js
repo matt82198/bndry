@@ -1,49 +1,20 @@
 export const CAPABILITIES = Object.freeze([
-  "dispatch-hints",
   "claim-binding",
   "unread-read-cue",
-  "grants-hard-stops",
-  "worker-routing",
   "adaptive-learning",
-  "pr-review-guidance",
   "failure-guidance",
 ]);
 
-const REVIEW_HINT = [
-  "Before dispatch, check your team roster if present and route simple, well-scoped tasks to available headless workers.",
-  "If you use a project ledger, record decisions, failures and handbacks there.",
-  "For every PR, get an in-context review and a separate blind review of the same commit. Rank the findings. The verifier (you if none is designated) checks the evidence against the current head and decides readiness. Repeat if the head changes. If independent review is unavailable, report the gap.",
-].join("\n");
-
-export const DISPATCH_HINT = [
-  REVIEW_HINT,
-  "State the subagent model explicitly on every dispatch (default fast tier: model: haiku; pick sonnet or opus only when justified).",
-  "Pin clear structured headers in the prompt: TASK: <id>; PURPOSE: <one-line deliverable & real|throwaway|oracle>; target files/branch; explicit verification command.",
-  "Worker routing: assign evals/ABs, scoped implementation (with dedicated tests), interactive review, and fallback tiers using your team's worker roster if present (e.g. docs/worker-roster.md); isolate parallel work in separate worktrees/lanes.",
-  "Prefer read-only recon first unless edits are explicitly scoped, and return concise file paths + test exit results.",
-].join("\n");
-
-export const HARD_STOPS_HINT = [
-  "Hard stops — STOP and confirm with the user first before running any irreversible, costly, or outward action (even under standing autonomy or queued task instructions):",
-  "local `npm publish`, `git push --force` or history rewrite, production deploys, spending money, unrecoverable mass deletes or key rotation, weakening/bypassing safety gates, or external outreach.",
-  "Enforcing hooks and project grant policies still apply.",
-].join(" ");
-
 export const DEFERRED_HINTS = {
-  Agent: DISPATCH_HINT,
-  Task: DISPATCH_HINT,
   SendMessage:
     "If the target worker still has an undrained prior message, wait for lane progress or handback. Route independent work to a separate lane.",
 };
 
-const SHELL_HINT = [HARD_STOPS_HINT, REVIEW_HINT].join("\n");
 export const EAGER_HINTS = {
   Edit:
     "Shell or grep output (cat, sed, head, tail, grep, git diff) and reads of another checkout do not satisfy Read: call Read on this exact file_path in this conversation before Edit.",
   Write:
     "To overwrite an existing file, call Read on that exact file_path in this conversation first; create a new absent file directly with Write without calling Read.",
-  Bash: SHELL_HINT,
-  PowerShell: SHELL_HINT,
 };
 
 export const EVIDENCE_INVARIANT = {
