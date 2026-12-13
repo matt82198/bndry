@@ -1214,32 +1214,6 @@ test("a peer cannot reap a stalled WAL writer during file or mirror replacement"
   expect(io.mirror).toBe(io.file);
 });
 
-test("a successful Bash call resolves only a matching pending operation", async ($, on) => {
-  const { io, start } = walPersistenceHarness($, on);
-  await start();
-  const call = async (command: string, hint = "") => {
-    io.hint = hint;
-    await ($.tool as any).call({ tool: "Bash", args: { command } });
-  };
-  const entries = () => hookGuidance.parseAndVerifyWal(io.file).entries;
-  await call("git commit", "Run lint before commit.");
-  await call("git push", "Run tests before push.");
-  const before = entries();
-  expect(before.map((e: any) => e.kind)).toEqual(["deny", "deny"]);
-  await call("ls");
-  await call("echo 'git commit'");
-  await call("git status");
-  expect(entries().length).toBe(2);
-  await call("pnpm lint && git commit");
-  const after = entries();
-  expect(after.slice(2).map((e: any) => [e.kind, e.stem])).toEqual([["rerouted_ok", before[0].stem]]);
-  const index = hookGuidance.projectWal(after);
-  expect(index.rules.get(before[1].stem).lastSeen).toBe(before[1].ts);
-  await call("git push", "Run tests before push.");
-  await call("git push");
-  expect(entries().slice(3).map((e: any) => e.kind)).toEqual(["redenied", "rerouted_ok"]);
-});
-
 test("coupled gate-pointer graph clusters consecutive denials, appends bundle+pointer on tool.call, and emits compact pointer on tool.describe", async ($, on) => {
   const fsMem = new Map<string, string>([["/work/coupled/.claude/hook-guidance.json", JSON.stringify({ learning: { mode: "auto", minCount: 1, minSessions: 1 } })]]);
   const storeMem = new Map<string, any>();
@@ -1459,6 +1433,32 @@ test("tool.call excludes expired neighbors until each is denied again within the
   const refreshed = await deny("two");
   expect(refreshed.result).toContain("wal:Bash:bundle-");
   expect(refreshed.result).toContain(rules[0]);
+});
+
+test("a successful Bash call resolves only a matching pending operation", async ($, on) => {
+  const { io, start } = walPersistenceHarness($, on);
+  await start();
+  const call = async (command: string, hint = "") => {
+    io.hint = hint;
+    await ($.tool as any).call({ tool: "Bash", args: { command } });
+  };
+  const entries = () => hookGuidance.parseAndVerifyWal(io.file).entries;
+  await call("git commit", "Run lint before commit.");
+  await call("git push", "Run tests before push.");
+  const before = entries();
+  expect(before.map((e: any) => e.kind)).toEqual(["deny", "deny"]);
+  await call("ls");
+  await call("echo 'git commit'");
+  await call("git status");
+  expect(entries().length).toBe(2);
+  await call("pnpm lint && git commit");
+  const after = entries();
+  expect(after.slice(2).map((e: any) => [e.kind, e.stem])).toEqual([["rerouted_ok", before[0].stem]]);
+  const index = hookGuidance.projectWal(after);
+  expect(index.rules.get(before[1].stem).lastSeen).toBe(before[1].ts);
+  await call("git push", "Run tests before push.");
+  await call("git push");
+  expect(entries().slice(3).map((e: any) => e.kind)).toEqual(["redenied", "rerouted_ok"]);
 });
 
 export { DEFERRED_HINTS, EAGER_HINTS };
