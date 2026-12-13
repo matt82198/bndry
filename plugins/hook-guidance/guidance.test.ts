@@ -874,11 +874,13 @@ test("unmatched nonzero command failures record bounded sanitized candidates wit
   await ($.tool as any).call({ tool: "Bash", tool_use_id: "u1-err", args: { command: "npm publish" } });
   throwStoreGet = false;
   expect([storeMem.get("failure-guidance-candidates").entries.length, storeMem.get("failure-guidance-candidates").entries[0].commandStem]).toEqual([1, "git push"]);
-  const savedV1 = storeMem.get("failure-guidance-candidates"), futureV2 = { version: 2, entries: [{ key: "v2" }] };
-  expect(fx.recordFailureCandidateInStore(futureV2, { tool: "Bash", command: "npm publish", exitCode: 9, output: "fatal: boom" }, DEFAULT_LEARNING_CONFIG)).toBeNull();
-  storeMem.set("failure-guidance-candidates", futureV2);
-  await ($.tool as any).call({ tool: "Bash", tool_use_id: "u1-v2", args: { command: "npm publish" } });
-  expect(storeMem.get("failure-guidance-candidates")).toEqual(futureV2);
+  const savedV1 = storeMem.get("failure-guidance-candidates"), badStores = [{ version: 2, entries: [{ key: "v2" }] }, { version: 1, entries: [{}] }, { version: 1, entries: [{ tool: "Bash", commandStem: "npm test", exitCode: 1, signature: "Missing script: test" }] }, { version: 1, entries: [{ tool: "Bash", command: "npm test", exitCode: 1, output: "Missing script: test" }] }];
+  for (const badStore of badStores) {
+    expect(fx.recordFailureCandidateInStore(badStore, { tool: "Bash", command: "npm publish", exitCode: 9, output: "fatal: boom" }, DEFAULT_LEARNING_CONFIG)).toBeNull();
+    storeMem.set("failure-guidance-candidates", badStore);
+    await ($.tool as any).call({ tool: "Bash", tool_use_id: "u1-bad", args: { command: "npm publish" } });
+    expect(storeMem.get("failure-guidance-candidates")).toEqual(badStore);
+  }
   storeMem.set("failure-guidance-candidates", savedV1);
   expect((await $.tool.describe({ tool: "Bash", description: "Core Bash", provider: core })).description).not.toContain("has no upstream");
   reply = { isError: true, result: "Exit code 2\nCodex rejected model gpt-6.3-astra for this ChatGPT account" };

@@ -637,8 +637,8 @@ export function pruneFailureCandidates(rawStore, config, nowMs = Date.now()) {
   const cfg = normalizeLearningConfig(config), cutoff = nowMs - cfg.ttlDays * MS_PER_DAY, deduped = new Map();
   for (const item of rawStore ? rawStore.entries : []) {
     const cand = isPlainObj(item) ? extractFailureCandidate(item) : null, lastSeen = Number.isFinite(Number(item?.lastSeen)) ? Number(item.lastSeen) : nowMs;
-    if (!isPlainObj(item) || (item.key !== undefined && (!cand || typeof item.key !== "string" || item.key !== cand.key))) return null;
-    if (!cand || lastSeen < cutoff) continue;
+    if (!isPlainObj(item) || !cand || typeof item.key !== "string" || item.key !== cand.key || typeof item.commandStem !== "string" || typeof item.signature !== "string" || cand.commandStem !== item.commandStem.trim()) return null;
+    if (lastSeen < cutoff) continue;
     const firstSeen = Number.isFinite(Number(item.firstSeen)) ? Number(item.firstSeen) : lastSeen;
     const count = toBoundInt(item.count, 1, 1, 1_000_000);
     const sessions = Array.isArray(item.sessions) ? [...new Set(item.sessions.filter((s) => typeof s === "string" && s))].slice(-MAX_SESSIONS_PER_ENTRY) : [];
