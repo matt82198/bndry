@@ -48,17 +48,21 @@ const DEFERRED_TOOL_SET = new Set(["Agent", "Task", "SendMessage"]);
 const CUE_TOOLS = new Set(["Read", "Bash", "PowerShell", "Grep"]);
 const LEARNABLE_SET = new Set(LEARNABLE_TOOLS);
 const LEARN_STORE_KEY = "learned-hook-rules";
-const WAL_STORE_KEY = "hook-guidance-wal";
+const WAL_STORE_PREFIX = "hook-guidance-wal-";
 const WAL_FILE_REL = ".claude/hook-guidance-wal.jsonl";
 export const WAL_GENESIS_HASH = "0".repeat(64);
 const WAL_KINDS = new Set(["deny", "rerouted_ok", "redenied", "gate_changed"]);
-const GATE_MARKER_RE = /\b(?:PreToolUse|PostToolUse|Stop|SubagentStop|SubagentHandback)(?::[A-Za-z0-9_.*-]+)?\s+hook\s+(?:error|blocked|denied|rejected)\b|\bpermissionDecision\s*[:=]\s*["']?deny["']?|\bHOOK_GATE_DENY\b|\[gate:[A-Za-z0-9._-]+\]/i;
+// Only a leading, single-line header counts. Diagnostics may quote a gate anywhere else.
+const GATE_MARKER_RE = /^[ \t]*(?:Error:[ \t]*)?(?:(?:PreToolUse|PostToolUse|Stop|SubagentStop|SubagentHandback)(?::[A-Za-z0-9_.*-]+)?[ \t]+hook[ \t]+(?:error|blocked|denied|rejected)|permissionDecision[ \t]*[:=][ \t]*(?:deny|"deny"|'deny')|HOOK_GATE_DENY|\[gate:[A-Za-z0-9._-]+\])(?=$|[\s:;,])/i;
 const LEARN_CONFIG_REL = ".claude/hook-guidance.json";
 const FAILURE_CONFIG_REL = ".claude/failure-guidance.json";
 const FAILURE_CANDIDATES_KEY = "failure-guidance-candidates";
 const FAILURE_CANDIDATES_REL = ".claude/failure-candidates.json";
 const LEARNED_PREFIX = "Learned hook rules: ";
 const COUPLED_PTR_PREFIX = "Coupled gate pointers: ";
+// Match only our generated bundles so other hooks can add text before or after the hint.
+const BUNDLE_PTR = /(?:wal:\w+:|ptr:)bundle-[a-f0-9]{8}@[a-f0-9]{12}(?: -> \S+)? \[stems=\d+,lift=\d\.\d{2}\]/.source;
+const DESCRIPTION_PTR_HINT = new RegExp(`\n\n${COUPLED_PTR_PREFIX}${BUNDLE_PTR}(?: \\| ${BUNDLE_PTR})*`);
 const GATE_CARDS_DIR_REL = ".claude/gate-cards";
 const CONTEXT_GATE_TOOLS = Object.freeze(["Stop", "SubagentHandback"]);
 const MAX_PTR_BYTES = 350;
@@ -505,15 +509,8 @@ export function parseAndVerifyWal(raw) {
   const entries = [];
   for (let i = 0; i < items.length; i++) {
     const e = items[i];
-    if (
-      !isPlainObj(e) || e.v !== 2 || !WAL_KINDS.has(e.kind) || e.seq !== i + 1 || !Number.isFinite(e.ts) ||
-      typeof e.sessionId !== "string" || typeof e.tool !== "string" || typeof e.stem !== "string" ||
-      typeof e.rule !== "string" || typeof e.gateSha256 !== "string" || typeof e.cardSha256 !== "string" ||
-      e.prevHash !== prev || typeof e.entryHash !== "string"
-    ) {
-      return { ok: false, error: "invalid_wal_entry", line: i + 1, entries: [] };
-    }
-    if (computeWalEntryHash(e) !== e.entryHash) return { ok: false, error: "broken_hash_chain", line: i + 1, entries: [] };
+    const error = walEntryError(i, prev, e);
+    if (error) return { ok: false, error, line: i + 1, entries: [] };
     prev = e.entryHash; entries.push(e);
   }
   return { ok: true, entries, headHash: prev, cursor: entries.length };
@@ -523,8 +520,14 @@ export function createWalIndex() {
   return { cursor: 0, headHash: WAL_GENESIS_HASH, rules: new Map(), activeBySessionTool: new Map(), resolvedBySession: new Map(), edges: new Map() };
 }
 
-function extendsWal(cursor, headHash, e) {
-  return e && e.seq === cursor + 1 && e.prevHash === headHash;
+function walEntryError(cursor, headHash, e) {
+  if (
+    !isPlainObj(e) || e.v !== 2 || !WAL_KINDS.has(e.kind) || e.seq !== cursor + 1 || !Number.isFinite(e.ts) ||
+    typeof e.sessionId !== "string" || typeof e.tool !== "string" || typeof e.stem !== "string" ||
+    typeof e.rule !== "string" || typeof e.gateSha256 !== "string" || typeof e.cardSha256 !== "string" ||
+    e.prevHash !== headHash || typeof e.entryHash !== "string"
+  ) return "invalid_wal_entry";
+  return computeWalEntryHash(e) === e.entryHash ? null : "broken_hash_chain";
 }
 
 function revokeStemReceipts(index, stem) {
@@ -532,18 +535,23 @@ function revokeStemReceipts(index, stem) {
 }
 
 export function applyWalEntry(index, e) {
-  if (!index || !extendsWal(index.cursor, index.headHash, e)) return index;
+  if (!index || walEntryError(index.cursor, index.headHash, e)) return index;
+  return foldWalEntry(index, e);
+}
+
+function foldWalEntry(index, e) {
   index.cursor = e.seq; index.headHash = e.entryHash;
   const stKey = `${e.sessionId}::${e.tool}`;
   if (e.kind === "deny" || e.kind === "redenied") {
     if (!e.stem || !e.tool) return index;
     let rec = index.rules.get(e.stem);
-    if (!rec) {
-      rec = { stem: e.stem, tool: e.tool, rule: e.rule, count: 0, sessions: [], firstSeen: e.ts, lastSeen: e.ts, reroutedOk: 0, redenied: 0, gateSha256: e.gateSha256, cardSha256: e.cardSha256, invalidated: false };
+    const changed = rec?.gateSha256 && e.gateSha256 && rec.gateSha256 !== e.gateSha256;
+    if (changed) revokeStemReceipts(index, e.stem);
+    if (!rec || rec.invalidated || changed) {
+      // Keep the gate hash from gate_changed, but start its evidence with this denial.
+      const gateSha256 = e.gateSha256 || rec?.gateSha256 || "";
+      rec = { stem: e.stem, tool: e.tool, rule: e.rule, count: 0, sessions: [], firstSeen: e.ts, lastSeen: e.ts, reroutedOk: 0, redenied: 0, gateSha256, cardSha256: e.cardSha256, invalidated: false };
       index.rules.set(e.stem, rec);
-    } else if (rec.gateSha256 && e.gateSha256 && rec.gateSha256 !== e.gateSha256) {
-      rec.count = 0; rec.reroutedOk = 0; rec.redenied = 0; rec.sessions = [];
-      revokeStemReceipts(index, rec.stem);
     }
     rec.count += 1;
     if (e.kind === "redenied") rec.redenied += 1;
@@ -589,11 +597,11 @@ export function projectWal(entries, existingIndex = null) {
   let { cursor, headHash } = index;
   for (const e of entries) {
     if (e && e.seq <= index.cursor) continue;
-    if (!extendsWal(cursor, headHash, e)) return index;
+    if (walEntryError(cursor, headHash, e)) return index;
     cursor = e.seq;
     headHash = e.entryHash;
   }
-  for (const e of entries) applyWalEntry(index, e);
+  for (const e of entries) if (e.seq > index.cursor) foldWalEntry(index, e);
   return index;
 }
 
@@ -632,13 +640,13 @@ export function isSuppressedInSession(index, sessionId, stems) {
   return Array.isArray(stems) && stems.length > 0 && stems.every((s) => res.has(s));
 }
 
-export function getCoupledBundle(index, stem) {
+export function getCoupledBundle(index, stem, cutoff = -Infinity) {
   const root = index?.rules?.get(stem);
   if (!root || root.invalidated) return [];
   const seen = new Set([stem]), queue = [stem], out = [];
   while (queue.length) {
     const cur = queue.shift(), rec = index.rules.get(cur);
-    if (!rec || rec.invalidated || rec.tool !== root.tool) continue;
+    if (!rec || rec.invalidated || rec.tool !== root.tool || rec.lastSeen < cutoff) continue;
     out.push(rec);
     for (const nxt of index.edges.get(cur) ?? []) {
       if (!seen.has(nxt)) { seen.add(nxt); queue.push(nxt); }
@@ -678,7 +686,7 @@ export function rankCoupledPointers(index, tool, options = {}) {
   const visited = new Set(), bundles = [];
   for (const rec of index.rules.values()) {
     if (rec.tool !== tool || rec.invalidated || rec.lastSeen < cutoff || visited.has(rec.stem)) continue;
-    const comp = getCoupledBundle(index, rec.stem).filter((r) => r.lastSeen >= cutoff);
+    const comp = getCoupledBundle(index, rec.stem, cutoff);
     for (const r of comp) visited.add(r.stem);
     if (comp.length < 2) continue;
     if (isSuppressedInSession(index, sessionId, comp.map((r) => r.stem))) continue;
@@ -1258,10 +1266,20 @@ function verifyWalSnapshot(fileRaw, mirrorRead) {
   return verified;
 }
 
+function selectSessionPromotions(walIndex, config, legacyPromoted) {
+  // Even an invalidated WAL rule supersedes legacy promotion for that tool.
+  const fallback = { ...legacyPromoted };
+  for (const rule of walIndex.rules.values()) delete fallback[rule.tool];
+  return { ...fallback, ...selectPromotedFromWalIndex(walIndex, config) };
+}
+
 async function loadLearningSnapshot($) {
   const envMode = await safeEnvLearnMode($);
   const cwd = await safeCwd($);
-  const walPath = cwd ? resolvePath(WAL_FILE_REL, cwd, isWinPath(cwd)) : "";
+  const win = isWinPath(cwd);
+  const walPath = cwd ? resolvePath(WAL_FILE_REL, cwd, win) : "";
+  // The old unscoped mirror has no trustworthy workspace identity.
+  const walKey = WAL_STORE_PREFIX + (walPath ? sha256Hex(canonKey(walPath, win)) : "store-only");
   const [parsedFile, parsedFailures, walStat, ...cardStats] = await Promise.all([
     readJsonFileIfSmall($, LEARN_CONFIG_REL, cwd, 0),
     readJsonFileIfSmall($, FAILURE_CONFIG_REL, cwd, 65536),
@@ -1276,58 +1294,68 @@ async function loadLearningSnapshot($) {
   const config = normalizeLearningConfig(parsedFile, envMode);
   const failureEntries = Object.freeze(normalizeFailureCatalog(parsedFailures));
   const verified = walStat && (walStat.kind !== "file" || typeof walFileRaw !== "string")
-    ? { ok: false } : verifyWalSnapshot(walFileRaw, await safeStoreRead($, WAL_STORE_KEY));
+    ? { ok: false } : verifyWalSnapshot(walFileRaw, await safeStoreRead($, walKey));
   const walIndex = verified.ok ? projectWal(verified.entries) : createWalIndex();
   let legacyPromoted = {};
   let promotedByTool = {};
   if (config.mode === "auto" && verified.ok) {
-    promotedByTool = selectPromotedFromWalIndex(walIndex, config, Date.now());
-    if (walIndex.rules.size === 0) {
-      legacyPromoted = selectPromotedRules(await safeStoreGet($, LEARN_STORE_KEY), config, Date.now());
-      promotedByTool = { ...legacyPromoted };
-    }
+    legacyPromoted = selectPromotedRules(await safeStoreGet($, LEARN_STORE_KEY), config);
+    promotedByTool = selectSessionPromotions(walIndex, config, legacyPromoted);
   }
-  return { mode: config.mode, config, promotedByTool, legacyPromoted, failureEntries, walIndex, walCorrupt: !verified.ok, walPath, contextCardPointers };
+  return { mode: config.mode, config, promotedByTool, legacyPromoted, failureEntries, walIndex, walCorrupt: !verified.ok, walPath, walKey, contextCardPointers };
 }
 
 async function safeStoreRead($, key) {
   try { return { ok: true, value: await $.store.get(key) }; } catch { return { ok: false, value: undefined }; }
 }
 
-// All registrations share the store mirror, even when their file paths differ.
+// Registrations in this runtime can target the same WAL.
 let walWrites = Promise.resolve();
 
 function appendWalAndProject($, snap, payloads) {
   if (!snap || snap.walCorrupt || snap.mode === "off" || !payloads.length) return;
-  const write = walWrites.then(() => withWalWriter($, () => commitWalAppend($, snap, payloads)));
+  const write = walWrites.then(() => withWalWriter($, snap.walKey, ownsClaim => commitWalAppend($, snap, payloads, ownsClaim)));
   walWrites = write.catch(() => {});
   return write;
 }
 
-// Separate runtimes cannot share the promise queue. Publish a unique claim
-// before listing writers, and hold it through both writes. Under contention
-// writers can abstain, but none may erase a peer's claim or steal a stale one.
-async function withWalWriter($, commit) {
-  const prefix = WAL_STORE_KEY + "-writer-";
+// Separate runtimes publish unique, non-renewable leases before listing peers.
+// A crashed writer or failed delete can only block learning for one lease.
+const WAL_WRITER_LEASE_MS = 60_000;
+
+async function releaseWalClaim($, key) {
+  try { await $.store.delete(key); } catch { /* An expired claim cannot block later writers. */ }
+}
+
+async function withWalWriter($, walKey, commit) {
+  const prefix = walKey + "-writer-";
   const claim = prefix + createSessionToken();
-  if (!await safeStoreSet($, claim, true)) return;
+  const expiresAt = Date.now() + WAL_WRITER_LEASE_MS;
+  if (!await safeStoreSet($, claim, expiresAt)) return;
   try {
     const keys = await $.store.keys();
-    if (!Array.isArray(keys) || !keys.includes(claim) || keys.some(k => k !== claim && k.startsWith(prefix))) return;
-    return await commit();
+    if (!Array.isArray(keys) || !keys.includes(claim)) return;
+    for (const key of keys) {
+      if (key === claim || !key.startsWith(prefix)) continue;
+      const peer = await safeStoreGet($, key);
+      // Unknown or unreadable claims may still be active. Only reap known expiries.
+      if (!Number.isSafeInteger(peer) || peer <= 0 || peer > Date.now()) return;
+      await releaseWalClaim($, key);
+    }
+    const ownsClaim = async () => (await safeStoreGet($, claim)) === expiresAt && Date.now() < expiresAt;
+    return await commit(ownsClaim);
   } finally {
-    await $.store.delete(claim);
+    await releaseWalClaim($, claim);
   }
 }
 
-async function commitWalAppend($, snap, payloads) {
-  // Re-read inside the queue. A valid fork or rollback must never replace this
-  // session's history, and only a verified extension can advance its cursor.
+async function commitWalAppend($, snap, payloads, ownsClaim) {
+  // Only a verified extension of this session history may advance the cursor.
   const stat = snap.walPath ? await $.fs.stat(snap.walPath) : undefined;
   if (stat && stat.kind !== "file") return;
   const raw = stat ? await $.fs.read(snap.walPath) : undefined;
   if (stat && typeof raw !== "string") return;
-  const current = verifyWalSnapshot(raw, await safeStoreRead($, WAL_STORE_KEY));
+  const current = verifyWalSnapshot(raw, await safeStoreRead($, snap.walKey));
   const { cursor: seen, headHash: expected } = snap.walIndex;
   if (!current.ok || (seen && current.entries[seen - 1]?.entryHash !== expected)) return;
   let { headHash, cursor } = current;
@@ -1339,13 +1367,15 @@ async function commitWalAppend($, snap, payloads) {
   const lines = current.entries.concat(entries).map((entry) => JSON.stringify(entry));
   const serialized = lines.join("\n") + "\n";
   // Once a file exists it wins on reload. Never advance its mirror past a failed write.
+  if (snap.walPath && !await ownsClaim()) return;
   const wroteFile = snap.walPath && await safeWrite($, snap.walPath, serialized);
   if (!wroteFile && stat) return;
-  const wroteStore = await safeStoreSet($, WAL_STORE_KEY, serialized);
+  if (!await ownsClaim()) return;
+  const wroteStore = await safeStoreSet($, snap.walKey, serialized);
   if (!wroteFile && !wroteStore) return;
   projectWal(current.entries.slice(seen).concat(entries), snap.walIndex);
   if (snap.mode === "auto") {
-    snap.promotedByTool = { ...(snap.legacyPromoted ?? {}), ...selectPromotedFromWalIndex(snap.walIndex, snap.config, Date.now()) };
+    snap.promotedByTool = selectSessionPromotions(snap.walIndex, snap.config, snap.legacyPromoted);
   }
   return true;
 }
@@ -1446,11 +1476,15 @@ export function register(on) {
           description = `${description}\n\n${learnedHint}`;
         }
       }
-      if (snap.mode === "auto" && !snap.walCorrupt && !description.includes(COUPLED_PTR_PREFIX)) {
+      let ptrHint = "";
+      if (snap.mode === "auto" && !snap.walCorrupt) {
         const ptrs = rankCoupledPointers(snap.walIndex, tool, { sessionId: sessionToken, ttlDays: snap.config.ttlDays }).filter((p) => !p.demoted).map((p) => p.pointer);
-        const ptrHint = formatCoupledPointersHint(ptrs, MAX_PTR_BYTES);
-        if (ptrHint) description = `${description}\n\n${ptrHint}`;
+        ptrHint = formatCoupledPointersHint(ptrs, MAX_PTR_BYTES);
       }
+      const paragraph = ptrHint ? `\n\n${ptrHint}` : "";
+      description = DESCRIPTION_PTR_HINT.test(description)
+        ? description.replace(DESCRIPTION_PTR_HINT, paragraph)
+        : description + paragraph;
 
       if (defer) return { ...base, description, isDeferred: true };
       return description === base.description ? base : { ...base, description };
@@ -1522,7 +1556,7 @@ export function register(on) {
               }).catch(() => {});
               await storeChain;
               const cutoff = Date.now() - snap.config.ttlDays * MS_PER_DAY;
-              const bundleRecs = getCoupledBundle(snap.walIndex, stem).filter((r) => r.lastSeen >= cutoff);
+              const bundleRecs = getCoupledBundle(snap.walIndex, stem, cutoff);
               if (bundleRecs.length >= 2 && !isSuppressedInSession(snap.walIndex, sid, bundleRecs.map((r) => r.stem))) {
                 const ptr = formatCoupledPointer(event?.tool, bundleRecs);
                 const field = typeof answered.result === "string" ? "result" : typeof answered.text === "string" ? "text" : typeof answered.deny === "string" ? "deny" : "";
