@@ -28,14 +28,14 @@ const trimPath = (p) => { const s = String(p ?? "").replace(/\\/g, "/"); return 
 const joinPath = (base, ...parts) => parts.reduce((acc, part) => (acc.endsWith("/") ? acc + part : `${acc}/${part}`), base);
 const parentOf = (p) => { const m = p.match(/^([A-Za-z]:\/|\/)(.*)$/); if (!m || !m[2]) return ""; const i = m[2].lastIndexOf("/"); return i < 0 ? m[1] : m[1] + m[2].slice(0, i); };
 const basenameOf = (raw) => { const s = String(raw ?? "").trim().replace(/\\/g, "/").replace(/\/+$/, ""); if (!s || s === "/" || /^[A-Za-z]:$/.test(s)) return ""; const b = s.slice(s.lastIndexOf("/") + 1); return !b || b === "." || b === ".." || /[*?[\]]/.test(b) ? "" : b.toLowerCase(); };
-const textMentionsBase = (text, base) => Boolean(base && new RegExp(`(?:^|[\\\\/\\s"'=:,])${escapeRe(base)}(?:$|[\\\\/\\s"'=:,])`, "i").test(text));
+const textMentionsBase = (text, base) => Boolean(base && new RegExp(`(?:^|[\\\\/\\s"'=:,*])${escapeRe(base)}(?:$|[\\\\/\\s"'=:,*])`, "i").test(text));
 const withSlash = (p) => (p.endsWith("/") ? p : `${p}/`), treesOverlap = (a, b) => Boolean(a && b && (a === b || a.startsWith(withSlash(b)) || b.startsWith(withSlash(a))));
 const isProtectedSeg = (s) => s === ".claude" || s === ".git" || s === ".ssh" || s === ".aws" || s === ".gnupg" || s === "hooks" || /^(?:managed-)?settings(?:\..+)?$/.test(s) || s === ".env" || s.startsWith(".env.") || /\.(?:pem|key|p12|pfx)$/.test(s) || s === "id_rsa" || s === "id_ed25519" || /^credentials?(?:\..+)?$/.test(s);
 const isProtectedSelf = (p) => { const low = trimPath(p).toLowerCase(); return !low || low === "/" || /^[a-z]:\/$/.test(low) || low.split("/").filter(Boolean).some(isProtectedSeg); };
 const isProtectedAncestor = (p, realCwd) => { const low = trimPath(p).toLowerCase(), cwdLow = trimPath(realCwd).toLowerCase(), base = cwdLow === "/" ? "" : cwdLow; return !low || low === "/" || /^[a-z]:\/$/.test(low) || [`${base}/.claude`, `${base}/.git`, `${base}/.git/hooks`].some((t) => low === t || t.startsWith(low + "/")); };
 const getEventArgs = (e) => { if (!isPlainObj(e)) return null; const hasA = e.args !== undefined, hasI = e.input !== undefined; if (hasA && hasI && e.args !== e.input) return null; const cand = hasA ? e.args : hasI ? e.input : null; return isPlainObj(cand) ? cand : null; };
-const isSafeGlob = (s) => typeof s === "string" && !hasEdgeWs(s) && /^[A-Za-z0-9._/*-]+$/.test(s) && !UNSAFE_PATH_RE.test(s) && !/(?:^|\/)\.|(?:\.(?:claude|git|ssh|aws|gnupg|env))|(?:[*./]|^)(?:pem|key|p12|pfx)(?:$|\/)|settings|hooks|credentials?|id_(?:rsa|ed25519)/i.test(s);
-const normalizeCmdVerbs = (cmd) => { let s = cmd; for (let i = 0; i < 4; i++) { const n = s.replace(/(^|[;&|(\r\n]\s*|-(?:c|command)\s+["']?)(?:(?:(?:[^\s;&|()"']*[\\/])?(?:sudo|env|command|nohup|time)(?:\s+(?:--|-[A-Za-z0-9_-]+(?:\s+[^\s;&|()"'-][^\s;&|()"']*)?))*\s+)|[A-Za-z_][A-Za-z0-9_]*=[^\s;&|()]*\s+)*["']?(?:[^\s;&|()"']*[\\/])([A-Za-z0-9._-]+?)(?:\.(?:exe|cmd|bat|ps1|sh))?["']?(?=$|[\s;&|)"'])/gi, "$1$2"); if (n === s) break; s = n; } return s; };
+const isSafeGlob = (s) => typeof s === "string" && !hasEdgeWs(s) && /^[A-Za-z0-9._/*-]+$/.test(s) && !UNSAFE_PATH_RE.test(s) && !/(?:^|\/)\.|(?:[*./]|^)(?:claude|git|ssh|aws|gnupg|env|pem|key|p12|pfx)(?:$|[/*])|settings|hooks|credentials?|id_(?:rsa|ed25519)/i.test(s);
+const normalizeCmdVerbs = (cmd) => { let s = cmd; for (let i = 0; i < 4; i++) { const n = s.replace(/(^|[;&|(\r\n]\s*|-(?:[a-z]*c|command)\s+["']?)(?:(?:(?:[^\s;&|()"']*[\\/])?(?:sudo|env|command|nohup|time)(?:\s+(?:--|-[A-Za-z0-9_=-]+(?:\s+[^\s;&|()"'-][^\s;&|()"']*)?))*\s+)|[A-Za-z_][A-Za-z0-9_]*=[^\s;&|()]*\s+)*["']?(?:[^\s;&|()"']*[\\/])?([A-Za-z0-9._-]+?)(?:\.(?:exe|cmd|bat|ps1|sh))?["']?(?=$|[\s;&|)"'])/gi, "$1$2"); if (n === s) break; s = n; } return s; };
 
 async function statReal($, p) {
   try {
@@ -169,7 +169,7 @@ export async function evaluateAskGuard($, tool, args, scope, rawCwd = "") {
     if (tool === "Glob" && (args.glob !== undefined || !isSafeGlob(pat))) return ask(askControl);
     if (tool === "Grep" && args.glob !== undefined && !isSafeGlob(args.glob)) return ask(askControl);
     let baseRoot = realCwd;
-    if (args.path !== undefined) { if (typeof args.path !== "string" || !args.path.trim()) return ask(askControl); const r = await resolveCheckedPath($, args.path, realCwd), okKind = tool === "Grep" ? (r.kind === "dir" || r.kind === "file") : r.kind === "dir"; if (!r.path || !r.exists || !okKind || r.hitProtected) return ask(askControl); baseRoot = r.path; }
+    if (args.path !== undefined) { if (typeof args.path !== "string" || !args.path.trim()) return ask(askControl); const r = await resolveCheckedPath($, args.path, realCwd), okKind = tool === "Grep" ? (r.kind === "dir" || r.kind === "file") : r.kind === "dir"; if (!r.path || !r.exists || !okKind || r.hitProtected || (r.path !== realCwd && r.hitAncestor)) return ask(askControl); baseRoot = r.path; }
     if (tool === "Glob") { const sub = staticGlobSubdir(pat); if (sub) { const sr = await resolveCheckedPath($, joinPath(baseRoot, sub), realCwd); if (!sr.path || !sr.exists || sr.kind !== "dir" || sr.hitProtected) return ask(askControl); baseRoot = sr.path; } }
     const rootKey = canonKey(baseRoot), rootBase = basenameOf(baseRoot), searchText = `${pat} ${args.glob ?? ""}`;
     return active.some((d) => !d.pathKey || treesOverlap(rootKey, d.pathKey) || (d.base && (rootBase === d.base || textMentionsBase(searchText, d.base)))) ? ask(askDenied) : null;
@@ -190,7 +190,7 @@ async function recordDenial($, scope, tool, args, rawCwd) {
     if (!root) scope.overflowed = true; else rememberDenial(scope, { pathKey: canonKey(root), base: "", blockRead: true });
     return;
   }
-  if ((tool === "Bash" || tool === "PowerShell") && typeof a.command === "string" && /[$`~{}]/.test(a.command)) scope.overflowed = true;
+  if ((tool === "Bash" || tool === "PowerShell") && typeof a.command === "string" && (/[$`~{}]/.test(a.command) || CHAIN_OR_WRAP_RE.test(a.command))) scope.overflowed = true;
   const targets = extractDenialTargets(tool, a), cats = classifyNeverAutoAllowAll(tool, a); let recorded = 0;
   for (const cand of targets) {
     if (/[$`~{}]/.test(cand)) { scope.overflowed = true; continue; }
