@@ -50,7 +50,8 @@ const LEARNABLE_SET = new Set(LEARNABLE_TOOLS);
 const LEARN_STORE_KEY = "learned-hook-rules";
 export const WAL_GENESIS_HASH = "0".repeat(64);
 const WAL_KINDS = new Set(["deny", "rerouted_ok", "redenied", "gate_changed"]);
-const GATE_MARKER_RE = /\b(?:PreToolUse|PostToolUse|Stop|SubagentStop|SubagentHandback)(?::[A-Za-z0-9_.*-]+)?\s+hook\s+(?:error|blocked|denied|rejected)\b|\bpermissionDecision\s*[:=]\s*["']?deny["']?|\bHOOK_GATE_DENY\b|\[gate:[A-Za-z0-9._-]+\]/i;
+// Only a leading, single-line header counts. Diagnostics may quote a gate anywhere else.
+const GATE_MARKER_RE = /^[ \t]*(?:Error:[ \t]*)?(?:(?:PreToolUse|PostToolUse|Stop|SubagentStop|SubagentHandback)(?::[A-Za-z0-9_.*-]+)?[ \t]+hook[ \t]+(?:error|blocked|denied|rejected)|permissionDecision[ \t]*[:=][ \t]*(?:deny|"deny"|'deny')|HOOK_GATE_DENY|\[gate:[A-Za-z0-9._-]+\])(?=$|[\s:;,])/i;
 const LEARN_CONFIG_REL = ".claude/hook-guidance.json";
 const FAILURE_CONFIG_REL = ".claude/failure-guidance.json";
 const FAILURE_CANDIDATES_KEY = "failure-guidance-candidates";
@@ -499,15 +500,8 @@ export function parseAndVerifyWal(raw) {
   const entries = [];
   for (let i = 0; i < items.length; i++) {
     const e = items[i];
-    if (
-      !isPlainObj(e) || e.v !== 2 || !WAL_KINDS.has(e.kind) || e.seq !== i + 1 || !Number.isFinite(e.ts) ||
-      typeof e.sessionId !== "string" || typeof e.tool !== "string" || typeof e.stem !== "string" ||
-      typeof e.rule !== "string" || typeof e.gateSha256 !== "string" || typeof e.cardSha256 !== "string" ||
-      e.prevHash !== prev || typeof e.entryHash !== "string"
-    ) {
-      return { ok: false, error: "invalid_wal_entry", line: i + 1, entries: [] };
-    }
-    if (computeWalEntryHash(e) !== e.entryHash) return { ok: false, error: "broken_hash_chain", line: i + 1, entries: [] };
+    const error = walEntryError(i, prev, e);
+    if (error) return { ok: false, error, line: i + 1, entries: [] };
     prev = e.entryHash; entries.push(e);
   }
   return { ok: true, entries, headHash: prev, cursor: entries.length };
@@ -517,19 +511,31 @@ export function createWalIndex() {
   return { cursor: 0, headHash: WAL_GENESIS_HASH, rules: new Map(), activeBySessionTool: new Map(), resolvedBySession: new Map(), edges: new Map() };
 }
 
-function extendsWal(cursor, headHash, e) {
-  return e && e.seq === cursor + 1 && e.prevHash === headHash;
+function walEntryError(cursor, headHash, e) {
+  if (
+    !isPlainObj(e) || e.v !== 2 || !WAL_KINDS.has(e.kind) || e.seq !== cursor + 1 || !Number.isFinite(e.ts) ||
+    typeof e.sessionId !== "string" || typeof e.tool !== "string" || typeof e.stem !== "string" ||
+    typeof e.rule !== "string" || typeof e.gateSha256 !== "string" || typeof e.cardSha256 !== "string" ||
+    e.prevHash !== headHash || typeof e.entryHash !== "string"
+  ) return "invalid_wal_entry";
+  return computeWalEntryHash(e) === e.entryHash ? null : "broken_hash_chain";
 }
 
 export function applyWalEntry(index, e) {
-  if (!index || !extendsWal(index.cursor, index.headHash, e)) return index;
+  if (!index || walEntryError(index.cursor, index.headHash, e)) return index;
+  return foldWalEntry(index, e);
+}
+
+function foldWalEntry(index, e) {
   index.cursor = e.seq; index.headHash = e.entryHash;
   const stKey = `${e.sessionId}::${e.tool}`;
   if (e.kind === "deny" || e.kind === "redenied") {
     if (!e.stem || !e.tool) return index;
     let rec = index.rules.get(e.stem);
-    if (!rec) {
-      rec = { stem: e.stem, tool: e.tool, rule: e.rule, count: 0, sessions: [], firstSeen: e.ts, lastSeen: e.ts, reroutedOk: 0, redenied: 0, gateSha256: e.gateSha256, cardSha256: e.cardSha256, invalidated: false };
+    if (!rec || rec.invalidated) {
+      // Keep the gate hash from gate_changed, but start its evidence with this denial.
+      const gateSha256 = e.gateSha256 || rec?.gateSha256 || "";
+      rec = { stem: e.stem, tool: e.tool, rule: e.rule, count: 0, sessions: [], firstSeen: e.ts, lastSeen: e.ts, reroutedOk: 0, redenied: 0, gateSha256, cardSha256: e.cardSha256, invalidated: false };
       index.rules.set(e.stem, rec);
     }
     rec.count += 1;
@@ -566,11 +572,11 @@ export function projectWal(entries, existingIndex = null) {
   let { cursor, headHash } = index;
   for (const e of entries) {
     if (e && e.seq <= index.cursor) continue;
-    if (!extendsWal(cursor, headHash, e)) return index;
+    if (walEntryError(cursor, headHash, e)) return index;
     cursor = e.seq;
     headHash = e.entryHash;
   }
-  for (const e of entries) applyWalEntry(index, e);
+  for (const e of entries) if (e.seq > index.cursor) foldWalEntry(index, e);
   return index;
 }
 
