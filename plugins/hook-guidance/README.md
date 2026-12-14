@@ -12,11 +12,15 @@ This Claude Code plugin adds mechanical guidance to built-in tool descriptions, 
 
 ## Adaptive learning
 
-The plugin extracts short rules from recurring policy denials, preferring explicit `HINT:` lines. It sanitizes common path and secret patterns, limits rules to 160 characters and stores up to 64 entries in `$.store`, tracking up to eight sessions per entry. Keep sensitive data out of denial messages.
+The plugin extracts short rules from recurring policy denials, preferring explicit `HINT:` lines. It sanitizes common path and secret patterns and limits rules to 160 characters. The plugin records observations in a write-ahead log at `.claude/hook-guidance-wal.jsonl` and mirrors the log in `$.store`. If it cannot create the file, it can use `$.store` alone. Keep sensitive data out of denial messages.
 
-- `auto` records denials and promotes qualifying rules into tool descriptions. The snapshot stays fixed for the session, so new observations affect later sessions.
+- `auto` records denials and promotes qualifying rules immediately. The next `tool.describe` call for that tool can include the new rule in the same session. Changing a tool description can invalidate the prompt cache.
 - `observe` records denials without adding learned rules.
 - `off` disables learning and learned hints while preserving stored rules and static guidance.
+
+### If learning stops after a crash
+
+A writer keeps its claim while updating both the log and its mirror. An active claim has value `0` and never expires. If the writer dies mid-write, new observations can be skipped. Before removing a stale claim, stop all plugin sessions for that workspace and back up the log and mirror. Confirm the owner has exited and identify the exact workspace key before clearing only its abandoned `-writer-` entry in the plugin store. Keep both history copies intact. A completed writer whose claim could not be removed becomes eligible for automatic cleanup after 60 seconds if the retirement timestamp was saved.
 
 ### Optional `.claude/hook-guidance.json`
 
@@ -48,7 +52,7 @@ Once a write succeeds, the log keeps the newest observations that fit within 128
 
 After the first trim, the first retained row records the preceding hash. Sequence numbers stay absolute. Verification covers the retained rows and checks the shared head against the mirror when available. This cannot authenticate discarded history or detect replacement of both copies by someone who can rewrite them.
 
-Promotions use only the retained observations. Compaction disables fallback to the legacy store so an old rule cannot reappear after its invalidation record expires. If another writer has advanced past your entire session history, start a fresh session to reload the log. Older versions of the plugin cannot read a compacted log.
+Promotions use only the retained observations. Compaction disables fallback to the legacy store so an old rule cannot reappear after its invalidation record expires. If another writer advances beyond your session’s retained history, learning pauses and the next prompt displays a warning. Start a fresh session to reload the log. Skipped observations are not replayed. Older versions of the plugin cannot read a compacted log.
 
 ## Command failure guidance & intake
 

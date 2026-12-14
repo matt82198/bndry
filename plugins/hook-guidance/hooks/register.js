@@ -22,6 +22,19 @@ export const EVIDENCE_INVARIANT = {
   text: "Before reporting a state, check fresh main-thread evidence for that exact subject.",
 };
 
+const STALE_SESSION_NOTICE = {
+  name: "hook-guidance-stale-session",
+  text: "Hook guidance learning paused because this session predates the retained log. Start a new session to resume learning.",
+};
+
+function withSessionNotice(base, snap) {
+  if (!Array.isArray(base?.blocks)) return base;
+  const blocks = base.blocks.filter(block => block.name !== STALE_SESSION_NOTICE.name);
+  if (snap?.walStale) blocks.push(STALE_SESSION_NOTICE);
+  else if (blocks.length === base.blocks.length) return base;
+  return { ...base, blocks };
+}
+
 export const DEFAULT_LEARNING_CONFIG = Object.freeze({
   mode: "auto",
   minCount: 3,
@@ -1117,6 +1130,17 @@ async function safeStat($, target) {
   }
 }
 
+// Only a confirmed missing WAL may be initialized from the mirror or genesis.
+async function statWal($, path) {
+  if (!path) return undefined;
+  try {
+    return await $.fs.stat(path);
+  } catch (error) {
+    if (error?.code === "ENOENT") return undefined;
+    throw error;
+  }
+}
+
 async function safeRead($, target) {
   try {
     const content = await $.fs.read(target);
@@ -1214,7 +1238,7 @@ async function loadLearningSnapshot($) {
   const [parsedFile, parsedFailures, walStat] = await Promise.all([
     readJsonFileIfSmall($, LEARN_CONFIG_REL, cwd, 0),
     readJsonFileIfSmall($, FAILURE_CONFIG_REL, cwd, 65536),
-    walPath ? $.fs.stat(walPath) : undefined,
+    statWal($, walPath),
   ]);
   const walFileRaw = walStat?.kind === "file" ? await safeRead($, walPath) : undefined;
   const config = normalizeLearningConfig(parsedFile, envMode);
@@ -1285,6 +1309,7 @@ async function waitForWalTurn($, prefix, claim) {
 }
 
 export async function withWalWriter($, snap, payloads) {
+  if (snap.walStale) return;
   const prefix = snap.walKey + "-writer-";
   const claim = prefix + createSessionToken();
   if (!await safeStoreSet($, claim, WAL_WRITER_ACTIVE)) return;
@@ -1301,11 +1326,16 @@ export async function withWalWriter($, snap, payloads) {
 
 function boundedWal(entries) {
   let start = entries.length;
-  let bytes = 96; // Reserve room for the checkpoint and enclosing quotes.
+  const escapedBytes = text => utf8ByteLength(JSON.stringify(text)) - 2;
+  let bytes = 2; // One pair of quotes encloses the entire stored string.
   while (start && entries.length - start < MAX_WAL_ENTRIES) {
-    const line = JSON.stringify(entries[start - 1]) + "\n";
-    bytes += utf8ByteLength(JSON.stringify(line)) - 2;
-    if (bytes > MAX_WAL_BYTES) break;
+    const entry = entries[start - 1];
+    bytes += escapedBytes(JSON.stringify(entry) + "\n");
+    const checkpointBytes = escapedBytes(`,"checkpoint":"${entry.prevHash}"`);
+    const extra = start > 1 && !entry.checkpoint ? checkpointBytes : 0;
+    if (bytes + extra > MAX_WAL_BYTES) break;
+    // When joining a mirror to a newer suffix, its checkpoint becomes interior.
+    if (entry.checkpoint) bytes -= checkpointBytes;
     start--;
   }
   const retained = entries.slice(start);
@@ -1315,13 +1345,22 @@ function boundedWal(entries) {
 
 async function commitWalAppend($, snap, payloads, ownsClaim) {
   // Only a verified extension of this session history may advance the cursor.
-  const stat = snap.walPath ? await $.fs.stat(snap.walPath) : undefined;
+  const stat = await statWal($, snap.walPath);
   if (stat && stat.kind !== "file") return;
   const raw = stat ? await $.fs.read(snap.walPath) : undefined;
   if (stat && typeof raw !== "string") return;
   const current = verifyWalSnapshot(raw, await safeStoreRead($, snap.walKey));
-  if (!current.ok || !containsWalHead(current.entries, snap.walIndex) ||
-      !Number.isSafeInteger(current.cursor + payloads.length)) return;
+  if (!current.ok) return;
+  if (!containsWalHead(current.entries, snap.walIndex)) {
+    // Even a valid checkpoint cannot prove continuity past the retained window.
+    if (current.entries[0]?.seq > snap.walIndex.cursor + 1) {
+      snap.walStale = true;
+      snap.mode = "off";
+      snap.promotedByTool = {};
+    }
+    return;
+  }
+  if (!Number.isSafeInteger(current.cursor + payloads.length)) return;
   let { headHash, cursor } = current;
   const entries = payloads.map((payload) => {
     const entry = createWalEntry(headHash, ++cursor, payload);
@@ -1452,7 +1491,7 @@ export function register(on) {
   }
 
   on("prompt.context", async ($, event, next) => {
-    const base = await next(event);
+    const base = withSessionNotice(await next(event), learnState.activeSnapshot);
     if (!Array.isArray(base?.blocks)) return base;
     if (
       base.blocks.some(
