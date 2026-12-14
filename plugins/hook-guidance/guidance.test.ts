@@ -1509,6 +1509,169 @@ test("snapshot rejection blocks WAL writes and promotion until a successful sess
   expect(await description()).toContain("Run lint before commit.");
 });
 
+function fullWal() {
+  let prev = hookGuidance.WAL_GENESIS_HASH;
+  return Array.from({ length: 128 }, (_, i) => {
+    const e = hookGuidance.createWalEntry(prev, i + 1, {
+      ts: Date.now(), kind: "deny", sessionId: "prior", tool: "Read", stem: "read::x", rule: "Read first.",
+    });
+    prev = e.entryHash;
+    return JSON.stringify(e) + "\n";
+  }).join("");
+}
+
+test("an evicted session head pauses learning and signals how to recover without retrying", async ($, on) => {
+  const { io, start, deny, claims } = walPersistenceHarness($, on);
+  on("prompt.context", (_, event) => ({ blocks: event.blocks }));
+  const blocks = async (base = [EVIDENCE_INVARIANT]) => (await $.prompt.context({ blocks: base })).blocks;
+  const entries = hookGuidance.parseAndVerifyWal(fullWal()).entries;
+  const describeRead = async () => (await ($.tool as any).describe({ tool: "Read", description: "Core Read", provider: core })).description;
+  io.config = JSON.stringify({ learning: { minCount: 1, minSessions: 1 } });
+  io.file = io.mirror = JSON.stringify(entries[0]) + "\n";
+  await start();
+  expect(await describeRead()).toContain("Learned hook rules: Read first.");
+  // The peer advances 129 times. Its checkpoint now authenticates row 2, not row 1.
+  for (const seq of [129, 130]) entries.push(hookGuidance.createWalEntry(entries[seq - 2].entryHash, seq, entries[0]));
+  const retained = entries.slice(2);
+  retained[0] = { ...retained[0], checkpoint: retained[0].prevHash };
+  const newer = retained.map((e: any) => JSON.stringify(e)).join("\n") + "\n";
+  io.file = io.mirror = newer;
+  await deny("expired");
+  const warned = await blocks();
+  expect(await describeRead()).not.toContain("Learned hook rules:");
+  expect(warned.map(b => b.name)).toEqual(["claim-binding", "hook-guidance-stale-session"]);
+  expect(warned[1].text).toContain("Start a new session");
+  expect(await blocks(warned)).toEqual(warned);
+  await deny("still expired");
+  expect([io.file === newer, io.mirror === newer, claims.size]).toEqual([true, true, 0]);
+  await start();
+  expect(await blocks(warned)).toEqual([EVIDENCE_INVARIANT]);
+  expect(await blocks()).toEqual([EVIDENCE_INVARIANT]);
+  expect(await describeRead()).toContain("Learned hook rules: Read first.");
+  await deny("fresh");
+  expect(hookGuidance.parseAndVerifyWal(io.file).cursor).toBe(131);
+});
+
+test("WAL compaction retains the mirrored head through an interrupted update and rejects forks and rollback", async ($, on) => {
+  const { io, start, deny, description } = walPersistenceHarness($, on);
+  io.file = io.mirror = fullWal();
+  const old = io.file;
+  io.failStore = true;
+  await start();
+  await deny("first");
+  const saved = hookGuidance.parseAndVerifyWal(io.file);
+  expect([saved.ok, saved.cursor, saved.entries.length, io.mirror === old]).toEqual([true, 129, 128, true]);
+  expect(hookGuidance.parseAndVerifyWal(saved.entries.slice(1)).ok).toBe(false);
+  const live = hookGuidance.projectWal(hookGuidance.parseAndVerifyWal(old).entries);
+  hookGuidance.projectWal(saved.entries, live);
+  expect([live.cursor, live.rules.get("read::x").count]).toEqual([129, 127]);
+  const stale = hookGuidance.projectWal(hookGuidance.parseAndVerifyWal(old).entries);
+  hookGuidance.projectWal([{ ...saved.entries[0], rule: "tampered" }, ...saved.entries.slice(1)], stale);
+  expect([stale.cursor, stale.rules.get("read::x").count]).toEqual([128, 128]);
+  expect(hookGuidance.parseAndVerifyWal([{ ...saved.entries[0], rule: "Changed." }, ...saved.entries.slice(1)]).ok).toBe(false);
+  // A mirror lagging a full window must catch up before we evict its hash.
+  io.mirror = old.split("\n")[0] + "\n";
+  const checkpointed = io.file;
+  await start();
+  await deny("mirror-unavailable");
+  expect(io.file === checkpointed).toBe(true);
+  io.failStore = false;
+  await start();
+  await deny("second");
+  const committed = io.file;
+  expect([hookGuidance.parseAndVerifyWal(committed).cursor, io.mirror === committed]).toEqual([130, true]);
+  const last = hookGuidance.parseAndVerifyWal(committed).entries.pop();
+  const next = hookGuidance.createWalEntry(last.entryHash, last.seq + 1, last);
+  // A purported checkpoint cannot erase the entire mirror to append one small row.
+  const truncated = JSON.stringify({ ...next, checkpoint: next.prevHash }) + "\n";
+  const fork = hookGuidance.createWalEntry(last.prevHash, last.seq, { ...last, sessionId: "other" });
+  for (const raw of [old, truncated, committed.replace(JSON.stringify(last), JSON.stringify(fork))]) {
+    io.file = raw;
+    await start();
+    await deny("blocked");
+    expect([io.file === raw, io.mirror === committed, (await description()).includes("Learned hook rules:")]).toEqual([true, true, false]);
+  }
+});
+
+test("WAL byte limit counts an existing or replacement checkpoint exactly once", async () => {
+  const rows = hookGuidance.parseAndVerifyWal(fullWal()).entries.slice(1, 65);
+  const suffix = (skip: number) => {
+    const [first, ...tail] = rows.slice(skip);
+    return [{ ...first, checkpoint: first.prevHash }, ...tail].map(e => JSON.stringify(e) + "\n").join("");
+  };
+  const prefix = suffix(0);
+  const previous = rows.at(-1);
+  const append = (sessionId: string) => hookGuidance.createWalEntry(previous.entryHash, 66, { ...previous, sessionId });
+  const bytes = (raw: string) => JSON.stringify(raw).length; // ASCII fixture, including escaped JSONL.
+  const base = bytes(prefix + JSON.stringify(append("")) + "\n");
+  const limit = 56 * 1024;
+  const oneEviction = bytes(prefix) - bytes(suffix(1));
+  const walKey = "wal";
+  const data = new Map<string, any>();
+  const store = {
+    set: async (k: string, v: any) => { data.set(k, v); },
+    get: async (k: string) => data.get(k),
+    delete: async (k: string) => data.delete(k),
+    keys: async () => [...data.keys()],
+  };
+  let file = prefix;
+  const fs = {
+    stat: async () => ({ kind: "file" }), read: async () => file,
+    write: async (_: string, value: string) => { file = value; },
+  };
+  const write = (event: any) => hookGuidance.withWalWriter({ fs, store },
+    { walKey, walPath: "wal.jsonl", walIndex: hookGuidance.createWalIndex() }, [event]);
+  for (const [size, skip] of [[57300, 0], [limit, 0], [limit + 1, 1], [limit + oneEviction, 1], [limit + oneEviction + 1, 2]]) {
+    file = prefix;
+    data.set(walKey, prefix);
+    const event = append("x".repeat(size - base));
+    await write(event);
+    const saved = hookGuidance.parseAndVerifyWal(file);
+    expect([size, saved.ok, saved.cursor, saved.entries.length, file === data.get(walKey)]).toEqual([size, true, 66, 65 - skip, true]);
+    expect(file === suffix(skip) + JSON.stringify(event) + "\n").toBe(true);
+  }
+
+  // A newer file cannot discard the first mirrored row when all 65 still fit.
+  data.set(walKey, prefix);
+  const trimmed = suffix(1) + JSON.stringify(append("x".repeat(57300 - base))) + "\n";
+  file = trimmed;
+  await write(previous);
+  expect([file === trimmed, data.get(walKey) === prefix]).toEqual([true, true]);
+
+  // Even a file starting immediately after the mirror must keep its head if it fits.
+  const lastRow = suffix(63);
+  data.set(walKey, lastRow);
+  const next = append("x".repeat(limit - bytes(lastRow + JSON.stringify(append("")) + "\n")));
+  const alone = JSON.stringify({ ...next, checkpoint: next.prevHash }) + "\n";
+  file = alone;
+  await write(previous);
+  expect([file === alone, data.get(walKey) === lastRow]).toEqual([true, true]);
+});
+
+test("store-only WAL keeps learning under a byte limit and projects only retained rows", async () => {
+  const walKey = "hook-guidance-wal-store-only";
+  const data = new Map<string, any>([[walKey, fullWal()]]);
+  const store = {
+    set: async (k: string, v: any) => {
+      if (JSON.stringify(v).length > 65536) throw Error("full");
+      data.set(k, v);
+    },
+    get: async (k: string) => data.get(k),
+    delete: async (k: string) => data.delete(k),
+    keys: async () => [...data.keys()],
+  };
+  const snap = { walKey, walIndex: hookGuidance.createWalIndex() };
+  const event = { kind: "deny", tool: "Bash", stem: "bash::lint", sessionId: "x".repeat(1000), rule: "Run lint." };
+  for (const count of [32, 1]) {
+    await hookGuidance.withWalWriter({ store }, snap, Array(count).fill(event));
+    const saved = hookGuidance.parseAndVerifyWal(data.get(walKey));
+    expect([saved.ok, saved.cursor, snap.walIndex.cursor]).toEqual([true, count === 32 ? 160 : 161, saved.cursor]);
+    const replay = hookGuidance.projectWal(saved.entries);
+    expect(replay.rules.get(event.stem).count).toBe(saved.cursor - 128);
+    expect(snap.walIndex.rules.get("read::x").count).toBe(saved.entries.length - (saved.cursor - 128));
+  }
+});
+
 test("simultaneous runtimes serialize both denials even when both see both claims", async () => {
   const data = new Map<string, any>();
   const walKey = "hook-guidance-wal-store-only";
