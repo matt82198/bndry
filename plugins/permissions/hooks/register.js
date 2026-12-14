@@ -7,13 +7,12 @@ export const DELEGATION_PERMISSIONS_HINT = "Delegation permissions: subagents in
 
 const DESCRIBE_HINTS = { Bash: SHELL_PERMISSIONS_HINT, PowerShell: SHELL_PERMISSIONS_HINT, Edit: FILE_PERMISSIONS_HINT, Write: FILE_PERMISSIONS_HINT, Agent: DELEGATION_PERMISSIONS_HINT, Task: DELEGATION_PERMISSIONS_HINT };
 const DEFERRED_TOOLS = new Set(["Agent", "Task"]), READ_ONLY_TOOLS = new Set(["Read", "Glob", "Grep"]), VALID_KINDS = new Set(["file", "dir", "directory"]);
-const GUARDED_CHECK_TOOLS = ["Bash", "PowerShell", "Edit", "Write", "Read", "Glob", "Grep"];
-const GUARDED_CALL_TOOLS = ["Bash", "PowerShell", "Edit", "Write", "Read", "Glob", "Grep", "Agent", "Task"];
+const GUARDED_TOOLS = ["Bash", "PowerShell", "Edit", "Write", "Read", "Glob", "Grep", "Agent", "Task"];
 const INTERPRETER_BINS = new Set(["python", "python3", "py", "node", "deno", "bun", "npx", "pnpx", "tsx", "ts-node", "ruby", "perl", "php", "lua", "sh", "bash", "zsh", "fish", "cmd", "pwsh", "powershell"]), TEST_RUNNER_BINS = new Set(["pytest", "py.test", "jest", "vitest", "mocha", "ava", "tox", "nox"]);
 const SAFE_GIT_SUBS = new Set(["status", "diff", "log", "show", "rev-parse", "ls-files"]), SAFE_BASH_GIT_SUBS = new Set(["diff", "log", "ls-files"]), SAFE_PKG_BINS = new Set(["npm", "pnpm", "yarn", "cargo", "go"]), SAFE_PKG_SUBS = new Set(["test", "check", "lint", "typecheck"]), SHELL_WRAPPERS = new Set(["sudo", "env", "command", "nohup", "time"]), MAX_DENIED_PATHS = 32;
 const RANK = Object.freeze({ allow: 0, ask: 1, deny: 2 }), PURE_FLAG_RE = /^-[A-Za-z]$|^--[A-Za-z0-9][A-Za-z0-9_-]*$/;
 const DENIAL_RESULT_RE = /\b(?:permission|denied|not allowed|disallowed|blocked by (?:hook|permission|policy)|pretooluse|approval required|auto-allow|sandbox)\b/i;
-const CHAIN_OR_WRAP_RE = /[\r\n;&|`<>]|&&|\|\||\$\(|\beval\b|\b(?:sh|bash|zsh|pwsh|powershell)\s+-(?:c|command|enc|encodedcommand|file)\b/i;
+const CHAIN_OR_WRAP_RE = /[\r\n;&|`<>]|&&|\|\||\$\(|\beval\b|\b(?:(?:sh|bash|zsh)(?:\s+-[A-Za-z-]+)*\s+-[A-Za-z]*c|(?:pwsh|powershell)(?:\s+-[A-Za-z-]+)*\s+-(?:c|command|enc|encodedcommand|file)|cmd(?:\.exe)?(?:\s+\/[A-Za-z]+)*\s+\/c|(?:python[0-9.]*|py)(?:\s+-[A-Za-z0-9-]+)*\s+-c|(?:node|deno|bun)(?:\s+--?[A-Za-z0-9-]+)*\s+-(?:e|p|-eval|-print)|(?:ruby|perl|lua)(?:\s+-[A-Za-z0-9-]+)*\s+-[eE]|php(?:\s+-[A-Za-z0-9-]+)*\s+-r)\b/i;
 const UNSAFE_PATH_RE = /^[\\/~]|^[A-Za-z]:|\/Users\/|\/home\/|\.\./i, SHELL_META_RE = /[\0\r\n*?[\];&|<>()$`{}]/;
 const PROTECTED_COMPONENT_RE = /(?:^|[\\/\s"'=:])(?:\.claude|\.git|\.ssh|\.aws|\.gnupg|(?:managed-)?settings(?:\.[A-Za-z0-9_-]+)*|hooks)(?:$|[\\/\s"'=:/\\])/i;
 const CREDENTIAL_RE = /(?:^|[\\/\s"'])(?:\.env|env\.\*|\.(?:git|ssh|aws|gnupg)(?:[\\/]|$)|managed-settings\.json\b)|\*\.?env|\.(?:pem|key|p12|pfx)\b|\bid_(?:rsa|ed25519)\b|\bcredentials?\b|\.claude(?:[\\/]+\.)*[\\/]+(?:settings[^\\/\s]*\.json|hooks\b)/i;
@@ -151,6 +150,7 @@ export async function evaluateAskGuard($, tool, args, scope, rawCwd = "") {
   if (!isPlainObj(args) || classifyNeverAutoAllowAll(tool, args).length) return ask(askControl);
   const isRead = READ_ONLY_TOOLS.has(tool), active = scope.denied.size ? [...scope.denied.values()].filter((d) => !isRead || d.blockRead) : [], realCwd = await resolveRealDir($, rawCwd);
   if (!realCwd) return ask(askControl);
+  if (tool === "Agent" || tool === "Task") return typeof args.prompt !== "string" || !args.prompt.trim() || isProtectedSelf(realCwd) ? ask(askControl) : active.length ? ask(askDenied) : null;
   if (tool === "Edit" || tool === "Write" || tool === "Read") {
     if (args.file_path !== undefined && args.path !== undefined && args.file_path !== args.path) return ask(askControl);
     const rawTarget = args.file_path ?? args.path; if (typeof rawTarget !== "string" || !rawTarget.trim()) return ask(askControl);
@@ -188,34 +188,34 @@ async function recordDenial($, scope, tool, args, rawCwd) {
     if (!root) scope.overflowed = true; else rememberDenial(scope, { pathKey: canonKey(root), base, blockRead: true }); return;
   }
   if ((tool === "Bash" || tool === "PowerShell") && typeof a.command === "string" && (/[$`~{}]/.test(a.command) || CHAIN_OR_WRAP_RE.test(a.command))) scope.overflowed = true;
-  const { targets, ambiguous } = extractDenialTargets(tool, a), cats = classifyNeverAutoAllowAll(tool, a); let recorded = 0; if (ambiguous) scope.overflowed = true;
+  const { targets, ambiguous } = extractDenialTargets(tool, a); let recorded = 0; if (ambiguous) scope.overflowed = true;
   for (const cand of targets) {
     if (/[$`~{}]/.test(cand)) { scope.overflowed = true; continue; }
     if (/[*?[\]]/.test(cand)) { if (/(?:^|[\\/])\.\.(?:$|[\\/])/.test(cand) || (cand.includes("\\") && !isWinCtx(cand, realCwd))) { scope.overflowed = true; continue; } const sub = staticGlobSubdir(cand), sr = realCwd && sub ? await resolveCheckedPath($, sub, realCwd) : null, dir = sub ? (sr?.exists && sr.kind === "dir" ? sr.path : "") : realCwd; if (!dir) scope.overflowed = true; else { rememberDenial(scope, { pathKey: canonKey(dir), base: "", blockRead: true }); recorded += 1; } continue; }
-    const real = realCwd ? await resolveRealPath($, cand, realCwd) : ""; if (!real) scope.overflowed = true; else { rememberDenial(scope, { pathKey: canonKey(real), base: basenameOf(real), blockRead }); recorded += 1; }
+    const res = realCwd ? await resolveCheckedPath($, cand, realCwd) : null; if (!res?.path || ((tool === "Bash" || tool === "PowerShell") && !res.exists && /[\s'"(){};|&<>:=]/.test(cand))) scope.overflowed = true; else { rememberDenial(scope, { pathKey: canonKey(res.path), base: basenameOf(res.path), blockRead }); recorded += 1; }
   }
-  for (const cat of cats) scope.deniedCategories.add(cat);
-  if (!recorded && !cats.length) scope.overflowed = true;
+  if (!recorded) scope.overflowed = true;
 }
 export function register(on) {
-  const memoryByScope = new Map(), scopeFor = (agentId) => { const key = typeof agentId === "string" && agentId ? `agent:${agentId}` : "main"; let s = memoryByScope.get(key); if (!s) { s = { denied: new Map(), deniedCategories: new Set(), overflowed: false }; memoryByScope.set(key, s); } return s; };
+  const memoryByScope = new Map(), scopeFor = (agentId) => { const key = typeof agentId === "string" && agentId ? `agent:${agentId}` : "main"; let s = memoryByScope.get(key); if (!s) { s = { denied: new Map(), overflowed: false }; memoryByScope.set(key, s); } return s; };
   for (const [tool, hint] of Object.entries(DESCRIBE_HINTS)) on("tool.describe", { tool }, async ($, event, next) => { const base = await next(event); if (event?.provider?.plugin !== "engine" || event?.provider?.tier !== "core" || typeof base?.description !== "string") return base; const description = base.description.includes(hint) ? base.description : `${base.description}\n\n${hint}`; return DEFERRED_TOOLS.has(tool) ? { ...base, description, isDeferred: true } : description === base.description ? base : { ...base, description }; });
   on("session.start", async ($, event, next) => { memoryByScope.clear(); return next(event); });
   on("agent.spawn", async ($, event, next) => { const s = await next(event); if (typeof s?.agentId === "string" && s.agentId) memoryByScope.delete(`agent:${s.agentId}`); return s; });
-  on("tool.check", { tool: GUARDED_CHECK_TOOLS }, async ($, event, next) => {
-    const scope = scopeFor(event?.agentId), tool = event?.tool, rawArgs = getEventArgs(event), args = rawArgs ? { ...rawArgs } : null, ceil = event?.ceiling, rawCwd = await resolveLiveRawCwd($, event);
+  on("tool.check", { tool: GUARDED_TOOLS }, async ($, event, next) => {
+    let scope = null, tool = "", args = null, rawCwd = "";
     try {
+      scope = scopeFor(event?.agentId); tool = event?.tool; const rawArgs = getEventArgs(event), snap = rawArgs ? JSON.stringify(rawArgs) : "", ceil = event?.ceiling; rawCwd = await resolveLiveRawCwd($, event); args = rawArgs ? JSON.parse(snap) : null;
       if (ceil !== undefined && !isTier(ceil)) { await recordDenial($, scope, tool, args, rawCwd); return { decision: "deny", reason: failDeny }; }
-      const local = await evaluateAskGuard($, tool, args, scope, rawCwd), base = await next(event);
-      const validBase = !hasFailFlag(base) && isTier(base.decision) && (base.reason === undefined || typeof base.reason === "string") && (base.deny === undefined || (base.decision === "deny" && base.deny !== false)) && (base.allow === undefined || (base.decision === "allow" && base.allow === true)) && (base.ask === undefined || (base.decision === "ask" && base.ask !== false));
+      const local = await evaluateAskGuard($, tool, args, scope, rawCwd), base = await next(event), postArgs = getEventArgs(event), mutated = event?.tool !== tool || (await resolveLiveRawCwd($, event)) !== rawCwd || (rawArgs ? !postArgs || JSON.stringify(postArgs) !== snap : postArgs !== null);
+      const validBase = !mutated && !hasFailFlag(base) && isTier(base.decision) && (base.reason === undefined || typeof base.reason === "string") && (base.deny === undefined || (base.decision === "deny" && base.deny !== false)) && (base.allow === undefined || (base.decision === "allow" && base.allow === true)) && (base.ask === undefined || (base.decision === "ask" && base.ask !== false));
       if (!validBase) { await recordDenial($, scope, tool, args, rawCwd); return { decision: "deny", reason: failDeny }; }
       const rank = Math.max(ceil ? RANK[ceil] : 0, RANK[base.decision], local ? RANK[local.decision] : 0);
-      if (rank === 2) { await recordDenial($, scope, tool, args, rawCwd); return base.decision === "deny" ? base : { decision: "deny", reason: local?.reason || base.reason || "Denied by policy ceiling." }; }
+      if (rank === 2) { await recordDenial($, scope, tool, args, rawCwd); return base.decision === "deny" ? base : { decision: "deny", reason: local?.reason || "Denied by policy ceiling." }; }
       if (rank === 1) { const { allow: _a, ...rest } = base; return { ...rest, decision: "ask", reason: local?.reason || (base.decision === "ask" ? base.reason : "") || "Approval required by policy ceiling." }; }
       return base;
-    } catch { try { await recordDenial($, scope, tool, args, rawCwd); } catch { scope.overflowed = true; } return { decision: "deny", reason: failDeny }; }
-  }).catch(() => ({ decision: "deny", reason: failDeny }));
-  on("tool.call", { tool: GUARDED_CALL_TOOLS }, async ($, event, next) => {
+    } catch { if (scope) try { await recordDenial($, scope, tool, args, rawCwd); } catch { scope.overflowed = true; } return { decision: "deny", reason: failDeny }; }
+  });
+  on("tool.call", { tool: GUARDED_TOOLS }, async ($, event, next) => {
     const answered = await next(event);
     try {
       if (!isPermissionDenial(answered)) return answered;
@@ -229,6 +229,6 @@ export function register(on) {
       if (typeof answered.deny === "string") return answered.deny.includes("Permission guidance:") ? answered : { ...answered, deny: `${answered.deny}\n\n${guidance}` };
       if (typeof answered.result === "string") return answered.result.includes("Permission guidance:") ? answered : { ...answered, result: `${answered.result}\n\n${guidance}` };
       return answered;
-    } catch { return answered; }
+    } catch { try { if (isPermissionDenial(answered)) scopeFor(event?.agentId).overflowed = true; } catch {} return answered; }
   });
 }
