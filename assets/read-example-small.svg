@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="344" height="218" viewBox="0 0 344 218" role="img" aria-labelledby="title desc">
+  <title id="title">A Read reminder in a Bash result</title>
+  <desc id="desc">Claude sees the contents of config.toml followed by a reminder to use Read before editing the file.</desc>
+  <style>
+    .paper { fill: #f7f8f7; stroke: #d7deda }
+    .ink { fill: #202925 }
+    .muted { fill: #50605a }
+    .accent { fill: #28634d }
+    .line { stroke: #d7deda }
+    @media (prefers-color-scheme: dark) {
+      .paper { fill: #161c1a; stroke: #35453f }
+      .ink { fill: #e6ece9 }
+      .muted { fill: #b3c2bb }
+      .accent { fill: #92ceb2 }
+      .line { stroke: #35453f }
+    }
+  </style>
+  <rect class="paper" x=".5" y=".5" width="343" height="217" rx="9"/>
+  <path class="line" d="M18 74H326"/>
+  <g font-family="SFMono-Regular, Consolas, Liberation Mono, monospace" font-size="15">
+    <path class="muted" transform="translate(18 18)" d="M2 0 10 7 2 14 0 12 6 7 0 2ZM10 12H19V14H10Z"/>
+    <text class="ink" x="47" y="31" font-weight="600">cat config.toml</text>
+    <text class="muted" x="47" y="55">port = 3000</text>
+  </g>
+  <g font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Arial, sans-serif" font-size="15">
+    <g class="accent">
+      <path transform="translate(18 88)" fill-rule="evenodd" d="M0 1Q5 -1 10 2Q15 -1 20 1V16Q15 14 10 17Q5 14 0 16ZM2 2.5V13.5Q5 13 9 14.5V3.5Q5 1.5 2 2.5ZM18 2.5V13.5Q15 13 11 14.5V3.5Q15 1.5 18 2.5Z"/>
+      <text x="47" y="102" font-weight="600">hook-guidance</text>
+    </g>
+    <text class="ink" x="18" y="126">This existing target has no Read
+      <tspan x="18" dy="23">in this conversation (/app/config.toml).</tspan>
+      <tspan x="18" dy="23">Call Read on it before drafting</tspan>
+      <tspan x="18" dy="23">Edit or Write.</tspan></text>
+  </g>
+</svg>
