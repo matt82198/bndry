@@ -1476,6 +1476,82 @@ test("snapshot rejection blocks WAL writes and promotion until a successful sess
   expect(await description()).toContain("Run lint before commit.");
 });
 
+function fullWal() {
+  let prev = hookGuidance.WAL_GENESIS_HASH;
+  return Array.from({ length: 128 }, (_, i) => {
+    const e = hookGuidance.createWalEntry(prev, i + 1, {
+      ts: Date.now(), kind: "deny", sessionId: "prior", tool: "Read", stem: "read::x", rule: "Read first.",
+    });
+    prev = e.entryHash;
+    return JSON.stringify(e) + "\n";
+  }).join("");
+}
+
+test("WAL compaction retains the mirrored head through an interrupted update and rejects forks and rollback", async ($, on) => {
+  const { io, start, deny, description } = walPersistenceHarness($, on);
+  io.file = io.mirror = fullWal();
+  const old = io.file;
+  io.failStore = true;
+  await start();
+  await deny("first");
+  const saved = hookGuidance.parseAndVerifyWal(io.file);
+  expect([saved.ok, saved.cursor, saved.entries.length, io.mirror === old]).toEqual([true, 129, 128, true]);
+  expect(hookGuidance.parseAndVerifyWal(saved.entries.slice(1)).ok).toBe(false);
+  const live = hookGuidance.projectWal(hookGuidance.parseAndVerifyWal(old).entries);
+  hookGuidance.projectWal(saved.entries, live);
+  expect([live.cursor, live.rules.get("read::x").count]).toEqual([129, 127]);
+  const stale = hookGuidance.projectWal(hookGuidance.parseAndVerifyWal(old).entries);
+  hookGuidance.projectWal([{ ...saved.entries[0], rule: "tampered" }, ...saved.entries.slice(1)], stale);
+  expect([stale.cursor, stale.rules.get("read::x").count]).toEqual([128, 128]);
+  expect(hookGuidance.parseAndVerifyWal([{ ...saved.entries[0], rule: "Changed." }, ...saved.entries.slice(1)]).ok).toBe(false);
+  // A mirror lagging a full window must catch up before we evict its hash.
+  io.mirror = old.split("\n")[0] + "\n";
+  const checkpointed = io.file;
+  await start();
+  await deny("mirror-unavailable");
+  expect(io.file === checkpointed).toBe(true);
+  io.failStore = false;
+  await start();
+  await deny("second");
+  const committed = io.file;
+  expect([hookGuidance.parseAndVerifyWal(committed).cursor, io.mirror === committed]).toEqual([130, true]);
+  const last = hookGuidance.parseAndVerifyWal(committed).entries.pop();
+  const next = hookGuidance.createWalEntry(last.entryHash, last.seq + 1, last);
+  // A purported checkpoint cannot erase the entire mirror to append one small row.
+  const truncated = JSON.stringify({ ...next, checkpoint: next.prevHash }) + "\n";
+  const fork = hookGuidance.createWalEntry(last.prevHash, last.seq, { ...last, sessionId: "other" });
+  for (const raw of [old, truncated, committed.replace(JSON.stringify(last), JSON.stringify(fork))]) {
+    io.file = raw;
+    await start();
+    await deny("blocked");
+    expect([io.file === raw, io.mirror === committed, (await description()).includes("Learned hook rules:")]).toEqual([true, true, false]);
+  }
+});
+
+test("store-only WAL keeps learning under a byte limit and projects only retained rows", async () => {
+  const walKey = "hook-guidance-wal-store-only";
+  const data = new Map<string, any>([[walKey, fullWal()]]);
+  const store = {
+    set: async (k: string, v: any) => {
+      if (JSON.stringify(v).length > 65536) throw Error("full");
+      data.set(k, v);
+    },
+    get: async (k: string) => data.get(k),
+    delete: async (k: string) => data.delete(k),
+    keys: async () => [...data.keys()],
+  };
+  const snap = { walKey, walIndex: hookGuidance.createWalIndex() };
+  const event = { kind: "deny", tool: "Bash", stem: "bash::lint", sessionId: "x".repeat(1000), rule: "Run lint." };
+  for (const count of [32, 1]) {
+    await hookGuidance.withWalWriter({ store }, snap, Array(count).fill(event));
+    const saved = hookGuidance.parseAndVerifyWal(data.get(walKey));
+    expect([saved.ok, saved.cursor, snap.walIndex.cursor]).toEqual([true, count === 32 ? 160 : 161, saved.cursor]);
+    const replay = hookGuidance.projectWal(saved.entries);
+    expect(replay.rules.get(event.stem).count).toBe(saved.cursor - 128);
+    expect(snap.walIndex.rules.get("read::x").count).toBe(saved.entries.length - (saved.cursor - 128));
+  }
+});
+
 test("simultaneous runtimes serialize both denials even when both see both claims", async () => {
   const data = new Map<string, any>();
   const walKey = "hook-guidance-wal-store-only";
