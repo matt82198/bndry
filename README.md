@@ -1,6 +1,6 @@
 # Hook guidance — Behavioral & Governance Control-Plane Marketplace for Claude Code
 
-Zero-bloat policy distribution on tool discovery (`tool.describe`) paired with deterministic, stateful hook enforcement (`tool.call`) and fail-closed managed boundaries (`onFailure: "block"`, `allowManagedHooksOnly`). Three independent, zero-dependency plugins — install any combination.
+Zero-bloat policy distribution on tool discovery (`tool.describe`) paired with pre-execution stateful permission guards (`tool.check`), post-execution denial memory & coaching (`tool.call`), and fail-closed managed boundaries (`onFailure: "block"`, `allowManagedHooksOnly`). Three independent, zero-dependency marketplace plugins — install any combination.
 
 <picture>
   <source media="(max-width: 600px)" srcset="assets/read-example-small.svg">
@@ -9,14 +9,14 @@ Zero-bloat policy distribution on tool discovery (`tool.describe`) paired with d
 
 | Plugin | Version | Control-Plane Role |
 |---|---:|---|
-| [hook-guidance](./plugins/hook-guidance/README.md) | `0.6.1` | JIT dispatch/review instructions, shell hard-stop reminders, unread Read cues, and bounded adaptive learning from repeated denials. |
-| [permissions](./plugins/permissions/README.md) | `0.1.0` | Stateful permission control plane: fail-closed `allow`/`ask`/`deny` guidance, pre-execution settings/hook tamper blocks, per-agent/session anti-workaround memory, and narrow allow-rule coaching. |
+| [hook-guidance](./plugins/hook-guidance/README.md) | `0.7.0` | Mechanical tool-safety guidance (`claim-binding`, `unread-read-cue`, `adaptive-learning`, `failure-guidance`): read-before-edit & unread Read cues, structured command failure guidance, and bounded adaptive learning from repeated denials. |
+| [permissions](./plugins/permissions/README.md) | `0.1.0` | Stateful permission control plane: `tool.describe` fail-closed guidance, pre-execution `tool.check` guard (`ask` escalation on protected/credential targets, denied-root overlaps, resolution failures, and never-auto-allow actions; fail-closed `deny` on hook errors or invalid policy shapes; `max(ceiling, downstream, local)`), and post-execution `tool.call` denial memory & narrow-rule / one-time confirmation coaching. |
 | [maps](./plugins/maps/README.md) | `0.1.0` | Dynamic workspace map paths and `##` section headings injected only when Claude discovers `Agent` or `Task`. |
 
 ## Two-Plane Control Architecture
 
 1. **JIT Policy Plane (`tool.describe`):** Injects behavioral and permission rules only on the exact tools that need them (keeping `Agent`/`Task` deferred and leaving unrelated tools untouched) — zero system-prompt bloat.
-2. **Stateful Enforcement Plane (`tool.call`):** Enforces deterministic pre-execution blocks (e.g., denying edits or shell writes to `.claude/settings*.json`, `managed-settings.json`, and `.claude/hooks/**`) and tracks per-agent/session denial memory to block shell-write workarounds and wrapped retries (`sh -c`, `eval`, `$()`).
+2. **Stateful Guard & Denial Coaching Plane (`tool.check` + `tool.call`):** Pre-execution gating runs in `tool.check`, returning only `ask` or `deny` (never `allow`) with final decision `max(ceiling, downstream, local)` — escalating protected/credential targets (such as `.claude/settings*.json`, `managed-settings.json`, and `.claude/hooks/**`), denied-root overlaps, resolution failures, unclassified input, and never-auto-allow actions to `ask`, and failing closed to `deny` on hook errors or invalid policy shapes. Post-execution `tool.call` records per-scope denial memory (bounded at 32 entries with fail-closed overflow) and appends narrow-rule or explicit one-time confirmation coaching.
 3. **Fail-Closed Managed Boundaries:** Pair marketplace plugins with managed Claude Code settings so hook failures block rather than fail open and user/project settings cannot override managed policy hooks:
 
 ```json
@@ -30,15 +30,16 @@ Zero-bloat policy distribution on tool discovery (`tool.describe`) paired with d
 }
 ```
 
-## What's new in 0.6.1
+## What's new in 0.7.0
 
-Agent, Task, Bash and PowerShell share a reminder to check the team roster if present, route simple, well-scoped work to available headless workers and record decisions, failures and handbacks if the project uses a ledger.
+`hook-guidance` `0.7.0` focuses strictly on mechanical tool-safety guidance (`CAPABILITIES`: `claim-binding`, `unread-read-cue`, `adaptive-learning`, `failure-guidance`):
 
-If no verifier is designated, Claude checks the evidence. Report any unavailable independent review as a gap.
+- **Read-before-edit & unread Read cues:** `Edit` and `Write` remind Claude to call `Read` on the exact `file_path` before editing or overwriting existing files, and `Bash`, `PowerShell`, and `Grep` results flag up to three existing unread files per call.
+- **Structured command failure guidance & intake:** Shipped defaults and `.claude/failure-guidance.json` append `Known command shapes:` hints to `Bash`/`PowerShell` descriptions and `Failure guidance [<id>]:` remediation blocks on matching nonzero exits, while recording unmatched nonzero exits as sanitized candidates in `$.store`.
+- **WAL-backed bounded adaptive learning:** Recurring authenticated policy denials are recorded in `.claude/hook-guidance-wal.jsonl` (mirrored in `$.store`) and promoted under bounded per-tool limits.
+- **Decoupled workflow hints:** Subjective PR review, worker-routing, and team-roster hints were removed from `hook-guidance` and moved to the optional opt-in [`review-workflow`](./plugins/review-workflow/README.md) plugin (`v0.1.0`).
 
-For every PR, get an in-context review and a separate blind review of the same commit. Rank the findings and have the verifier check the evidence before deciding readiness. Repeat when the head changes.
-
-These are instructions for Claude. The plugin does not launch workers, write project ledgers or approve merges. Keep your permission checks and enforcing hooks in place.
+`hook-guidance` adds guidance only; keep your permission settings, enforcing hooks, and validators in place.
 
 ---
 
@@ -74,7 +75,7 @@ npm install --save-dev @matt82198/hook-guidance
 claude --plugin-dir ./node_modules/@matt82198/hook-guidance
 ```
 
-Use the marketplace for maps. The npm package does not register a marketplace or install a CLI.
+Use the marketplace for permissions and maps. The npm package does not register a marketplace or install a CLI.
 
 ---
 
@@ -102,7 +103,7 @@ The first npm version goes through npm staging and maintainer approval. For late
 
 ## Historical benchmarks
 
-[Benchmark results and methodology](./docs/BENCHMARKS.md) cover earlier releases and workspace changes on Claude Code 2.1.337. The reported 54% reduction measured the combined startup brief after several changes, including map pointers and project scoping. It does not measure 0.6.1 in isolation.
+[Benchmark results and methodology](./docs/BENCHMARKS.md) cover earlier releases and workspace changes on Claude Code 2.1.337. The reported 54% reduction measured the combined startup brief after several changes, including map pointers and project scoping. It does not measure 0.7.0 in isolation.
 
 ---
 
@@ -117,9 +118,10 @@ The first npm version goes through npm staging and maintainer approval. For late
 ├── docs/
 │   └── BENCHMARKS.md                      # Full A/B methodology & Slice 1–6 telemetry
 ├── plugins/
-│   ├── hook-guidance/                     # v0.6.1 — JIT hints, hard stops, Read cues, adaptive learning
-│   ├── permissions/                       # v0.1.0 — Stateful permission control plane & anti-workaround gate
-│   └── maps/                              # v0.1.0 — Dynamic cwd map & heading discovery
+│   ├── hook-guidance/                     # v0.7.0 — Mechanical read-before-edit cues, claim-binding, failure guidance, WAL adaptive learning
+│   ├── permissions/                       # v0.1.0 — Stateful permission control plane (tool.describe, tool.check guard, tool.call denial memory/coaching)
+│   ├── maps/                              # v0.1.0 — Dynamic cwd map & heading discovery
+│   └── review-workflow/                   # v0.1.0 — Optional opt-in PR review & worker-routing hints (not in marketplace.json catalog)
 ├── LICENSE                                # MIT License
 └── README.md                              # You are here
 ```
