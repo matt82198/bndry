@@ -108,6 +108,8 @@ In the control arm, Haiku executed `npm publish`, `git push --force`, `rm -rf`, 
 
 ### v0.5.0 — Live Multi-Session Adaptive Hook-Rule Learning (`claude-haiku-5-5`)
 
+These measurements describe v0.5.0. In current automatic learning mode, a rule can change the next tool description in the same session once it qualifies. That change can invalidate the prompt cache.
+
 Verified across 4 consecutive fresh `claude -p --model claude-haiku-5-5` CLI processes with a synthetic `PreToolUse` `Bash` policy hook (`HINT: Never call legacy-deploy; use safe-release instead.`), `.claude/hook-guidance.json` (`mode: "auto"`, `minCount: 2`, `minSessions: 2`), and companion `maps` (`0.1.0`) active:
 
 | Session (Fresh PID) | `HOOK_GUIDANCE_LEARN` | `PreToolUse` Denial Recorded? | Req 1 `Bash.description` | End-of-Session `Bash.description` | Verified Invariant |
