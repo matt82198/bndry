@@ -51,6 +51,8 @@ const LEARN_STORE_KEY = "learned-hook-rules";
 const WAL_STORE_PREFIX = "hook-guidance-wal-";
 const WAL_FILE_REL = ".claude/hook-guidance-wal.jsonl";
 export const WAL_GENESIS_HASH = "0".repeat(64);
+const WAL_COUPLING_WINDOW = 16;
+const WAL_MAX_NEIGHBORS = 32;
 const WAL_KINDS = new Set(["deny", "rerouted_ok", "redenied", "gate_changed"]);
 // Only a leading, single-line header counts. Diagnostics may quote a gate anywhere else.
 const GATE_MARKER_RE = /^[ \t]*(?:Error:[ \t]*)?(?:(?:PreToolUse|PostToolUse|Stop|SubagentStop|SubagentHandback)(?::[A-Za-z0-9_.*-]+)?[ \t]+hook[ \t]+(?:error|blocked|denied|rejected)|permissionDecision[ \t]*[:=][ \t]*(?:deny|"deny"|'deny')|HOOK_GATE_DENY|\[gate:[A-Za-z0-9._-]+\])(?=$|[\s:;,])/i;
@@ -524,7 +526,7 @@ export function parseAndVerifyWal(raw) {
 }
 
 export function createWalIndex() {
-  return { cursor: 0, headHash: WAL_GENESIS_HASH, rules: new Map(), activeBySessionTool: new Map(), resolvedBySession: new Map(), edges: new Map() };
+  return { cursor: 0, headHash: WAL_GENESIS_HASH, rules: new Map(), activeBySessionTool: new Map(), recentBySessionTool: new Map(), resolvedBySession: new Map(), edges: new Map() };
 }
 
 function walEntryError(cursor, headHash, e) {
@@ -544,6 +546,17 @@ function revokeStemReceipts(index, stem) {
 export function applyWalEntry(index, e) {
   if (!index || walEntryError(index.cursor, index.headHash, e)) return index;
   return foldWalEntry(index, e);
+}
+
+function rememberNeighbor(edges, stem, neighbor) {
+  let links = edges.get(stem);
+  if (!links) { links = new Set(); edges.set(stem, links); }
+  links.delete(neighbor);
+  links.add(neighbor);
+  if (links.size <= WAL_MAX_NEIGHBORS) return;
+  const oldest = links.values().next().value;
+  links.delete(oldest);
+  edges.get(oldest).delete(stem);
 }
 
 function foldWalEntry(index, e) {
@@ -569,14 +582,17 @@ function foldWalEntry(index, e) {
     index.resolvedBySession.get(e.sessionId)?.delete(e.stem);
     let active = index.activeBySessionTool.get(stKey);
     if (!active) { active = new Set(); index.activeBySessionTool.set(stKey, active); }
-    for (const prevStem of active) {
-      if (prevStem === e.stem) continue;
-      if (!index.edges.has(prevStem)) index.edges.set(prevStem, new Set());
-      if (!index.edges.has(e.stem)) index.edges.set(e.stem, new Set());
-      index.edges.get(prevStem).add(e.stem);
-      index.edges.get(e.stem).add(prevStem);
-    }
     active.add(e.stem);
+    // Receipts need all pending stems, coupling only the most recent ones.
+    let recent = index.recentBySessionTool.get(stKey);
+    if (!recent) { recent = new Set(); index.recentBySessionTool.set(stKey, recent); }
+    recent.delete(e.stem);
+    for (const prevStem of recent) {
+      rememberNeighbor(index.edges, prevStem, e.stem);
+      rememberNeighbor(index.edges, e.stem, prevStem);
+    }
+    recent.add(e.stem);
+    if (recent.size > WAL_COUPLING_WINDOW) recent.delete(recent.values().next().value);
   } else if (e.kind === "rerouted_ok") {
     const rec = index.rules.get(e.stem);
     if (rec) { rec.reroutedOk += 1; rec.lastSeen = Math.max(rec.lastSeen, e.ts); }
@@ -584,6 +600,7 @@ function foldWalEntry(index, e) {
     if (!res) { res = new Set(); index.resolvedBySession.set(e.sessionId, res); }
     if (e.stem) res.add(e.stem);
     index.activeBySessionTool.get(stKey)?.delete(e.stem);
+    index.recentBySessionTool.get(stKey)?.delete(e.stem);
   } else if (e.kind === "gate_changed") {
     for (const rec of index.rules.values()) {
       if (((e.stem === "*" && rec.tool === e.tool) || rec.stem === e.stem) && (!e.gateSha256 || rec.gateSha256 !== e.gateSha256)) {
@@ -654,14 +671,12 @@ export function isSuppressedInSession(index, sessionId, stems) {
 export function getCoupledBundle(index, stem, cutoff = -Infinity) {
   const root = index?.rules?.get(stem);
   if (!root || root.invalidated) return [];
-  const seen = new Set([stem]), queue = [stem], out = [];
-  while (queue.length) {
-    const cur = queue.shift(), rec = index.rules.get(cur);
+  const seen = new Set([stem]), out = [];
+  for (const cur of seen) {
+    const rec = index.rules.get(cur);
     if (!rec || rec.invalidated || rec.tool !== root.tool || rec.lastSeen < cutoff) continue;
     out.push(rec);
-    for (const nxt of index.edges.get(cur) ?? []) {
-      if (!seen.has(nxt)) { seen.add(nxt); queue.push(nxt); }
-    }
+    for (const nxt of index.edges.get(cur) ?? []) seen.add(nxt);
   }
   return out.sort((a, b) => a.stem.localeCompare(b.stem));
 }
@@ -1210,6 +1225,17 @@ async function safeStat($, target) {
   }
 }
 
+// Only a confirmed missing WAL may be initialized from the mirror or genesis.
+async function statWal($, path) {
+  if (!path) return undefined;
+  try {
+    return await $.fs.stat(path);
+  } catch (error) {
+    if (error?.code === "ENOENT") return undefined;
+    throw error;
+  }
+}
+
 async function safeRead($, target) {
   try {
     const content = await $.fs.read(target);
@@ -1301,7 +1327,7 @@ async function loadLearningSnapshot($) {
     })),
     readJsonFileIfSmall($, LEARN_CONFIG_REL, cwd, 0),
     readJsonFileIfSmall($, FAILURE_CONFIG_REL, cwd, 65536),
-    walPath ? $.fs.stat(walPath) : undefined,
+    statWal($, walPath),
   ]);
   const walFileRaw = walStat?.kind === "file" ? await safeRead($, walPath) : undefined;
   const contextCardPointers = CONTEXT_GATE_TOOLS.flatMap((t, i) => extractGateCardPointers(t, cardStats[i]));
@@ -1389,7 +1415,7 @@ export async function withWalWriter($, snap, payloads) {
 
 async function commitWalAppend($, snap, payloads, ownsClaim) {
   // Only a verified extension of this session history may advance the cursor.
-  const stat = snap.walPath ? await $.fs.stat(snap.walPath) : undefined;
+  const stat = await statWal($, snap.walPath);
   if (stat && stat.kind !== "file") return;
   const raw = stat ? await $.fs.read(snap.walPath) : undefined;
   if (stat && typeof raw !== "string") return;
