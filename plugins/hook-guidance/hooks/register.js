@@ -249,6 +249,7 @@ function authenticatedGateText(input) {
   }
   if (input.isError !== true) return "";
   const text = typeof input.text === "string" && input.text.trim() ? input.text : typeof input.result === "string" ? input.result : "";
+  // Text markers assume a host-framed error. A leading marker alone cannot prove origin.
   return GATE_MARKER_RE.test(text) ? text : "";
 }
 
@@ -286,16 +287,13 @@ export function extractDenialRule(input) {
   if (hasHint) {
     candidate = hintMatch[1].trim();
   } else {
-    const cleanedLines = rawText
-      .split(/\r?\n/)
-      .map((line) =>
-        line
-          .replace(/^\s*(?:Error:\s*)?(?:PreToolUse|PostToolUse)(?::[A-Za-z0-9_.*-]+)?\s+hook\s+(?:error|blocked|denied):\s*/i, "")
-          .replace(/^\s*\[[^\]]+\]:\s*/, "")
-          .trim(),
-      )
-      .filter(Boolean);
-    const firstLine = cleanedLines[0] ?? "";
+    // Without a hint, a bare marker must not turn later diagnostics into a rule.
+    const firstLine = rawText
+      .split(/[\r\n]/, 1)[0]
+      .replace(GATE_MARKER_RE, "")
+      .replace(/^[\s:;,]+/, "")
+      .replace(/^\[[^\]]+\]:\s*/, "")
+      .trim();
     const sentenceMatch = firstLine.match(/^(.+?[.!?])(?:\s+|$)/);
     candidate = sentenceMatch ? sentenceMatch[1] : firstLine;
   }
@@ -470,6 +468,12 @@ export function computeWalEntryHash(e) {
   return sha256Hex(JSON.stringify([2, e.seq, e.ts, e.kind, e.sessionId, e.tool, e.stem, e.rule, e.gateSha256, e.cardSha256, e.prevHash]));
 }
 
+function validWalDenialStem({ kind, tool, stem }) {
+  if (kind !== "deny" && kind !== "redenied") return true;
+  const separator = stem.indexOf("::");
+  return separator > 0 && tool === tool.trim() && stem.slice(0, separator) === tool.toLowerCase() && stem.slice(separator + 2).trim() !== "";
+}
+
 export function createWalEntry(prevHash, seq, p) {
   const kind = p?.kind;
   if (!WAL_KINDS.has(kind)) throw new TypeError("Invalid WAL kind");
@@ -483,6 +487,7 @@ export function createWalEntry(prevHash, seq, p) {
     cardSha256: typeof p?.cardSha256 === "string" ? p.cardSha256 : "",
     prevHash: typeof prevHash === "string" && prevHash ? prevHash : WAL_GENESIS_HASH,
   };
+  if (!validWalDenialStem(base)) throw new TypeError("Invalid WAL denial stem");
   return { ...base, entryHash: computeWalEntryHash(base) };
 }
 
@@ -519,7 +524,7 @@ function walEntryError(cursor, headHash, e) {
     !isPlainObj(e) || e.v !== 2 || !WAL_KINDS.has(e.kind) || e.seq !== cursor + 1 || !Number.isFinite(e.ts) ||
     typeof e.sessionId !== "string" || typeof e.tool !== "string" || typeof e.stem !== "string" ||
     typeof e.rule !== "string" || typeof e.gateSha256 !== "string" || typeof e.cardSha256 !== "string" ||
-    e.prevHash !== headHash || typeof e.entryHash !== "string"
+    e.prevHash !== headHash || typeof e.entryHash !== "string" || !validWalDenialStem(e)
   ) return "invalid_wal_entry";
   return computeWalEntryHash(e) === e.entryHash ? null : "broken_hash_chain";
 }
@@ -570,12 +575,19 @@ function foldWalEntry(index, e) {
 export function projectWal(entries, existingIndex = null) {
   const index = existingIndex ?? createWalIndex();
   if (!Array.isArray(entries)) return index;
-  // Check the entire new suffix before mutating any rule or session state.
+  // A replay can start inside the indexed history. Verify the whole chain
+  // and require any overlap to reach the same head before folding new rows.
   let { cursor, headHash } = index;
+  const start = entries[0]?.seq;
+  if (Number.isSafeInteger(start) && start > 0 && start <= index.cursor) {
+    cursor = start - 1;
+    headHash = cursor === 0 ? WAL_GENESIS_HASH : entries[0].prevHash;
+    if (typeof headHash !== "string") return index;
+  }
   for (const e of entries) {
-    if (Number.isSafeInteger(e?.seq) && e.seq > 0 && e.seq <= index.cursor) continue;
     if (walEntryError(cursor, headHash, e)) return index;
     cursor = e.seq; headHash = e.entryHash;
+    if (cursor === index.cursor && headHash !== index.headHash) return index;
   }
   for (const e of entries) if (e.seq > index.cursor) foldWalEntry(index, e);
   return index;

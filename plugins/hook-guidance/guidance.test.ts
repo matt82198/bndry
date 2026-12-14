@@ -954,6 +954,22 @@ test("hash-chained WAL removes 64-entry cap, rejects torn/tampered lines fail-cl
   expect([r1.count, r1.redenied, r1.reroutedOk, r1.invalidated, idx.cursor]).toEqual([2, 1, 1, true, 83]);
 });
 
+test("WAL denials cannot pool sessions or promote another tool's rule through a shared stem", () => {
+  const p = { ts: 1, kind: "deny", sessionId: "a", tool: "Bash", stem: "bash::lint", rule: "Run lint.", gateSha256: hookGuidance.sha256Hex("gate") };
+  const first = hookGuidance.createWalEntry(hookGuidance.WAL_GENESIS_HASH, 1, p);
+  const idx = hookGuidance.projectWal([first]);
+  for (const kind of ["deny", "redenied"]) {
+    const edit = { ...p, kind, sessionId: "b", tool: "Edit", rule: "Read before editing." };
+    const second = { ...hookGuidance.createWalEntry(first.entryHash, 2, { ...edit, stem: "edit::lint" }), stem: p.stem };
+    second.entryHash = hookGuidance.computeWalEntryHash(second);
+    hookGuidance.applyWalEntry(idx, second);
+    expect(hookGuidance.selectPromotedFromWalIndex(idx, { minCount: 2, minSessions: 2 }, p.ts)).toEqual({});
+    expect(idx.cursor).toBe(1);
+    expect(hookGuidance.parseAndVerifyWal([first, second])).toEqual({ ok: false, error: "invalid_wal_entry", line: 2, entries: [] });
+    expect(() => hookGuidance.createWalEntry(first.entryHash, 2, edit)).toThrow("Invalid WAL denial stem");
+  }
+});
+
 test("a changed gate requires fresh WAL evidence and cannot revive an old rule", () => {
   const stem = "bash::lint", old = "Run lint first.", next = "Run checks first.";
   const v1 = hookGuidance.sha256Hex("v1"), v2 = hookGuidance.sha256Hex("v2");
@@ -994,6 +1010,22 @@ test("only a complete gate marker at the start of an error can authorize a hint"
     const frame = { isError: true, result: header + "\r\nHINT: " + rule };
     expect([hookGuidance.isAuthenticatedGateFrame(frame), hookGuidance.extractDenialRule(frame)]).toEqual([true, rule]);
   }
+});
+
+test("hint-less gate frames learn only the rule following the marker", () => {
+  const rule = "Run the checks before submitting.";
+  for (const header of [
+    "HOOK_GATE_DENY", "permissionDecision: deny", 'permissionDecision="deny"', "[gate:test]",
+    "Error: Stop hook error", "SubagentStop hook denied", "SubagentHandback hook rejected",
+    "PreToolUse:Bash hook blocked", "PostToolUse:Edit hook rejected",
+  ]) {
+    const frame = { isError: true, result: header };
+    expect(hookGuidance.isAuthenticatedGateFrame(frame)).toBe(true);
+    expect(hookGuidance.extractDenialRule(frame)).toBe("");
+    expect(hookGuidance.extractDenialRule({ isError: true, text: header + ": " + rule })).toBe(rule);
+  }
+  expect(hookGuidance.extractDenialRule({ isError: true, result: "[gate:test] blocked" })).toBe("");
+  expect(hookGuidance.extractDenialRule({ isError: true, result: "HOOK_GATE_DENY\nUnrelated diagnostics." })).toBe("");
 });
 
 test("an explicit denial must supply its own nonblank rule text", () => {
@@ -1066,6 +1098,30 @@ test("incremental WAL rejects tampering, gaps and wrong predecessors before chan
     expect(state()).toEqual(before);
   }
   hookGuidance.projectWal([first, second, third], idx);
+  expect(state()).toEqual([3, third.entryHash, 3]);
+});
+
+test("incremental WAL skips only a verified leading overlap ending at the indexed head", () => {
+  const event = { ts: 1, kind: "deny", sessionId: "s", tool: "Bash", stem: "bash::rule" };
+  const first = hookGuidance.createWalEntry(hookGuidance.WAL_GENESIS_HASH, 1, event);
+  const second = hookGuidance.createWalEntry(first.entryHash, 2, event);
+  const third = hookGuidance.createWalEntry(second.entryHash, 3, event);
+  const idx = hookGuidance.projectWal([first]);
+  const state = () => [idx.cursor, idx.headHash, idx.rules.get(event.stem).count];
+  const fork = hookGuidance.createWalEntry(second.prevHash, 2, { ...event, ts: 2 });
+  for (const batch of [[second, { ...third, seq: 1 }], [first, second, first]]) {
+    hookGuidance.projectWal(batch, idx);
+    expect(state()).toEqual([1, first.entryHash, 1]);
+  }
+  hookGuidance.projectWal([second], idx);
+  for (const batch of [
+    [first, third], [fork, third], [{ ...first, rule: "Changed" }, second, third],
+    [{ ...second, prevHash: { toJSON: () => first.entryHash } }, third],
+  ]) {
+    hookGuidance.projectWal(batch, idx);
+    expect(state()).toEqual([2, second.entryHash, 2]);
+  }
+  hookGuidance.projectWal([second, third], idx);
   expect(state()).toEqual([3, third.entryHash, 3]);
 });
 
