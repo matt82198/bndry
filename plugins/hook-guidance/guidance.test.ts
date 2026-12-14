@@ -1252,12 +1252,14 @@ function walPersistenceHarness($: any, on: any, legacy?: unknown) {
   const claims = new Map<string, number>();
   const io = {
     config: JSON.stringify({ learning: { mode: "auto", minCount: 2, minSessions: 1 } }),
+    handbackCard: "",
     duringFile: new Map<string, number>(), duringMirror: new Map<string, number>(),
     failDelete: false, loseClaim: "", hint: "Run lint before commit.", file: "", mirror: "",
     failFile: false, failStore: false, returnFalse: false, unreadable: false,
   };
   const read = (path: string) => {
     const p = normMockPath(path);
+    if (p === cwd + "/.claude/gate-cards/subagenthandback.md") return io.handbackCard || undefined;
     if (p === cwd + "/.claude/hook-guidance.json") return io.config;
     if (p === cwd + "/.claude/hook-guidance-wal.jsonl") return io.file || undefined;
   };
@@ -1293,7 +1295,7 @@ function walPersistenceHarness($: any, on: any, legacy?: unknown) {
   return {
     io, claims,
     start: () => $.session.start({ source: "startup", cwd }),
-    deny: (id: string) => $.tool.call({ tool: "Bash", tool_use_id: id, args: { command: "git commit" } }),
+    deny: (id: string, command = "git commit") => $.tool.call({ tool: "Bash", tool_use_id: id, args: { command } }),
     description: async () => (await $.tool.describe({ tool: "Bash", description: "Core Bash", provider: core })).description,
   };
 }
@@ -1318,41 +1320,49 @@ test("a peer cannot reap a stalled WAL writer during file or mirror replacement"
   expect(io.mirror).toBe(io.file);
 });
 
-test("coupled gate-pointer graph clusters consecutive denials, appends bundle+pointer on tool.call, and emits compact pointer on tool.describe", async ($, on) => {
-  const { io, start } = walPersistenceHarness($, on);
-  io.config = JSON.stringify({ learning: { mode: "auto", minCount: 1, minSessions: 1 } });
-  const run = (id: string, command: string, hint = "") => {
-    io.hint = hint;
-    return ($.tool as any).call({ tool: "Bash", tool_use_id: id, args: { command } });
-  };
+for (const wide of [false, true]) test("denial keeps the full pointer and bounds newest rules by " + (wide ? "UTF-8 bytes" : "count"), async ($, on) => {
+  const { io, start, deny } = walPersistenceHarness($, on);
   await start();
-  await run("c1", "git push", "Run secret scan before push.");
-  const c2 = await run("c2", "git push", "Push feature branch never main.");
+  const rules = Array.from("abcdefghijklmnopqr", c => "Check branch " + c + (wide ? "\u754c".repeat(60) : ""));
+  let result = "";
+  for (const rule of rules) { io.hint = rule; result = (await deny(rule)).result; }
+  const suffix = result.slice(("PreToolUse:Bash hook error: Policy.\nHINT: " + io.hint).length);
+  expect(suffix).toContain("[stems=18,");
+  expect(new TextEncoder().encode(suffix).length).toBeLessThanOrEqual(350);
+  expect(suffix.split("\n").slice(3)).toEqual([rules.reverse().slice(0, wide ? 1 : 3).join(" | ")]);
+});
+
+test("coupled gate-pointer graph clusters consecutive denials, appends bundle+pointer on tool.call, and emits compact pointer on tool.describe", async ($, on) => {
+  const { io, start, deny, description } = walPersistenceHarness($, on);
+  await start();
+  io.hint = "Run secret scan before push.";
+  await deny("c1");
+  io.hint = "Push feature branch never main.";
+  const c2 = await deny("c2");
   expect(c2.result).toMatch(/wal:Bash:bundle-[0-9a-f]{8}@[0-9a-f]{12} \[stems=2,lift=0\.50\]/);
   expect(c2.result).not.toContain(".claude/gate-cards/");
-  expect(c2.result).toContain("Run secret scan before push.");
-  expect(c2.result).toContain("Push feature branch never main.");
-  const desc = await $.tool.describe({ tool: "Bash", description: "Core Bash", provider: core });
-  expect(desc.description).toMatch(/Coupled gate pointers: wal:Bash:bundle-[0-9a-f]{8}@[0-9a-f]{12}/);
-  expect(desc.description).not.toContain(".claude/gate-cards/");
+  expect(c2.result).toContain("Push feature branch never main. | Run secret scan before push.");
+  const desc = await description();
+  expect(desc).toMatch(/Coupled gate pointers: wal:Bash:bundle-[0-9a-f]{8}@[0-9a-f]{12}/);
+  expect(desc).not.toContain(".claude/gate-cards/");
   const note = "\n\nCoupled gate pointers: see project notes.";
-  const reuse = () => $.tool.describe({ tool: "Bash", description: desc.description + note, provider: core });
-  expect((await reuse()).description).toBe(desc.description + note);
+  const reuse = () => $.tool.describe({ tool: "Bash", description: desc + note, provider: core });
+  expect((await reuse()).description).toBe(desc + note);
   const oldCard = hookGuidance.formatCoupledPointer("Bash", ["a", "b"].map(stem => ({ stem, cardSha256: "a".repeat(64) })));
-  const stale = desc.description.replace("wal:Bash:", oldCard.pointer + " | wal:Bash:") + note;
-  expect((await $.tool.describe({ tool: "Bash", description: stale, provider: core })).description).toBe(desc.description + note);
-  await run("c3", "git push");
-  expect((await $.tool.describe({ tool: "Bash", description: "Core Bash", provider: core })).description).not.toContain("Coupled gate pointers:");
-  expect((await reuse()).description).toBe(desc.description.split("\n\nCoupled gate pointers:")[0] + note);
-  const c4 = await run("c4", "git tag v1", "Verify build green before tag.");
-  expect(c4.result).not.toContain("Run secret scan before push.");
+  const stale = desc.replace("wal:Bash:", oldCard.pointer + " | wal:Bash:") + note;
+  expect((await $.tool.describe({ tool: "Bash", description: stale, provider: core })).description).toBe(desc + note);
+  io.hint = "";
+  await deny("c3");
+  expect(await description()).not.toContain("Coupled gate pointers:");
+  expect((await reuse()).description).toBe(desc.split("\n\nCoupled gate pointers:")[0] + note);
+  io.hint = "Verify build green before tag.";
+  expect((await deny("c4", "git tag v1")).result).not.toContain("Run secret scan before push.");
   expect(hookGuidance.parseAndVerifyWal(io.file).cursor).toBe(5);
 });
 
 test("hash-bound receipts auto-invalidate on gate_changed and rank/demote pointers by REROUTED-OK lift", () => {
   const g1 = hookGuidance.sha256Hex("gate-v1"), g2 = hookGuidance.sha256Hex("gate-v2"), cHigh = hookGuidance.sha256Hex("card-high"), cLow = hookGuidance.sha256Hex("card-low");
-  const t0 = 1_700_000_000_000;
-  const idx = hookGuidance.createWalIndex();
+  const t0 = 1_700_000_000_000, idx = hookGuidance.createWalIndex();
   const add = (sessionId: string, kind: string, key: string) => {
     const p = { ts: t0 + idx.cursor, kind, sessionId, tool: "Edit", stem: key === "*" ? "*" : "edit::" + key, rule: "Check gate " + key, gateSha256: key === "*" ? g2 : g1, cardSha256: key.startsWith("hi") ? cHigh : cLow };
     hookGuidance.applyWalEntry(idx, hookGuidance.createWalEntry(idx.headHash, idx.cursor + 1, p));
@@ -1374,39 +1384,30 @@ test("hash-bound receipts auto-invalidate on gate_changed and rank/demote pointe
 });
 
 test("prompt.context surfaces Stop and SubagentHandback coupled pointers from WAL and gate cards", async ($, on) => {
-  const t0 = Date.now();
-  const e1 = hookGuidance.createWalEntry(hookGuidance.WAL_GENESIS_HASH, 1, { ts: t0, kind: "deny", sessionId: "s0", tool: "Stop", stem: "stop::verify-tests", rule: "Run full test suite before Stop." });
-  const e2 = hookGuidance.createWalEntry(e1.entryHash, 2, { ts: t0 + 1, kind: "deny", sessionId: "s0", tool: "Stop", stem: "stop::check-clean", rule: "Verify git status clean before Stop." });
-  const walText = [e1, e2].map((e) => JSON.stringify(e)).join("\n") + "\n";
+  const e1 = hookGuidance.createWalEntry(hookGuidance.WAL_GENESIS_HASH, 1, { ts: Date.now(), kind: "deny", sessionId: "s0", tool: "Stop", stem: "stop::verify-tests", rule: "Run full test suite before Stop." });
+  const e2 = hookGuidance.createWalEntry(e1.entryHash, 2, { ts: e1.ts + 1, kind: "deny", sessionId: "s0", tool: "Stop", stem: "stop::check-clean", rule: "Verify git status clean before Stop." });
   const token = "sk-" + "a".repeat(20);
   const handbackCard = "# SubagentHandback Gate Card\n\n## Rotate " + token + "\n\n## handback-receipt\nAlways include branch SHA and test summary.\n";
-  const fsMem = new Map<string, string>([
-    ["/work/ctx/.claude/hook-guidance-wal.jsonl", walText],
-    ["/work/ctx/.claude/gate-cards/subagenthandback.md", handbackCard],
-  ]);
-  on("session.start", () => ({ cwd: "/work/ctx" }));
-  on("session.cwd" as any, () => ({ value: "/work/ctx" }));
-  on("fs.stat" as any, (_, e: any) => fsMem.has(normMockPath(e.path)) ? { value: { kind: "file", size: fsMem.get(normMockPath(e.path))!.length } } : { value: undefined });
-  on("fs.read" as any, (_, e: any) => fsMem.has(normMockPath(e.path)) ? { value: fsMem.get(normMockPath(e.path)) } : { deny: "ENOENT" });
-  on("store.get" as any, () => ({ value: undefined }));
+  const { io, start } = walPersistenceHarness($, on);
+  io.file = [e1, e2].map(e => JSON.stringify(e)).join("\n") + "\n";
+  io.handbackCard = handbackCard;
   on("prompt.context", (_, event) => ({ blocks: event.blocks }));
-  await ($.session as any).start({ source: "startup", cwd: "/work/ctx", sessionId: "s-live" });
+  await start();
   const res = await $.prompt.context({ blocks: [] });
   const ptrBlock = res.blocks.find((b: any) => b.name === "coupled-gate-pointers");
-  expect(ptrBlock).toBeDefined();
   expect(JSON.stringify(res.blocks)).not.toContain(token);
-  expect(ptrBlock.text).toMatch(/wal:Stop:bundle-[0-9a-f]{8}@[0-9a-f]{12}/);
+  expect(ptrBlock?.text).toMatch(/wal:Stop:bundle-[0-9a-f]{8}@[0-9a-f]{12}/);
   expect(ptrBlock.text).not.toContain(".claude/gate-cards/stop.md");
   expect(ptrBlock.text).toContain(`ptr:handback-receipt@${hookGuidance.sha256Hex(handbackCard).slice(0, 12)} -> .claude/gate-cards/subagenthandback.md#handback-receipt`);
   expect((await $.prompt.context({ blocks: res.blocks })).blocks).toEqual(res.blocks);
-  fsMem.delete("/work/ctx/.claude/gate-cards/subagenthandback.md");
-  await ($.session as any).start({ source: "clear", cwd: "/work/ctx" });
+  io.handbackCard = "";
+  await start();
   const refreshed = await $.prompt.context({ blocks: res.blocks });
   const fresh = await $.prompt.context({ blocks: [] });
   expect(fresh.blocks.find((b: any) => b.name === "coupled-gate-pointers").text).toContain("wal:Stop:");
   expect(refreshed.blocks).toEqual(fresh.blocks);
-  fsMem.set("/work/ctx/.claude/hook-guidance-wal.jsonl", walText + "{broken\n");
-  await ($.session as any).start({ source: "clear", cwd: "/work/ctx" });
+  io.file += "{broken\n";
+  await start();
   expect((await $.prompt.context({ blocks: refreshed.blocks })).blocks).toEqual([EVIDENCE_INVARIANT]);
 });
 
@@ -1421,13 +1422,8 @@ test("gate cards over 64 KiB are skipped before reading or after growth", async 
   });
   on("store.get" as any, () => ({ value: undefined }));
   on("prompt.context", (_, event) => ({ blocks: event.blocks }));
-  const { blocks } = await $.prompt.context({ blocks: [] });
+  expect((await $.prompt.context({ blocks: [] })).blocks).toEqual([EVIDENCE_INVARIANT]);
   expect(reads).toEqual(["/work/ctx/.claude/gate-cards/subagenthandback.md"]);
-  expect(blocks).toEqual([EVIDENCE_INVARIANT]);
-});
-
-test("prompt.context drops the stale pointer block when no pointers qualify", async ($, on) => {
-  on("prompt.context", (_, event) => ({ blocks: event.blocks }));
   const stale = { name: "coupled-gate-pointers", text: "Coupled gate pointers: old" };
   const upstream = { name: "fixture", text: stale.text };
   const blocks = [stale, upstream, EVIDENCE_INVARIANT];
@@ -1479,9 +1475,7 @@ test("WAL bundle digests stay separate from gate-card hashes", () => {
   expect(hookGuidance.rankCoupledPointers(idx, "Edit")[0].pointer).toBe(bundle.pointer);
 });
 
-for (const bridge of [false, true]) test(bridge
-  ? "expired bridge rules disconnect live denials until refreshed"
-  : "tool.call excludes expired neighbors until denied again", async ($, on) => {
+for (const bridge of [false, true]) test("TTL disconnects an expired " + (bridge ? "bridge" : "neighbor"), async ($, on) => {
   const { io, start, deny, description } = walPersistenceHarness($, on);
   io.config = JSON.stringify({ learning: { mode: "auto", ttlDays: 1 } });
   const a = "Run lint before commit.", b = "Run tests before commit.", c = "Check branch before commit.";
@@ -1498,8 +1492,7 @@ for (const bridge of [false, true]) test(bridge
   if (bridge) { add("bc", b, expired); add("bc", c, now); }
   await start();
   io.hint = a;
-  const result = (await deny("a")).result;
-  expect(result).toBe("PreToolUse:Bash hook error: Policy.\nHINT: " + a);
+  expect((await deny("a")).result).toBe("PreToolUse:Bash hook error: Policy.\nHINT: " + a);
   expect(await description()).not.toContain("Coupled gate pointers:");
   io.hint = b;
   const refreshed = (await deny("b")).result;
