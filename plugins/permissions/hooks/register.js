@@ -192,7 +192,7 @@ async function recordDenial($, scope, tool, args, rawCwd) {
   for (const cand of targets) {
     if (/[$`~{}()]/.test(cand)) { scope.overflowed = true; continue; }
     if (/[*?[\]]/.test(cand)) { if (/(?:^|[\\/])\.\.(?:$|[\\/])/.test(cand) || (cand.includes("\\") && !isWinCtx(cand, realCwd))) { scope.overflowed = true; continue; } const sub = staticGlobSubdir(cand), sr = realCwd && sub ? await resolveCheckedPath($, sub, realCwd) : null, dir = sub ? (sr?.exists && sr.kind === "dir" ? sr.path : "") : realCwd; if (!dir) scope.overflowed = true; else { rememberDenial(scope, { pathKey: canonKey(dir), base: "", blockRead: true }); recorded += 1; } continue; }
-    const res = realCwd ? await resolveCheckedPath($, cand, realCwd, rawProt) : null; if (!res?.path || ((tool === "Bash" || tool === "PowerShell") && !res.exists && /[\s'"(){};|&<>:=,]/.test(cand))) { scope.overflowed = true; scope.rev++; } else { for (const p of new Set([res.path, res.lex, res.via].filter(Boolean))) { rememberDenial(scope, { pathKey: canonKey(p), base: basenameOf(p), blockRead }); recorded += 1; } }
+    const res = realCwd ? await resolveCheckedPath($, cand, realCwd) : null; if (!res?.path || ((tool === "Bash" || tool === "PowerShell") && !res.exists && /[\s'"(){};|&<>:=,]/.test(cand))) { scope.overflowed = true; scope.rev++; } else { for (const p of new Set([res.path, res.lex, res.via].filter(Boolean))) { rememberDenial(scope, { pathKey: canonKey(p), base: basenameOf(p), blockRead }); recorded += 1; } }
   }
   if (!recorded) scope.overflowed = true;
 }

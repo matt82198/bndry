@@ -31,6 +31,16 @@ function setupEnv(on: any, opts: { cwd?: string; dirs?: string[]; files?: string
 const chk = ($: any, tool: string, input: any, agentId?: string, ceiling?: string) => $.tool.check({ tool, input, ...(agentId ? { agentId } : {}), ...(ceiling !== undefined ? { ceiling } : {}) });
 const call = ($: any, tool: string, id: string, args: any, agentId?: string) => $.tool.call(agentId ? { tool, tool_use_id: id, agentId, args } : { tool, tool_use_id: id, args });
 
+test("recording a denied file appends guidance without overflowing the scope", async ($, on) => {
+  setupEnv(on, { cwd: "/repo" });
+  on("tool.call", () => ({ deny: "Permission denied" }));
+  const target = { file_path: "notes/private.txt" };
+  const denied = await call($, "Read", "ordinary-denial", target);
+  expect((await chk($, "Read", { file_path: "src/auth/login.ts" })).decision, "unrelated file in the same scope").toBe("allow");
+  expect((await chk($, "Read", target)).decision).toBe("ask");
+  expect(denied.deny ?? denied.result).toContain("Permission guidance:");
+});
+
 test("finding :38 Edit/Write asks when effective cwd is missing or relative", async ($, on) => { const env = setupEnv(on, { cwd: "" }); expect((await chk($, "Edit", { file_path: "settings.json" })).decision).toBe("ask"); expect((await chk($, "Write", { file_path: "src/app.ts" })).decision).toBe("ask"); env.cwd = "relative/dir"; expect((await chk($, "Edit", { file_path: "settings.json" })).decision).toBe("ask"); });
 test("finding :45 Edit/Write resolves ancestors with realpath and asks on symlinked protected dir or stat failure", async ($, on) => { setupEnv(on, { links: { "/repo/link-hooks": "/repo/.claude/hooks" }, dangling: ["/repo/dangling"], errors: { "/repo/unreadable": "EACCES" } }); for (const [t, p, exp] of [["Write", "link-hooks/new-gate.mjs", "ask"], ["Edit", "link-hooks/../settings.json", "ask"], ["Write", "dangling/out.ts", "ask"], ["Write", "unreadable/out.ts", "ask"], ["Edit", "src/auth/login.ts", "allow"]] as Array<[string, string, string]>) expect((await chk($, t, { file_path: p })).decision).toBe(exp); });
 test("finding :57 Bash/PowerShell has no read-only exemption by executable name", async ($, on) => { setupEnv(on); for (const [t, c] of [["Bash", "./cat .claude/settings.json"], ["Bash", "cat .claude/settings.json"], ["PowerShell", "Get-Content .claude\\settings.json"]]) expect((await chk($, t, { command: c })).decision).toBe("ask"); });
