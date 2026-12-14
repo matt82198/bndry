@@ -562,8 +562,12 @@ function walEntryError(cursor, headHash, e) {
   return computeWalEntryHash(e) === e.entryHash ? null : "broken_hash_chain";
 }
 
-function revokeStemReceipts(index, stem) {
-  for (const resolved of index.resolvedBySession.values()) resolved.delete(stem);
+function revokeStemEvidence(index, stem) {
+  for (const sessions of [index.resolvedBySession, index.activeBySessionTool, index.recentBySessionTool]) {
+    for (const stems of sessions.values()) stems.delete(stem);
+  }
+  for (const neighbor of index.edges.get(stem) ?? []) index.edges.get(neighbor).delete(stem);
+  index.edges.delete(stem);
 }
 
 export function applyWalEntry(index, e) {
@@ -590,7 +594,7 @@ function foldWalEntry(index, e) {
     if (!e.stem || !e.tool) return index;
     let rec = index.rules.get(e.stem);
     const changed = e.gateSha256 && e.gateSha256 !== rec?.gateSha256;
-    if (changed) revokeStemReceipts(index, e.stem);
+    if (changed) revokeStemEvidence(index, e.stem);
     if (!rec || rec.invalidated || changed) {
       // A denial can reveal a new gate before gate_changed arrives.
       const gateSha256 = e.gateSha256 || rec?.gateSha256 || "";
@@ -619,7 +623,9 @@ function foldWalEntry(index, e) {
     if (recent.size > WAL_COUPLING_WINDOW) recent.delete(recent.values().next().value);
   } else if (e.kind === "rerouted_ok") {
     const rec = index.rules.get(e.stem);
-    if (rec) { rec.reroutedOk += 1; rec.lastSeen = Math.max(rec.lastSeen, e.ts); }
+    if (!rec || rec.invalidated || rec.gateSha256 !== e.gateSha256) return index;
+    rec.reroutedOk += 1;
+    rec.lastSeen = Math.max(rec.lastSeen, e.ts);
     let res = index.resolvedBySession.get(e.sessionId);
     if (!res) { res = new Set(); index.resolvedBySession.set(e.sessionId, res); }
     if (e.stem) res.add(e.stem);
@@ -629,7 +635,7 @@ function foldWalEntry(index, e) {
     for (const rec of index.rules.values()) {
       if (((e.stem === "*" && rec.tool === e.tool) || rec.stem === e.stem) && (!e.gateSha256 || rec.gateSha256 !== e.gateSha256)) {
         rec.invalidated = true; rec.gateSha256 = e.gateSha256;
-        revokeStemReceipts(index, rec.stem);
+        revokeStemEvidence(index, rec.stem);
       }
     }
   }
@@ -725,13 +731,11 @@ export function formatCoupledPointer(tool, records) {
     reroutedOk += r.reroutedOk || 0; redenied += r.redenied || 0; count += r.count || 0;
     if (r.gateSha256 && r.lastSeen >= gateTs) { gateSha256 = r.gateSha256; gateTs = r.lastSeen; }
   }
-  // The synthetic digest identifies WAL rules only. It cannot name a Markdown file or anchor.
-  const bundleSha256 = cardSha256 ? "" : sha256Hex(records.map((r) => `${r.stem}|${r.rule}|${r.gateSha256}`).join("\n"));
+  // A shared WAL card hash is historical. Only extractGateCardPointers sees live headings.
+  const bundleSha256 = sha256Hex(records.map((r) => `${r.stem}|${r.rule}|${r.gateSha256}`).join("\n"));
   const lift = computeLiftScore(reroutedOk, redenied), demoted = redenied >= 2 && lift < 0.25;
   const tokens = `stems=${records.length},lift=${lift.toFixed(2)}${demoted ? ",demoted" : ""}`;
-  const pointer = cardSha256
-    ? `ptr:${bundleId}@${cardSha256.slice(0, 12)} -> ${GATE_CARDS_DIR_REL}/${String(tool).toLowerCase()}.md#${bundleId} [${tokens}]`
-    : `wal:${tool}:${bundleId}@${bundleSha256.slice(0, 12)} [${tokens}]`;
+  const pointer = `wal:${tool}:${bundleId}@${bundleSha256.slice(0, 12)} [${tokens}]`;
   return { bundleId, tool, stems, rules: records.map((r) => r.rule).filter(Boolean), cardSha256, bundleSha256, gateSha256, reroutedOk, redenied, count, lift, demoted, pointer };
 }
 
@@ -1496,15 +1500,15 @@ async function commitWalAppend($, snap, payloads, ownsClaim) {
   if (stat && typeof raw !== "string") return;
   const current = verifyWalSnapshot(raw, await safeStoreRead($, snap.walKey));
   if (!current.ok) return;
-  if (!containsWalHead(current.entries, snap.walIndex)) {
-    // Even a valid checkpoint cannot prove continuity past the retained window.
-    if (current.entries[0]?.seq > snap.walIndex.cursor + 1) {
-      snap.walStale = true;
-      snap.mode = "off";
-      snap.promotedByTool = {};
-    }
+  // A session that started at genesis must also pause after a history gap.
+  // An empty mirror on initial load is still valid and checked separately.
+  if (current.entries[0]?.seq > snap.walIndex.cursor + 1) {
+    snap.walStale = true;
+    snap.mode = "off";
+    snap.promotedByTool = {};
     return;
   }
+  if (!containsWalHead(current.entries, snap.walIndex)) return;
   if (!Number.isSafeInteger(current.cursor + payloads.length)) return;
   let { headHash, cursor } = current;
   const entries = payloads.map((payload) => {
@@ -1591,6 +1595,9 @@ function operationFingerprints(event, success = false) {
 export function register(on) {
   const scopes = new Map();
   let sessionToken = createSessionToken();
+  const eventSessionId = (event) =>
+    (typeof event?.sessionId === "string" && event.sessionId) ||
+    (typeof event?.session_id === "string" && event.session_id) || sessionToken;
   const learnState = { activeSnapshot: null, snapshotPromise: null };
   let storeChain = Promise.resolve();
 
@@ -1632,7 +1639,8 @@ export function register(on) {
       }
       let ptrHint = "";
       if (snap.mode === "auto" && !snap.walCorrupt) {
-        const ptrs = rankCoupledPointers(snap.walIndex, tool, { sessionId: sessionToken, ttlDays: snap.config.ttlDays }).filter((p) => !p.demoted).map((p) => p.pointer);
+        const sid = eventSessionId(event);
+        const ptrs = rankCoupledPointers(snap.walIndex, tool, { sessionId: sid, ttlDays: snap.config.ttlDays }).filter((p) => !p.demoted).map((p) => p.pointer);
         ptrHint = formatCoupledPointersHint(ptrs, MAX_PTR_BYTES);
       }
       const paragraph = ptrHint ? `\n\n${ptrHint}` : "";
@@ -1656,7 +1664,7 @@ export function register(on) {
     if (!hasEvidence) blocks = [...blocks, EVIDENCE_INVARIANT];
     const snap = await ensureSnapshot($, learnState);
     if (snap && snap.mode !== "off" && !snap.walCorrupt) {
-      const sid = (typeof event?.sessionId === "string" && event.sessionId) || (typeof event?.session_id === "string" && event.session_id) || sessionToken;
+      const sid = eventSessionId(event);
       const walPtrs = CONTEXT_GATE_TOOLS.flatMap((t) => rankCoupledPointers(snap.walIndex, t, { sessionId: sid, ttlDays: snap.config.ttlDays }).filter((p) => !p.demoted).map((p) => p.pointer));
       const allPtrs = [...new Set([...walPtrs, ...(snap.contextCardPointers ?? [])])];
       const text = formatCoupledPointersHint(allPtrs, 512);
@@ -1687,7 +1695,7 @@ export function register(on) {
     let answered = await next(event);
     if (!answered) return answered;
 
-    const sid = (typeof event?.sessionId === "string" && event.sessionId) || (typeof event?.session_id === "string" && event.session_id) || sessionToken;
+    const sid = eventSessionId(event);
     const obs = extractFailureObservation(event, answered);
     if (answered.deny !== undefined || answered.isError || obs) {
       let snap = null;
