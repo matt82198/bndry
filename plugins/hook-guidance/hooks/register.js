@@ -66,6 +66,7 @@ const MAX_WAL_ENTRIES = 128;
 const MAX_WAL_BYTES = 56 * 1024; // Include the store's JSON string escaping.
 const WAL_FILE_REL = ".claude/hook-guidance-wal.jsonl";
 export const WAL_GENESIS_HASH = "0".repeat(64);
+const WAL_COUPLING_WINDOW = 16, WAL_MAX_NEIGHBORS = 32;
 const WAL_KINDS = new Set(["deny", "rerouted_ok", "redenied", "gate_changed"]);
 // Only a leading, single-line header counts. Diagnostics may quote a gate anywhere else.
 const GATE_MARKER_RE = /^[ \t]*(?:Error:[ \t]*)?(?:(?:PreToolUse|PostToolUse|Stop|SubagentStop|SubagentHandback)(?::[A-Za-z0-9_.*-]+)?[ \t]+hook[ \t]+(?:error|blocked|denied|rejected)|permissionDecision[ \t]*[:=][ \t]*(?:deny|"deny"|'deny')|HOOK_GATE_DENY|\[gate:[A-Za-z0-9._-]+\])(?=$|[\s:;,])/i;
@@ -74,6 +75,14 @@ const FAILURE_CONFIG_REL = ".claude/failure-guidance.json";
 const FAILURE_CANDIDATES_KEY = "failure-guidance-candidates";
 const FAILURE_CANDIDATES_REL = ".claude/failure-candidates.json";
 const LEARNED_PREFIX = "Learned hook rules: ";
+const COUPLED_PTR_PREFIX = "Coupled gate pointers: ";
+// Match only our generated bundles so other hooks can add text before or after the hint.
+const BUNDLE_PTR = /(?:wal:\w+:|ptr:)bundle-[a-f0-9]{8}@[a-f0-9]{12}(?: -> \S+)? \[stems=\d+,lift=\d\.\d{2}\]/.source;
+const DESCRIPTION_PTR_HINT = new RegExp(`\n\n${COUPLED_PTR_PREFIX}${BUNDLE_PTR}(?: \\| ${BUNDLE_PTR})*`);
+const GATE_CARDS_DIR_REL = ".claude/gate-cards";
+const MAX_GATE_CARD_BYTES = 65536;
+const CONTEXT_GATE_TOOLS = Object.freeze(["Stop", "SubagentHandback"]);
+const MAX_PTR_BYTES = 350;
 const KNOWN_SHAPES_PREFIX = "Known command shapes: ";
 const MAX_FAILURE_DESCRIBE_BYTES = 450;
 const MAX_FAILURE_ENTRIES = 64;
@@ -531,7 +540,7 @@ export function parseAndVerifyWal(raw) {
 }
 
 export function createWalIndex() {
-  return { cursor: 0, headHash: WAL_GENESIS_HASH, rules: new Map(), activeBySessionTool: new Map(), resolvedBySession: new Map(), edges: new Map() };
+  return { cursor: 0, headHash: WAL_GENESIS_HASH, rules: new Map(), activeBySessionTool: new Map(), recentBySessionTool: new Map(), resolvedBySession: new Map(), edges: new Map() };
 }
 
 function walEntryError(cursor, headHash, e) {
@@ -553,9 +562,24 @@ function walEntryError(cursor, headHash, e) {
   return computeWalEntryHash(e) === e.entryHash ? null : "broken_hash_chain";
 }
 
+function revokeStemReceipts(index, stem) {
+  for (const resolved of index.resolvedBySession.values()) resolved.delete(stem);
+}
+
 export function applyWalEntry(index, e) {
   if (!index || walEntryError(index.cursor, index.headHash, e)) return index;
   return foldWalEntry(index, e);
+}
+
+function rememberNeighbor(edges, stem, neighbor) {
+  let links = edges.get(stem);
+  if (!links) { links = new Set(); edges.set(stem, links); }
+  links.delete(neighbor);
+  links.add(neighbor);
+  if (links.size <= WAL_MAX_NEIGHBORS) return;
+  const oldest = links.values().next().value;
+  links.delete(oldest);
+  edges.get(oldest).delete(stem);
 }
 
 function foldWalEntry(index, e) {
@@ -565,7 +589,9 @@ function foldWalEntry(index, e) {
   if (e.kind === "deny" || e.kind === "redenied") {
     if (!e.stem || !e.tool) return index;
     let rec = index.rules.get(e.stem);
-    if (!rec || rec.invalidated || (e.gateSha256 && e.gateSha256 !== rec.gateSha256)) {
+    const changed = e.gateSha256 && e.gateSha256 !== rec?.gateSha256;
+    if (changed) revokeStemReceipts(index, e.stem);
+    if (!rec || rec.invalidated || changed) {
       // A denial can reveal a new gate before gate_changed arrives.
       const gateSha256 = e.gateSha256 || rec?.gateSha256 || "";
       rec = { stem: e.stem, tool: e.tool, rule: e.rule, count: 0, sessions: [], firstSeen: e.ts, lastSeen: e.ts, reroutedOk: 0, redenied: 0, gateSha256, cardSha256: e.cardSha256, invalidated: false };
@@ -574,12 +600,23 @@ function foldWalEntry(index, e) {
     rec.count += 1;
     if (e.kind === "redenied") rec.redenied += 1;
     if (e.rule) rec.rule = e.rule;
-    if (e.cardSha256) rec.cardSha256 = e.cardSha256;
+    rec.cardSha256 = e.cardSha256 || "";
     rec.invalidated = false; rec.firstSeen = Math.min(rec.firstSeen, e.ts); rec.lastSeen = Math.max(rec.lastSeen, e.ts);
     if (e.sessionId && !rec.sessions.includes(e.sessionId)) rec.sessions.push(e.sessionId);
+    index.resolvedBySession.get(e.sessionId)?.delete(e.stem);
     let active = index.activeBySessionTool.get(stKey);
     if (!active) { active = new Set(); index.activeBySessionTool.set(stKey, active); }
     active.add(e.stem);
+    // Receipts need all pending stems, coupling only the most recent ones.
+    let recent = index.recentBySessionTool.get(stKey);
+    if (!recent) { recent = new Set(); index.recentBySessionTool.set(stKey, recent); }
+    recent.delete(e.stem);
+    for (const prevStem of recent) {
+      rememberNeighbor(index.edges, prevStem, e.stem);
+      rememberNeighbor(index.edges, e.stem, prevStem);
+    }
+    recent.add(e.stem);
+    if (recent.size > WAL_COUPLING_WINDOW) recent.delete(recent.values().next().value);
   } else if (e.kind === "rerouted_ok") {
     const rec = index.rules.get(e.stem);
     if (rec) { rec.reroutedOk += 1; rec.lastSeen = Math.max(rec.lastSeen, e.ts); }
@@ -587,10 +624,12 @@ function foldWalEntry(index, e) {
     if (!res) { res = new Set(); index.resolvedBySession.set(e.sessionId, res); }
     if (e.stem) res.add(e.stem);
     index.activeBySessionTool.get(stKey)?.delete(e.stem);
+    index.recentBySessionTool.get(stKey)?.delete(e.stem);
   } else if (e.kind === "gate_changed") {
     for (const rec of index.rules.values()) {
       if (((e.stem === "*" && rec.tool === e.tool) || rec.stem === e.stem) && (!e.gateSha256 || rec.gateSha256 !== e.gateSha256)) {
         rec.invalidated = true; rec.gateSha256 = e.gateSha256;
+        revokeStemReceipts(index, rec.stem);
       }
     }
   }
@@ -648,6 +687,104 @@ export function selectPromotedFromWalIndex(index, config, nowMs = Date.now()) {
     if (chosen.length) out[tool] = chosen;
   }
   return out;
+}
+
+export function computeLiftScore(reroutedOk, redenied) {
+  const ok = Number(reroutedOk) || 0, red = Number(redenied) || 0;
+  return ok + red > 0 ? ok / (ok + red) : 0.5;
+}
+
+export function isSuppressedInSession(index, sessionId, stems) {
+  const res = sessionId ? index?.resolvedBySession?.get(sessionId) : null;
+  if (!res || !res.size) return false;
+  if (typeof stems === "string") return res.has(stems);
+  return Array.isArray(stems) && stems.length > 0 && stems.every((s) => res.has(s));
+}
+
+export function getCoupledBundle(index, stem, cutoff = -Infinity) {
+  const root = index?.rules?.get(stem);
+  if (!root || root.invalidated) return [];
+  const seen = new Set([stem]), out = [];
+  for (const cur of seen) {
+    const rec = index.rules.get(cur);
+    if (!rec || rec.invalidated || rec.tool !== root.tool || rec.lastSeen < cutoff) continue;
+    out.push(rec);
+    for (const nxt of index.edges.get(cur) ?? []) seen.add(nxt);
+  }
+  return out.sort((a, b) => a.stem.localeCompare(b.stem));
+}
+
+export function formatCoupledPointer(tool, records) {
+  const stems = records.map((r) => r.stem).sort();
+  const bundleId = `bundle-${sha256Hex(stems.join("|")).slice(0, 8)}`;
+  const firstHash = records[0]?.cardSha256;
+  const cardSha256 = typeof firstHash === "string" && /^[a-f0-9]{64}$/i.test(firstHash)
+    && records.every((r) => r.cardSha256 === firstHash) ? firstHash : "";
+  let reroutedOk = 0, redenied = 0, count = 0, gateSha256 = "", gateTs = -1;
+  for (const r of records) {
+    reroutedOk += r.reroutedOk || 0; redenied += r.redenied || 0; count += r.count || 0;
+    if (r.gateSha256 && r.lastSeen >= gateTs) { gateSha256 = r.gateSha256; gateTs = r.lastSeen; }
+  }
+  // The synthetic digest identifies WAL rules only. It cannot name a Markdown file or anchor.
+  const bundleSha256 = cardSha256 ? "" : sha256Hex(records.map((r) => `${r.stem}|${r.rule}|${r.gateSha256}`).join("\n"));
+  const lift = computeLiftScore(reroutedOk, redenied), demoted = redenied >= 2 && lift < 0.25;
+  const tokens = `stems=${records.length},lift=${lift.toFixed(2)}${demoted ? ",demoted" : ""}`;
+  const pointer = cardSha256
+    ? `ptr:${bundleId}@${cardSha256.slice(0, 12)} -> ${GATE_CARDS_DIR_REL}/${String(tool).toLowerCase()}.md#${bundleId} [${tokens}]`
+    : `wal:${tool}:${bundleId}@${bundleSha256.slice(0, 12)} [${tokens}]`;
+  return { bundleId, tool, stems, rules: records.map((r) => r.rule).filter(Boolean), cardSha256, bundleSha256, gateSha256, reroutedOk, redenied, count, lift, demoted, pointer };
+}
+
+function appendDenialRules(text, ptr, snap, stem, denialRule) {
+  const { maxRulesPerTool, maxBytesPerTool } = snap.config;
+  const header = (text ? "\n\n" : "") + ptr.pointer;
+  if (utf8ByteLength(header) > maxBytesPerTool) return text;
+  const neighbors = [...(snap.walIndex.edges.get(stem) ?? [])].reverse();
+  const live = new Set(ptr.stems);
+  const rules = neighbors.filter(key => live.has(key)).map(key => snap.walIndex.rules.get(key)?.rule);
+  return text + (formatCoupledPointersHint([denialRule, ...rules], maxBytesPerTool, header + "\n", maxRulesPerTool) || header);
+}
+
+export function rankCoupledPointers(index, tool, options = {}) {
+  if (!index?.rules?.size || typeof tool !== "string" || !tool) return [];
+  const nowMs = Number.isFinite(Number(options.nowMs)) ? Number(options.nowMs) : Date.now();
+  const ttlDays = toBoundInt(options.ttlDays, DEFAULT_LEARNING_CONFIG.ttlDays, 1, 365);
+  const sessionId = typeof options.sessionId === "string" ? options.sessionId : "";
+  const cutoff = nowMs - ttlDays * MS_PER_DAY;
+  const visited = new Set(), bundles = [];
+  for (const rec of index.rules.values()) {
+    if (rec.tool !== tool || rec.invalidated || rec.lastSeen < cutoff || visited.has(rec.stem)) continue;
+    const comp = getCoupledBundle(index, rec.stem, cutoff);
+    for (const r of comp) visited.add(r.stem);
+    if (comp.length < 2 || isSuppressedInSession(index, sessionId, comp.map((r) => r.stem))) continue;
+    bundles.push(formatCoupledPointer(tool, comp));
+  }
+  return bundles.sort((a, b) => (Number(a.demoted) - Number(b.demoted)) || (b.lift - a.lift) || (b.reroutedOk - a.reroutedOk) || (b.count - a.count) || a.bundleId.localeCompare(b.bundleId));
+}
+
+export function extractGateCardPointers(tool, content) {
+  if (typeof content !== "string" || !content.trim()) return [];
+  const sha12 = sha256Hex(content).slice(0, 12), t = String(tool).toLowerCase(), out = [];
+  for (const line of content.split(/\r?\n/, 200)) {
+    const m = line.match(/^##\s+(.+?)\s*$/);
+    if (!m || SECRET_TOKEN_RE.test(m[1])) continue;
+    const slug = m[1].toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
+    if (!slug || SECRET_TOKEN_RE.test(slug)) continue;
+    const ptr = `ptr:${slug}@${sha12} -> ${GATE_CARDS_DIR_REL}/${t}.md#${slug} [card]`;
+    if (!out.includes(ptr)) { out.push(ptr); if (out.length >= 8) break; }
+  }
+  return out;
+}
+
+export function formatCoupledPointersHint(pointers, maxBytes = MAX_PTR_BYTES, prefix = COUPLED_PTR_PREFIX, limit = Infinity) {
+  if (!Array.isArray(pointers) || !pointers.length || maxBytes <= utf8ByteLength(prefix)) return "";
+  const chosen = [];
+  for (const p of pointers) {
+    if (chosen.length >= limit) break;
+    if (typeof p !== "string" || !p.trim()) continue;
+    if (utf8ByteLength(`${prefix}${[...chosen, p].join(" | ")}`) <= maxBytes) chosen.push(p);
+  }
+  return chosen.length ? `${prefix}${chosen.join(" | ")}` : "";
 }
 
 const SECRET_TOKEN_RE =
@@ -1235,12 +1372,20 @@ async function loadLearningSnapshot($) {
   const walPath = cwd ? resolvePath(WAL_FILE_REL, cwd, win) : "";
   // The old unscoped mirror has no trustworthy workspace identity.
   const walKey = WAL_STORE_PREFIX + (walPath ? sha256Hex(canonKey(walPath, win)) : "store-only");
-  const [parsedFile, parsedFailures, walStat] = await Promise.all([
+  const [cardStats, parsedFile, parsedFailures, walStat] = await Promise.all([
+    Promise.all(CONTEXT_GATE_TOOLS.map(async (t) => {
+      const p = cwd ? resolvePath(`${GATE_CARDS_DIR_REL}/${t.toLowerCase()}.md`, cwd, win) : "";
+      const st = p && await safeStat($, p);
+      if (st?.kind !== "file" || !Number.isSafeInteger(st.size) || st.size < 0 || st.size > MAX_GATE_CARD_BYTES) return;
+      const raw = await safeRead($, p);
+      if (raw && raw.length <= MAX_GATE_CARD_BYTES && utf8ByteLength(raw) <= MAX_GATE_CARD_BYTES) return raw;
+    })),
     readJsonFileIfSmall($, LEARN_CONFIG_REL, cwd, 0),
     readJsonFileIfSmall($, FAILURE_CONFIG_REL, cwd, 65536),
     statWal($, walPath),
   ]);
   const walFileRaw = walStat?.kind === "file" ? await safeRead($, walPath) : undefined;
+  const contextCardPointers = CONTEXT_GATE_TOOLS.flatMap((t, i) => extractGateCardPointers(t, cardStats[i]));
   const config = normalizeLearningConfig(parsedFile, envMode);
   const failureEntries = Object.freeze(normalizeFailureCatalog(parsedFailures));
   const verified = walStat && (walStat.kind !== "file" || typeof walFileRaw !== "string")
@@ -1252,7 +1397,7 @@ async function loadLearningSnapshot($) {
     legacyPromoted = selectPromotedRules(await safeStoreGet($, LEARN_STORE_KEY), config);
     promotedByTool = selectSessionPromotions(walIndex, config, legacyPromoted);
   }
-  return { mode: config.mode, config, promotedByTool, legacyPromoted, failureEntries, walIndex, walCorrupt: !verified.ok, walPath, walKey };
+  return { mode: config.mode, config, promotedByTool, legacyPromoted, failureEntries, walIndex, walCorrupt: !verified.ok, walPath, walKey, contextCardPointers };
 }
 
 async function safeStoreRead($, key) {
@@ -1414,6 +1559,7 @@ function ensureSnapshot($, state, force = false) {
         walIndex: createWalIndex(),
         walCorrupt: true, // An uninitialized WAL must never seed a new chain.
         walPath: "",
+        contextCardPointers: [],
       };
       state.activeSnapshot = fallback;
       if (state.snapshotPromise === pending) state.snapshotPromise = null;
@@ -1484,6 +1630,15 @@ export function register(on) {
           description = `${description}\n\n${learnedHint}`;
         }
       }
+      let ptrHint = "";
+      if (snap.mode === "auto" && !snap.walCorrupt) {
+        const ptrs = rankCoupledPointers(snap.walIndex, tool, { sessionId: sessionToken, ttlDays: snap.config.ttlDays }).filter((p) => !p.demoted).map((p) => p.pointer);
+        ptrHint = formatCoupledPointersHint(ptrs, MAX_PTR_BYTES);
+      }
+      const paragraph = ptrHint ? `\n\n${ptrHint}` : "";
+      description = DESCRIPTION_PTR_HINT.test(description)
+        ? description.replace(DESCRIPTION_PTR_HINT, paragraph)
+        : description + paragraph;
 
       if (defer) return { ...base, description, isDeferred: true };
       return description === base.description ? base : { ...base, description };
@@ -1493,14 +1648,21 @@ export function register(on) {
   on("prompt.context", async ($, event, next) => {
     const base = withSessionNotice(await next(event), learnState.activeSnapshot);
     if (!Array.isArray(base?.blocks)) return base;
-    if (
-      base.blocks.some(
-        (block) => block.name === EVIDENCE_INVARIANT.name && block.text === EVIDENCE_INVARIANT.text,
-      )
-    ) {
-      return base;
+    // The host can return our previous context. Rebuild its pointer block even when none qualify.
+    const pointerName = "coupled-gate-pointers";
+    let blocks = base.blocks.filter((block) => block.name !== pointerName);
+    if (blocks.length === base.blocks.length) blocks = base.blocks;
+    const hasEvidence = blocks.some(b => b.name === EVIDENCE_INVARIANT.name && b.text === EVIDENCE_INVARIANT.text);
+    if (!hasEvidence) blocks = [...blocks, EVIDENCE_INVARIANT];
+    const snap = await ensureSnapshot($, learnState);
+    if (snap && snap.mode !== "off" && !snap.walCorrupt) {
+      const sid = (typeof event?.sessionId === "string" && event.sessionId) || (typeof event?.session_id === "string" && event.session_id) || sessionToken;
+      const walPtrs = CONTEXT_GATE_TOOLS.flatMap((t) => rankCoupledPointers(snap.walIndex, t, { sessionId: sid, ttlDays: snap.config.ttlDays }).filter((p) => !p.demoted).map((p) => p.pointer));
+      const allPtrs = [...new Set([...walPtrs, ...(snap.contextCardPointers ?? [])])];
+      const text = formatCoupledPointersHint(allPtrs, 512);
+      if (text) blocks = [...blocks, { name: pointerName, text }];
     }
-    return { ...base, blocks: [...base.blocks, EVIDENCE_INVARIANT] };
+    return blocks === base.blocks ? base : { ...base, blocks };
   });
 
   on("session.start", async ($, event, next) => {
@@ -1522,7 +1684,7 @@ export function register(on) {
   });
 
   on("tool.call", { tool: [...LEARNABLE_TOOLS] }, async ($, event, next) => {
-    const answered = await next(event);
+    let answered = await next(event);
     if (!answered) return answered;
 
     const sid = (typeof event?.sessionId === "string" && event.sessionId) || (typeof event?.session_id === "string" && event.session_id) || sessionToken;
@@ -1546,6 +1708,15 @@ export function register(on) {
                 snap.pendingOperations.set(JSON.stringify([sid, event.tool, stem]), operationFingerprints(event)[0]);
               }).catch(() => {});
               await storeChain;
+              const cutoff = Date.now() - snap.config.ttlDays * MS_PER_DAY;
+              const bundleRecs = snap.mode === "off" ? [] : getCoupledBundle(snap.walIndex, stem, cutoff);
+              if (bundleRecs.length >= 2 && !isSuppressedInSession(snap.walIndex, sid, bundleRecs.map((r) => r.stem))) {
+                const ptr = formatCoupledPointer(event?.tool, bundleRecs);
+                const field = typeof answered.result === "string" ? "result" : typeof answered.text === "string" ? "text" : typeof answered.deny === "string" ? "deny" : "";
+                if (field && !answered[field].includes(ptr.pointer)) {
+                  answered = { ...answered, [field]: appendDenialRules(answered[field], ptr, snap, stem, denialRule) };
+                }
+              }
             }
           }
         }
