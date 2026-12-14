@@ -1,0 +1,12 @@
+{
+  "name": "permissions",
+  "version": "0.1.0",
+  "license": "MIT",
+  "description": "Permission governance for Claude Code: allow/ask/deny tiers, narrow allowlists, never-auto-allow boundaries, and anti-workaround denial requests.",
+  "network": {
+    "hosts": []
+  },
+  "author": {
+    "name": "Matt Culliton"
+  }
+}

@@ -1,30 +1,26 @@
-# hook-guidance 0.6.1
+# hook-guidance 0.7.0
 
-This Claude Code plugin adds guidance to built-in tool descriptions, selected tool results and the prompt context. It leaves enforcement to your permission settings and validators.
-
-## Dispatch and review
-
-Agent, Task, Bash and PowerShell remind Claude to check the team roster if present before dispatching simple, well-scoped work to available headless workers. If the project uses a ledger, record decisions, failures and handbacks there.
-
-If no verifier is designated, Claude checks the evidence. Report any unavailable independent review as a gap.
-
-For every PR, get an in-context review and a separate blind review of the same commit. Rank the findings. The verifier checks the evidence against the current PR head and decides readiness. Repeat the reviews when the head changes. These hints do not start workers, update a ledger or run a review.
+This Claude Code plugin adds mechanical guidance to built-in tool descriptions, selected tool results and the prompt context. It leaves enforcement to your permission settings and validators, and leaves subjective PR review, worker routing, and grant policies to dedicated workflow plugins.
 
 ## When hints appear
 
-- **Agent, Task and SendMessage** stay deferred until discovery. Agent and Task include dispatch instructions. SendMessage reminds Claude to wait for a worker with a pending message.
+- **Agent, Task and SendMessage** stay deferred until discovery. SendMessage reminds Claude to wait for a worker with a pending message; Agent and Task carry only learned hook rules or structured failure guidance when present.
 - **Edit and Write** remind Claude to Read the exact file before editing or overwriting it. A new file can be written directly.
-- **Bash and PowerShell** include dispatch and review guidance and remind Claude to confirm sensitive actions with the user.
+- **Bash and PowerShell** preserve eager placement and carry structured known command shapes and learned hook rules.
 - **Bash, PowerShell and Grep results** can flag up to three existing unread files per call. Read history and prior cues are tracked separately for each agent and reset on session start.
 - **Prompt context** includes one reminder to check fresh evidence before reporting a state.
 
 ## Adaptive learning
 
-The plugin extracts short rules from recurring policy denials, preferring explicit `HINT:` lines. It sanitizes common path and secret patterns, limits rules to 160 characters and stores up to 64 entries in `$.store`, tracking up to eight sessions per entry. Keep sensitive data out of denial messages.
+The plugin extracts short rules from recurring policy denials, preferring explicit `HINT:` lines. It sanitizes common path and secret patterns and limits rules to 160 characters. The plugin records observations in a write-ahead log at `.claude/hook-guidance-wal.jsonl` and mirrors the log in `$.store`. If it cannot create the file, it can use `$.store` alone. Keep sensitive data out of denial messages.
 
-- `auto` records denials and promotes qualifying rules into tool descriptions. The snapshot stays fixed for the session, so new observations affect later sessions.
+- `auto` records denials and promotes qualifying rules immediately. The next `tool.describe` call for that tool can include the new rule in the same session. Changing a tool description can invalidate the prompt cache.
 - `observe` records denials without adding learned rules.
 - `off` disables learning and learned hints while preserving stored rules and static guidance.
+
+### If learning stops after a crash
+
+A writer keeps its claim while updating both the log and its mirror. An active claim has value `0` and never expires. If the writer dies mid-write, new observations can be skipped. Before removing a stale claim, stop all plugin sessions for that workspace and back up the log and mirror. Confirm the owner has exited and identify the exact workspace key before clearing only its abandoned `-writer-` entry in the plugin store. Keep both history copies intact. A completed writer whose claim could not be removed becomes eligible for automatic cleanup after 60 seconds if the retirement timestamp was saved.
 
 ### Optional `.claude/hook-guidance.json`
 
@@ -48,6 +44,27 @@ A valid `HOOK_GUIDANCE_LEARN` value overrides the configured mode. For example, 
 ```bash
 HOOK_GUIDANCE_LEARN=observe claude
 HOOK_GUIDANCE_LEARN=off claude
+```
+
+### Learning history and recovery
+
+Once a write succeeds, the log keeps the newest observations that fit within 128 entries and 56 KiB including JSON escaping. These are plugin limits. The store may enforce a smaller limit. A batch that cannot fit on its own is skipped in full.
+
+After the first trim, the first retained row records the preceding hash. Sequence numbers stay absolute. Verification covers the retained rows and checks the shared head against the mirror when available. This cannot authenticate discarded history or detect replacement of both copies by someone who can rewrite them.
+
+Promotions use only the retained observations. Compaction disables fallback to the legacy store so an old rule cannot reappear after its invalidation record expires. If another writer advances beyond your session’s retained history, learning pauses and the next prompt displays a warning. Start a fresh session to reload the log. Skipped observations are not replayed. Older versions of the plugin cannot read a compacted log.
+
+## Command failure guidance & intake
+
+Structured entries in shipped defaults and `.claude/failure-guidance.json` append `Known command shapes:` hints to `Bash`/`PowerShell` descriptions and `Failure guidance [<id>]:` remediation blocks when a matching command exits nonzero. Unmatched nonzero command exits record sanitized candidates in `$.store` (`failure-guidance-candidates`, up to 32 entries) without auto-promoting.
+
+Promote or manage entries with the deterministic intake command from your project directory:
+
+```bash
+npm --prefix ./node_modules/@matt82198/hook-guidance run intake -- add --id acr-codex-review-model-id --tool Bash,PowerShell \
+  --command-include aesop-code-review --command-include pr-check --flag-value --review-model=codex,codex:gpt-6.2-astra --exit-code 2 \
+  --substring "Codex rejected model" --passing-shape "Pass an explicit supported model ID: aesop-code-review pr-check ... --review-model codex:gpt-6.3-astra"
+npm --prefix ./node_modules/@matt82198/hook-guidance run intake -- list
 ```
 
 ## Quick Install
@@ -77,4 +94,4 @@ claude plugin test plugins/hook-guidance
 
 ## Customization
 
-Edit the top-level constants in [`hooks/register.js`](https://github.com/matt82198/hook-guidance/blob/main/plugins/hook-guidance/hooks/register.js) (`CAPABILITIES`, `DEFAULT_LEARNING_CONFIG`, `DISPATCH_HINT`, `HARD_STOPS_HINT`, `DEFERRED_HINTS`, `EAGER_HINTS`, `EVIDENCE_INVARIANT`) and update [`guidance.test.ts`](https://github.com/matt82198/hook-guidance/blob/main/plugins/hook-guidance/guidance.test.ts).
+Edit the top-level constants in [`hooks/register.js`](https://github.com/matt82198/hook-guidance/blob/main/plugins/hook-guidance/hooks/register.js) (`CAPABILITIES`, `DEFAULT_LEARNING_CONFIG`, `DEFERRED_HINTS`, `EAGER_HINTS`, `EVIDENCE_INVARIANT`) and update [`guidance.test.ts`](https://github.com/matt82198/hook-guidance/blob/main/plugins/hook-guidance/guidance.test.ts).
