@@ -1291,17 +1291,17 @@ async function loadLearningSnapshot($) {
   const walPath = cwd ? resolvePath(WAL_FILE_REL, cwd, win) : "";
   // The old unscoped mirror has no trustworthy workspace identity.
   const walKey = WAL_STORE_PREFIX + (walPath ? sha256Hex(canonKey(walPath, win)) : "store-only");
-  const [parsedFile, parsedFailures, walStat, ...cardStats] = await Promise.all([
-    readJsonFileIfSmall($, LEARN_CONFIG_REL, cwd, 0),
-    readJsonFileIfSmall($, FAILURE_CONFIG_REL, cwd, 65536),
-    walPath ? $.fs.stat(walPath) : undefined,
-    ...CONTEXT_GATE_TOOLS.map(async (t) => {
+  const [cardStats, parsedFile, parsedFailures, walStat] = await Promise.all([
+    Promise.all(CONTEXT_GATE_TOOLS.map(async (t) => {
       const p = cwd ? resolvePath(`${GATE_CARDS_DIR_REL}/${t.toLowerCase()}.md`, cwd, win) : "";
       const st = p && await safeStat($, p);
       if (st?.kind !== "file" || !Number.isSafeInteger(st.size) || st.size < 0 || st.size > MAX_GATE_CARD_BYTES) return;
       const raw = await safeRead($, p);
       if (raw && raw.length <= MAX_GATE_CARD_BYTES && utf8ByteLength(raw) <= MAX_GATE_CARD_BYTES) return raw;
-    }),
+    })),
+    readJsonFileIfSmall($, LEARN_CONFIG_REL, cwd, 0),
+    readJsonFileIfSmall($, FAILURE_CONFIG_REL, cwd, 65536),
+    walPath ? $.fs.stat(walPath) : undefined,
   ]);
   const walFileRaw = walStat?.kind === "file" ? await safeRead($, walPath) : undefined;
   const contextCardPointers = CONTEXT_GATE_TOOLS.flatMap((t, i) => extractGateCardPointers(t, cardStats[i]));
