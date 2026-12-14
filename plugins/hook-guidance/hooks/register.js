@@ -1096,6 +1096,17 @@ async function safeStat($, target) {
   }
 }
 
+// Only a confirmed missing WAL may be initialized from the mirror or genesis.
+async function statWal($, path) {
+  if (!path) return undefined;
+  try {
+    return await $.fs.stat(path);
+  } catch (error) {
+    if (error?.code === "ENOENT") return undefined;
+    throw error;
+  }
+}
+
 async function safeRead($, target) {
   try {
     const content = await $.fs.read(target);
@@ -1180,7 +1191,7 @@ async function loadLearningSnapshot($) {
   const [parsedFile, parsedFailures, walStat] = await Promise.all([
     readJsonFileIfSmall($, LEARN_CONFIG_REL, cwd, 0),
     readJsonFileIfSmall($, FAILURE_CONFIG_REL, cwd, 65536),
-    walPath ? $.fs.stat(walPath) : undefined,
+    statWal($, walPath),
   ]);
   const walFileRaw = walStat?.kind === "file" ? await safeRead($, walPath) : undefined;
   const config = normalizeLearningConfig(parsedFile, envMode);
@@ -1267,7 +1278,7 @@ export async function withWalWriter($, snap, payloads) {
 
 async function commitWalAppend($, snap, payloads, ownsClaim) {
   // Only a verified extension of this session history may advance the cursor.
-  const stat = snap.walPath ? await $.fs.stat(snap.walPath) : undefined;
+  const stat = await statWal($, snap.walPath);
   if (stat && stat.kind !== "file") return;
   const raw = stat ? await $.fs.read(snap.walPath) : undefined;
   if (stat && typeof raw !== "string") return;

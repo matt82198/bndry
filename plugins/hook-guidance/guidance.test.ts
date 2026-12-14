@@ -497,7 +497,7 @@ test("bounded store enforces 64 entries max, 8 sessions per entry, TTL expiry, a
   expect(formatted.startsWith("Learned hook rules: ")).toBe(true);
 });
 
-test("adaptive learning enforces prompt-cache invariance and multi-session promotion across modes auto, observe, and off", async ($, on) => {
+test("adaptive learning promotes rules mid-session in auto, only records in observe, and does neither in off", async ($, on) => {
   const storeMem = new Map<string, any>();
   let learnConfigJson: string | undefined = JSON.stringify({
     learning: { mode: "auto", minCount: 2, minSessions: 2, maxRulesPerTool: 3, maxBytesPerTool: 350, ttlDays: 14 },
@@ -535,7 +535,7 @@ test("adaptive learning enforces prompt-cache invariance and multi-session promo
       : { result: "ok", isError: false },
   );
 
-  // Session 1: 2 denials in the same session -> minSessions not met AND cache must stay invariant
+  // Two denials in the first session meet minCount but fall short of minSessions.
   await ($.session as any).start({ source: "startup", cwd: "/work/app" });
   const bashS1 = await $.tool.describe({ tool: "Bash", description: "Core Bash", provider: core });
   expect(bashS1.description).not.toContain("Learned hook rules:");
@@ -545,7 +545,7 @@ test("adaptive learning enforces prompt-cache invariance and multi-session promo
     bashS1.description,
   );
 
-  // Session 2: denial on Bash meets minCount+minSessions and folds into live snapshot mid-session!
+  // The first Bash denial in the second session triggers promotion immediately.
   await ($.session as any).start({ source: "startup", cwd: "/work/app" });
   const bashS2Before = await $.tool.describe({ tool: "Bash", description: "Core Bash", provider: core });
   expect(bashS2Before.description).not.toContain("Learned hook rules:");
@@ -555,7 +555,7 @@ test("adaptive learning enforces prompt-cache invariance and multi-session promo
   const agentS2 = await $.tool.describe({ tool: "Agent", description: "Core Agent", provider: core });
   expect(agentS2.description).not.toContain("Learned hook rules:");
 
-  // Session 3 (auto): Bash learned rule from Sessions 1-2 is now active at session.start!
+  // The promoted rule persists into the third session.
   await ($.session as any).start({ source: "startup", cwd: "/work/app" });
   const bashS3 = await $.tool.describe({ tool: "Bash", description: "Core Bash", provider: core });
   expect(bashS3.isDeferred).toBe(false);
@@ -1140,7 +1140,7 @@ test("mid-session WAL mirrors denials and matching retries and rejects corruptio
   expect(await description()).not.toContain("Learned hook rules:");
 });
 
-function sharedWalHarness() {
+function sharedWalHarness(beforeWalStat?: () => void) {
   const files = new Map<string, string>();
   const store = new Map<string, any>();
   async function open(sessionId: string, cwd: string) {
@@ -1148,7 +1148,10 @@ function sharedWalHarness() {
     const $ = {
       session: { cwd: async () => cwd },
       fs: {
-        stat: async (path: string) => files.has(path) ? { kind: "file" } : undefined,
+        stat: async (path: string) => {
+          if (path.endsWith("/hook-guidance-wal.jsonl")) beforeWalStat?.();
+          return files.has(path) ? { kind: "file" } : undefined;
+        },
         read: async (path: string) => files.get(path),
         write: async (path: string, value: string) => { files.set(path, value); },
       },
@@ -1160,12 +1163,42 @@ function sharedWalHarness() {
       },
     };
     await handlers.find(h => h.name === "session.start")!.fn($, { sessionId }, async () => ({}));
-    return () => handlers.find(h => h.name === "tool.call")!.fn($, { tool: "Bash" }, async () =>
+    const deny = () => handlers.find(h => h.name === "tool.call")!.fn($, { tool: "Bash" }, async () =>
       ({ isError: true, result: "PreToolUse:Bash hook error: Policy.\nHINT: Run lint before commit." }));
+    const describe = () => describeHandler(handlers, "Bash")($, { provider: core }, async () => ({ description: "Core Bash" }));
+    return Object.assign(deny, { describe });
   }
   const file = (cwd: string) => files.get(cwd + "/.claude/hook-guidance-wal.jsonl");
   return { store, open, file, files };
 }
+
+test("ENOENT at snapshot and first append still creates and mirrors a verified WAL", async () => {
+  const cwd = "/work/new";
+  const { open, file, store, files } = sharedWalHarness(() => {
+    if (!file(cwd)) throw Object.assign(new Error("stat failed"), { code: "ENOENT" });
+  });
+  files.set(cwd + "/.claude/hook-guidance.json", JSON.stringify({ learning: { minCount: 1, minSessions: 1 } }));
+  const deny = await open("first", cwd);
+  await deny();
+  const verified = hookGuidance.parseAndVerifyWal(file(cwd));
+  expect([verified.ok, verified.cursor, [...store.values()]]).toEqual([true, 1, [file(cwd)]]);
+  expect((await deny.describe()).description).toContain("Learned hook rules: Run lint before commit.");
+});
+
+test("ambiguous WAL stat failures block writes at snapshot and append", async () => {
+  const cwd = "/work/blocked";
+  for (const code of ["EACCES", "EIO", undefined]) {
+    for (const failAt of [1, 2]) {
+      let calls = 0;
+      const { open, file, store } = sharedWalHarness(() => {
+        if (++calls === failAt) throw Object.assign(new Error("stat failed"), { code });
+      });
+      const deny = await open("blocked", cwd);
+      await deny();
+      expect([calls, file(cwd), store.size]).toEqual([failAt, undefined, 0]);
+    }
+  }
+});
 
 test("independent sessions serialize WAL appends and reject divergent persisted heads", async () => {
   const fx = hookGuidance as Record<string, any>;
