@@ -1620,7 +1620,7 @@ export function register(on) {
               }).catch(() => {});
               await storeChain;
               const cutoff = Date.now() - snap.config.ttlDays * MS_PER_DAY;
-              const bundleRecs = getCoupledBundle(snap.walIndex, stem, cutoff);
+              const bundleRecs = snap.mode === "off" ? [] : getCoupledBundle(snap.walIndex, stem, cutoff);
               if (bundleRecs.length >= 2 && !isSuppressedInSession(snap.walIndex, sid, bundleRecs.map((r) => r.stem))) {
                 const ptr = formatCoupledPointer(event?.tool, bundleRecs);
                 const field = typeof answered.result === "string" ? "result" : typeof answered.text === "string" ? "text" : typeof answered.deny === "string" ? "deny" : "";
