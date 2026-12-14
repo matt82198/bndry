@@ -22,6 +22,19 @@ export const EVIDENCE_INVARIANT = {
   text: "Before reporting a state, check fresh main-thread evidence for that exact subject.",
 };
 
+const STALE_SESSION_NOTICE = {
+  name: "hook-guidance-stale-session",
+  text: "Hook guidance learning paused because this session predates the retained log. Start a new session to resume learning.",
+};
+
+function withSessionNotice(base, snap) {
+  if (!Array.isArray(base?.blocks)) return base;
+  const blocks = base.blocks.filter(block => block.name !== STALE_SESSION_NOTICE.name);
+  if (snap?.walStale) blocks.push(STALE_SESSION_NOTICE);
+  else if (blocks.length === base.blocks.length) return base;
+  return { ...base, blocks };
+}
+
 export const DEFAULT_LEARNING_CONFIG = Object.freeze({
   mode: "auto",
   minCount: 3,
@@ -49,6 +62,8 @@ const CUE_TOOLS = new Set(["Read", "Bash", "PowerShell", "Grep"]);
 const LEARNABLE_SET = new Set(LEARNABLE_TOOLS);
 const LEARN_STORE_KEY = "learned-hook-rules";
 const WAL_STORE_PREFIX = "hook-guidance-wal-";
+const MAX_WAL_ENTRIES = 128;
+const MAX_WAL_BYTES = 56 * 1024; // Include the store's JSON string escaping.
 const WAL_FILE_REL = ".claude/hook-guidance-wal.jsonl";
 export const WAL_GENESIS_HASH = "0".repeat(64);
 const WAL_COUPLING_WINDOW = 16, WAL_MAX_NEIGHBORS = 32;
@@ -517,11 +532,11 @@ export function parseAndVerifyWal(raw) {
   const entries = [];
   for (let i = 0; i < items.length; i++) {
     const e = items[i];
-    const error = walEntryError(i, prev, e);
+    const error = walEntryError(entries.at(-1)?.seq ?? 0, prev, e);
     if (error) return { ok: false, error, line: i + 1, entries: [] };
     prev = e.entryHash; entries.push(e);
   }
-  return { ok: true, entries, headHash: prev, cursor: entries.length };
+  return { ok: true, entries, headHash: prev, cursor: entries.at(-1)?.seq ?? 0 };
 }
 
 export function createWalIndex() {
@@ -529,8 +544,17 @@ export function createWalIndex() {
 }
 
 function walEntryError(cursor, headHash, e) {
+  // Only an explicit checkpoint may start a suffix. The first retained entry's
+  // original hash still commits to its absolute sequence and dropped predecessor.
+  if (e?.checkpoint !== undefined) {
+    if (cursor || !Number.isSafeInteger(e.seq) || e.seq <= 1 ||
+        typeof e.prevHash !== "string" || e.checkpoint !== e.prevHash ||
+        !/^[a-f0-9]{64}$/.test(e.prevHash) || e.prevHash === WAL_GENESIS_HASH) return "invalid_wal_entry";
+    cursor = e.seq - 1;
+    headHash = e.prevHash;
+  }
   if (
-    !isPlainObj(e) || e.v !== 2 || !WAL_KINDS.has(e.kind) || e.seq !== cursor + 1 || !Number.isFinite(e.ts) ||
+    !isPlainObj(e) || e.v !== 2 || !WAL_KINDS.has(e.kind) || !Number.isSafeInteger(e.seq) || e.seq !== cursor + 1 || !Number.isFinite(e.ts) ||
     typeof e.sessionId !== "string" || typeof e.tool !== "string" || typeof e.stem !== "string" ||
     typeof e.rule !== "string" || typeof e.gateSha256 !== "string" || typeof e.cardSha256 !== "string" ||
     e.prevHash !== headHash || typeof e.entryHash !== "string" || !validWalDenialStem(e)
@@ -560,6 +584,7 @@ function rememberNeighbor(edges, stem, neighbor) {
 
 function foldWalEntry(index, e) {
   index.cursor = e.seq; index.headHash = e.entryHash;
+  if (e.checkpoint) index.compacted = true;
   const stKey = `${e.sessionId}::${e.tool}`;
   if (e.kind === "deny" || e.kind === "redenied") {
     if (!e.stem || !e.tool) return index;
@@ -614,6 +639,15 @@ function foldWalEntry(index, e) {
 export function projectWal(entries, existingIndex = null) {
   const index = existingIndex ?? createWalIndex();
   if (!Array.isArray(entries)) return index;
+  // A compacted snapshot replaces its prefix. Do not keep counts for evicted
+  // rows, or replace a live projection before verifying the shared head.
+  if (index.cursor && entries[0]?.checkpoint !== undefined) {
+    const snapshot = parseAndVerifyWal(entries);
+    if (!snapshot.ok || snapshot.cursor <= index.cursor || !containsWalHead(snapshot.entries, index)) return index;
+    const replacement = createWalIndex();
+    for (const entry of snapshot.entries) foldWalEntry(replacement, entry);
+    return Object.assign(index, replacement);
+  }
   // A replay can start inside the indexed history. Verify the whole chain
   // and require any overlap to reach the same head before folding new rows.
   let { cursor, headHash } = index;
@@ -1296,6 +1330,14 @@ async function readJsonFileIfSmall($, relPath, cwd, maxBytes = 65536) {
   try { return JSON.parse(raw); } catch { return undefined; }
 }
 
+function containsWalHead(entries, { cursor, headHash }) {
+  if (!cursor) return true;
+  const first = entries[0];
+  if (!first) return false;
+  return cursor === first.seq - 1 ? first.checkpoint === headHash
+    : entries[cursor - first.seq]?.entryHash === headHash;
+}
+
 function verifyWalSnapshot(fileRaw, mirrorRead) {
   if (!mirrorRead.ok) return { ok: false, error: "wal_mirror_unavailable", entries: [] };
   const mirrorRaw = mirrorRead.value;
@@ -1305,15 +1347,20 @@ function verifyWalSnapshot(fileRaw, mirrorRead) {
   // File writes precede mirror writes. A newer file must extend the mirrored chain.
   const mirror = parseAndVerifyWal(mirrorRaw);
   if (!mirror.ok) return mirror;
-  if (mirror.cursor > 0 && verified.entries[mirror.cursor - 1]?.entryHash !== mirror.headHash) {
-    return { ok: false, error: "wal_mirror_mismatch", entries: [] };
+  const mismatch = { ok: false, error: "wal_mirror_mismatch", entries: [] };
+  if (!containsWalHead(verified.entries, mirror) || verified.entries[0]?.seq < mirror.entries[0]?.seq) return mismatch;
+  if (verified.entries[0]?.seq > mirror.entries[0]?.seq) {
+    // A checkpoint must not discard evidence that still fits in the window.
+    const newer = verified.entries.filter(e => e.seq > mirror.cursor);
+    if (!newer.length || boundedWal(mirror.entries.concat(newer)).length > verified.entries.length) return mismatch;
   }
-  return verified;
+  return { ...verified, mirrorCursor: mirror.cursor };
 }
 
 function selectSessionPromotions(walIndex, config, legacyPromoted) {
   // Even an invalidated WAL rule supersedes legacy promotion for that tool.
-  const fallback = { ...legacyPromoted };
+  // An evicted gate change must never resurrect a superseded legacy rule.
+  const fallback = walIndex.compacted ? {} : { ...legacyPromoted };
   for (const rule of walIndex.rules.values()) delete fallback[rule.tool];
   return { ...fallback, ...selectPromotedFromWalIndex(walIndex, config) };
 }
@@ -1407,6 +1454,7 @@ async function waitForWalTurn($, prefix, claim) {
 }
 
 export async function withWalWriter($, snap, payloads) {
+  if (snap.walStale) return;
   const prefix = snap.walKey + "-writer-";
   const claim = prefix + createSessionToken();
   if (!await safeStoreSet($, claim, WAL_WRITER_ACTIVE)) return;
@@ -1421,6 +1469,25 @@ export async function withWalWriter($, snap, payloads) {
   }
 }
 
+function boundedWal(entries) {
+  let start = entries.length;
+  const escapedBytes = text => utf8ByteLength(JSON.stringify(text)) - 2;
+  let bytes = 2; // One pair of quotes encloses the entire stored string.
+  while (start && entries.length - start < MAX_WAL_ENTRIES) {
+    const entry = entries[start - 1];
+    bytes += escapedBytes(JSON.stringify(entry) + "\n");
+    const checkpointBytes = escapedBytes(`,"checkpoint":"${entry.prevHash}"`);
+    const extra = start > 1 && !entry.checkpoint ? checkpointBytes : 0;
+    if (bytes + extra > MAX_WAL_BYTES) break;
+    // When joining a mirror to a newer suffix, its checkpoint becomes interior.
+    if (entry.checkpoint) bytes -= checkpointBytes;
+    start--;
+  }
+  const retained = entries.slice(start);
+  if (start && retained.length) retained[0] = { ...retained[0], checkpoint: retained[0].prevHash };
+  return retained;
+}
+
 async function commitWalAppend($, snap, payloads, ownsClaim) {
   // Only a verified extension of this session history may advance the cursor.
   const stat = await statWal($, snap.walPath);
@@ -1428,16 +1495,31 @@ async function commitWalAppend($, snap, payloads, ownsClaim) {
   const raw = stat ? await $.fs.read(snap.walPath) : undefined;
   if (stat && typeof raw !== "string") return;
   const current = verifyWalSnapshot(raw, await safeStoreRead($, snap.walKey));
-  const { cursor: seen, headHash: expected } = snap.walIndex;
-  if (!current.ok || (seen && current.entries[seen - 1]?.entryHash !== expected)) return;
+  if (!current.ok) return;
+  if (!containsWalHead(current.entries, snap.walIndex)) {
+    // Even a valid checkpoint cannot prove continuity past the retained window.
+    if (current.entries[0]?.seq > snap.walIndex.cursor + 1) {
+      snap.walStale = true;
+      snap.mode = "off";
+      snap.promotedByTool = {};
+    }
+    return;
+  }
+  if (!Number.isSafeInteger(current.cursor + payloads.length)) return;
   let { headHash, cursor } = current;
   const entries = payloads.map((payload) => {
     const entry = createWalEntry(headHash, ++cursor, payload);
     headHash = entry.entryHash;
     return entry;
   });
-  const lines = current.entries.concat(entries).map((entry) => JSON.stringify(entry));
-  const serialized = lines.join("\n") + "\n";
+  const retained = boundedWal(current.entries.concat(entries));
+  if (retained.length < entries.length) return; // Never drop part of this append.
+  const serialized = retained.map((entry) => JSON.stringify(entry)).join("\n") + "\n";
+  // If previous mirror writes failed for an entire window, repair the mirror
+  // before dropping its last verifiable hash. Leave the file intact on failure.
+  if (current.mirrorCursor && current.mirrorCursor < retained[0].seq - 1) {
+    if (!await ownsClaim() || !await safeStoreSet($, snap.walKey, raw)) return;
+  }
   // Once a file exists it wins on reload. Never advance its mirror past a failed write.
   if (snap.walPath && !await ownsClaim()) return;
   const wroteFile = snap.walPath && await safeWrite($, snap.walPath, serialized);
@@ -1445,7 +1527,7 @@ async function commitWalAppend($, snap, payloads, ownsClaim) {
   if (!await ownsClaim()) return;
   const wroteStore = await safeStoreSet($, snap.walKey, serialized);
   if (!wroteFile && !wroteStore) return;
-  projectWal(current.entries.slice(seen).concat(entries), snap.walIndex);
+  snap.walIndex = projectWal(retained);
   if (snap.mode === "auto") {
     snap.promotedByTool = selectSessionPromotions(snap.walIndex, snap.config, snap.legacyPromoted);
   }
@@ -1564,7 +1646,7 @@ export function register(on) {
   }
 
   on("prompt.context", async ($, event, next) => {
-    const base = await next(event);
+    const base = withSessionNotice(await next(event), learnState.activeSnapshot);
     if (!Array.isArray(base?.blocks)) return base;
     // The host can return our previous context. Rebuild its pointer block even when none qualify.
     const pointerName = "coupled-gate-pointers";

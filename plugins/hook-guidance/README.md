@@ -46,6 +46,14 @@ HOOK_GUIDANCE_LEARN=observe claude
 HOOK_GUIDANCE_LEARN=off claude
 ```
 
+### Learning history and recovery
+
+Once a write succeeds, the log keeps the newest observations that fit within 128 entries and 56 KiB including JSON escaping. These are plugin limits. The store may enforce a smaller limit. A batch that cannot fit on its own is skipped in full.
+
+After the first trim, the first retained row records the preceding hash. Sequence numbers stay absolute. Verification covers the retained rows and checks the shared head against the mirror when available. This cannot authenticate discarded history or detect replacement of both copies by someone who can rewrite them.
+
+Promotions use only the retained observations. Compaction disables fallback to the legacy store so an old rule cannot reappear after its invalidation record expires. If another writer advances beyond your session’s retained history, learning pauses and the next prompt displays a warning. Start a fresh session to reload the log. Skipped observations are not replayed. Older versions of the plugin cannot read a compacted log.
+
 ## Command failure guidance & intake
 
 Structured entries in shipped defaults and `.claude/failure-guidance.json` append `Known command shapes:` hints to `Bash`/`PowerShell` descriptions and `Failure guidance [<id>]:` remediation blocks when a matching command exits nonzero. Unmatched nonzero command exits record sanitized candidates in `$.store` (`failure-guidance-candidates`, up to 32 entries) without auto-promoting.
