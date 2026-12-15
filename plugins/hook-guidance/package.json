@@ -1,6 +1,6 @@
 {
-  "name": "@matt82198/hook-guidance",
-  "version": "0.7.0",
+  "name": "@bndry.dev/hook-guidance",
+  "version": "0.7.1",
   "description": "Claude Code plugin for mechanical read-before-edit cues, claim-binding, adaptive denial learning, and command failure guidance.",
   "license": "MIT",
   "type": "module",
@@ -12,9 +12,22 @@
     "intake": "node --input-type=module -e \"import fs from 'node:fs'; import os from 'node:os'; import path from 'node:path'; import { runIntakeCli, readNewestCandidatesFromStores, writeCatalogAtomic } from './hooks/register.js'; const readBounded = (p, max = 65536) => { let fd; try { fd = fs.openSync(p, 'r'); } catch (e) { if (e?.code === 'ENOENT') return null; throw e; } const lim = max + 1; try { const b = Buffer.allocUnsafe(lim); let n = 0; while (n < lim) { const r = fs.readSync(fd, b, n, lim - n, null); if (!r) break; n += r; } if (n > max) throw new Error('File exceeds ' + max + ' bytes'); return b.subarray(0, n).toString('utf8'); } finally { fs.closeSync(fd); } }; process.exitCode = runIntakeCli(process.argv.slice(1), { cwd: process.env.INIT_CWD || process.cwd(), readFile: (p) => readBounded(p, 65536), readCandidatesStore: () => { const d = path.join(process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude'), 'plugins', 'store'); if (!fs.existsSync(d)) return null; const files = fs.readdirSync(d).filter((n) => /^hook-guidance(?:\\.json|[_.-].*\\.json)$/.test(n)).sort((a, b) => fs.statSync(path.join(d, b)).mtimeMs - fs.statSync(path.join(d, a)).mtimeMs); return readNewestCandidatesFromStores(files, (f) => readBounded(path.join(d, f), 262144)); }, writeFile: (p, s) => writeCatalogAtomic(fs, path.dirname(p), p, s, process.pid), withLock: (p, fn) => { fs.mkdirSync(path.dirname(p), { recursive: true }); const lk = p + '.lock', w = new Int32Array(new SharedArrayBuffer(4)); let fd = -1; for (let i = 0; i < 40; i++) { try { fd = fs.openSync(lk, 'wx'); break; } catch (e) { if (e?.code !== 'EEXIST' || i === 39) throw e; Atomics.wait(w, 0, 0, 25); } } try { return fn(); } finally { if (fd >= 0) { try { fs.closeSync(fd); } catch {} try { fs.unlinkSync(lk); } catch {} } } }, stdout: (m) => process.stdout.write(m + '\\n'), stderr: (m) => process.stderr.write(m + '\\n') });\" --"
   },
   "author": "Matt Culliton",
+  "homepage": "https://bndry.dev/guardrails",
+  "bugs": {
+    "url": "https://github.com/matt82198/bndry/issues"
+  },
+  "keywords": [
+    "bndry",
+    "claude-code",
+    "claude-code-plugin",
+    "ai-agents",
+    "guardrails",
+    "read-before-edit",
+    "tool-guidance"
+  ],
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/matt82198/hook-guidance.git",
+    "url": "git+https://github.com/matt82198/bndry.git",
     "directory": "plugins/hook-guidance"
   },
   "files": [

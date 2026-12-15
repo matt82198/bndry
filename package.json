@@ -1,0 +1,12 @@
+{
+  "name": "bndry-workspace",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Workspace tooling for the bndry plugin marketplace. Not published.",
+  "scripts": {
+    "validate": "node scripts/pack-verify.mjs --validate-only",
+    "test": "node --test tests/marketplace-packs.test.mjs && node scripts/pack-verify.mjs --tests-only",
+    "pack:all": "node scripts/pack-verify.mjs"
+  }
+}

@@ -1,6 +1,6 @@
 {
   "name": "hook-guidance",
-  "version": "0.7.0",
+  "version": "0.7.1",
   "license": "MIT",
   "description": "Claude Code plugin for mechanical read-before-edit cues, claim-binding, adaptive denial learning, and command failure guidance.",
   "network": {

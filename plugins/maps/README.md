@@ -11,18 +11,20 @@ Standalone Claude Code Mods plugin for **Just-In-Time (JIT) codebase map discove
 ## Quick Install
 
 ```bash
-claude plugin marketplace add matt82198/hook-guidance
-claude plugin install maps@hook-guidance --scope user
+claude plugin marketplace add matt82198/bndry
+claude plugin install maps@bndry --scope user
 ```
 
 To compose with `hook-guidance` (recommended):
 
 ```bash
-claude plugin install hook-guidance@hook-guidance --scope user
-claude plugin install maps@hook-guidance --scope user
+claude plugin install hook-guidance@bndry --scope user
+claude plugin install maps@bndry --scope user
 ```
 
 Then **restart Claude Code** (plugin modules load once at process startup; `/clear` alone does not load newly installed mods).
+
+`@bndry.dev/maps` is built by CI but not published to npm yet. Use the marketplace until it is.
 
 ## Optional `.claude/maps.json`
 
