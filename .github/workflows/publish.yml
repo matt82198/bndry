@@ -28,8 +28,18 @@ jobs:
       - id: pack
         name: Validate, test, pack, install each tarball alone, test the installed copy
         run: |
+          set -euo pipefail
           node scripts/pack-verify.mjs --out-dir "$RUNNER_TEMP/packs"
-          echo "sums=$(jq -c '[.[] | {n: .name, v: .version, s: .sha256}]' "$RUNNER_TEMP/packs/manifest.json")" >> "$GITHUB_OUTPUT"
+          # Parse in a checked assignment: a jq failure, an empty result, or anything that is not a
+          # non-empty array of entries with a name and a checksum fails the step.
+          sums="$(jq -ces '
+            if length == 1 and (.[0] | type == "array" and length > 0 and all(.[]; type == "object" and (.name | type == "string" and test("\\S")) and (.sha256 | type == "string" and test("\\S"))))
+            then .[0] | map({n: .name, v: .version, s: .sha256})
+            else error("invalid pack manifest")
+            end
+          ' "$RUNNER_TEMP/packs/manifest.json")"
+          [ -n "$sums" ]
+          echo "sums=$sums" >> "$GITHUB_OUTPUT"
           cat "$RUNNER_TEMP/packs/SHA256SUMS.txt"
 
   publish:
@@ -79,20 +89,46 @@ jobs:
           fi
           # Tag forms: <plugin>--v<version> publishes one plugin; v<version> publishes every
           # plugin whose current version is not on npm yet, and must match hook-guidance.
-          tag="$GITHUB_REF_NAME"
-          version_of() { node -p "JSON.parse(require('fs').readFileSync('plugins/$1/package.json','utf8')).version"; }
-          case "$tag" in
-            *--v*) only="${tag%%--v*}"; want="${tag##*--v}"; [ "$(version_of "$only")" = "$want" ] || { echo "tag $tag does not match plugins/$only"; exit 1; } ;;
-            v*)    only=""; want="${tag#v}"; [ "$(version_of hook-guidance)" = "$want" ] || { echo "tag $tag does not match hook-guidance $(version_of hook-guidance)"; exit 1; } ;;
-            *)     echo "unsupported release tag $tag"; exit 1 ;;
-          esac
+          # The tag is only ever matched against a strict pattern; node gets values through argv, never through
+          # interpolation into the script text.
+          tag="${GITHUB_REF_NAME:-}"
+          plugin_re='[a-z0-9]+(-[a-z0-9]+)*'
+          semver_re='(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)'
+          single_tag_re="^(${plugin_re})--v(${semver_re})\$"
+          all_tag_re="^v(${semver_re})\$"
+          manifest_field() {
+            node -e 'const d = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8")); const v = d[process.argv[2]]; if (typeof v !== "string" || !v) process.exit(1); process.stdout.write(v);' "plugins/$1/package.json" "$2"
+          }
+          version_of() { manifest_field "$1" version; }
+          is_listed_plugin() {
+            [ -f "plugins/$1/package.json" ] && jq -e --arg p "$1" '.plugins | any(.name == $p)' .claude-plugin/marketplace.json >/dev/null
+          }
+          if [[ "$tag" =~ $single_tag_re ]]; then
+            only="${BASH_REMATCH[1]}"; want="${BASH_REMATCH[3]}"
+            is_listed_plugin "$only" || { echo "tag $tag names a plugin that is not listed: $only"; exit 1; }
+            [ "$(version_of "$only")" = "$want" ] || { echo "tag $tag does not match plugins/$only"; exit 1; }
+          elif [[ "$tag" =~ $all_tag_re ]]; then
+            only=""; want="${BASH_REMATCH[1]}"
+            [ "$(version_of hook-guidance)" = "$want" ] || { echo "tag $tag does not match hook-guidance $(version_of hook-guidance)"; exit 1; }
+          else
+            echo "unsupported release tag $tag"
+            exit 1
+          fi
           for dir in plugins/*/; do
             name="$(basename "$dir")"
             if [ -n "$only" ] && [ "$only" != "$name" ]; then continue; fi
-            pkg="$(node -p "JSON.parse(require('fs').readFileSync('plugins/$name/package.json','utf8')).name")"
+            pkg="$(manifest_field "$name" name)"
             ver="$(version_of "$name")"
-            if npm view "$pkg@$ver" version >/dev/null 2>&1; then echo "skip $pkg@$ver: already on npm"; continue; fi
-            expected="$(echo "$SUMS" | jq -r --arg n "$pkg" '.[] | select(.n == $n) | .s')"
+            view_rc=0
+            view_out="$(npm view "$pkg@$ver" version 2>&1)" || view_rc=$?
+            if [ "$view_rc" -eq 0 ]; then echo "skip $pkg@$ver: already on npm"; continue; fi
+            # Only a confirmed not-found means the version is free to publish; any other failure stops here.
+            if ! printf '%s\n' "$view_out" | grep -Eq '^npm (error|ERR!) code E404[[:space:]]*$'; then
+              printf '%s\n' "$view_out" >&2
+              echo "npm view $pkg@$ver failed without a confirmed E404; not publishing"
+              exit 1
+            fi
+            expected="$(printf '%s\n' "$SUMS" | jq -er --arg n "$pkg" '.[] | select(.n == $n) | .s')"
             archive="$(cd "$dir" && npm pack --ignore-scripts --silent --pack-destination "$RUNNER_TEMP")"
             echo "$expected  $RUNNER_TEMP/$archive" | sha256sum --check -
             npm publish "$RUNNER_TEMP/$archive" --provenance --access public --ignore-scripts --registry=https://registry.npmjs.org/
