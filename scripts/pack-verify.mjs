@@ -82,8 +82,18 @@ try {
       console.error(`FAIL ${pkg.name}: tarball holds ${JSON.stringify(listed)}, expected ${JSON.stringify(EXPECTED_FILES)}`);
       process.exit(1);
     }
-    if (pkg.dependencies && Object.keys(pkg.dependencies).length) {
-      console.error(`FAIL ${pkg.name}: runtime dependencies are not allowed`);
+    const depField = [
+      'dependencies',
+      'optionalDependencies',
+      'peerDependencies',
+      'bundledDependencies',
+      'bundleDependencies',
+    ].find(field => {
+      const value = pkg[field];
+      return Boolean(value) && (typeof value !== 'object' || Object.keys(value).length > 0);
+    });
+    if (depField) {
+      console.error(`FAIL ${pkg.name}: ${depField} are not allowed`);
       process.exit(1);
     }
 
