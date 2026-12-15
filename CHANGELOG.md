@@ -12,7 +12,7 @@ Packaging and naming. No behavior change in any `register.js`.
 - `permissions`, `maps` and `review-workflow` ship their own `LICENSE`.
 - Added `tests/marketplace-packs.test.mjs`, `scripts/pack-verify.mjs`, `REVIEW.md` and `docs/ARCHITECTURE.md`.
 - `publish.yml` checks and packs all four plugins and publishes only from a release. The first release can use a short-lived `NPM_BOOTSTRAP_TOKEN` secret to create the packages; after that, publishing is through npm trusted publishing.
-- npm still holds the older `@matt82198/hook-guidance@0.6.1`. The new `@bndry.dev/*` packages are not published yet.
+- Replaces the older `@matt82198/hook-guidance@0.6.1` package on npm with the four `@bndry.dev/*` packages.
 
 ## [0.7.0] - 2026-12-14
 

@@ -17,11 +17,11 @@ claude plugin install permissions@bndry --scope user
 
 Restart Claude Code afterwards. Plugin modules load once at process start.
 
-`@bndry.dev/permissions` is built by CI but not published to npm yet. Use the marketplace until it is.
+`@bndry.dev/permissions` is also published on npm (`npm install --save-dev @bndry.dev/permissions && claude --plugin-dir ./node_modules/@bndry.dev/permissions`).
 
 ## Pair it with managed settings
 
-The guard is only as strong as the way it fails. Set `allowManagedHooksOnly` and `onFailure: "block"` so a crashed or removed hook blocks instead of passing. The [guardrails page](https://bndry.dev/guardrails) shows a fail-closed file you can review.
+The guard is only as strong as the way it fails. Set `allowManagedHooksOnly` and `onFailure: "block"` so a crashed or removed hook blocks instead of passing. The [registry](https://bndry.dev/registry) includes a fail-closed settings JSON you can review.
 
 ## Validate and test
 

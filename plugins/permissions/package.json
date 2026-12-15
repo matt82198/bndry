@@ -9,7 +9,7 @@
     "./hooks/register.js": "./hooks/register.js"
   },
   "author": "Matt Culliton",
-  "homepage": "https://bndry.dev/guardrails",
+  "homepage": "https://bndry.dev/registry",
   "bugs": {
     "url": "https://github.com/matt82198/bndry/issues"
   },
