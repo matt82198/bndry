@@ -1,5 +1,5 @@
 {
-  "name": "@bndry/maps",
+  "name": "@bndry.dev/maps",
   "version": "0.1.0",
   "description": "Deferred codebase-map discovery for Claude Code: workspace map paths and top headings surface only when Agent or Task is discovered. Zero dependencies, no network.",
   "license": "MIT",

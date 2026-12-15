@@ -61,10 +61,10 @@ Structured entries in shipped defaults and `.claude/failure-guidance.json` appen
 Promote or manage entries with the deterministic intake command from your project directory:
 
 ```bash
-npm --prefix ./node_modules/@bndry/hook-guidance run intake -- add --id acr-codex-review-model-id --tool Bash,PowerShell \
+npm --prefix ./node_modules/@bndry.dev/hook-guidance run intake -- add --id acr-codex-review-model-id --tool Bash,PowerShell \
   --command-include aesop-code-review --command-include pr-check --flag-value --review-model=codex,codex:gpt-6.2-astra --exit-code 2 \
   --substring "Codex rejected model" --passing-shape "Pass an explicit supported model ID: aesop-code-review pr-check ... --review-model codex:gpt-6.3-astra"
-npm --prefix ./node_modules/@bndry/hook-guidance run intake -- list
+npm --prefix ./node_modules/@bndry.dev/hook-guidance run intake -- list
 ```
 
 From a clone of the repository, use `npm --prefix plugins/hook-guidance run intake -- list` instead of the `node_modules` path.
@@ -78,11 +78,11 @@ claude plugin install hook-guidance@bndry --scope user
 
 To update an existing installation, run `claude plugin update hook-guidance@bndry --scope user`. Restart Claude Code and check `claude plugin list` for the enabled version. The optional maps companion is available separately from the marketplace.
 
-`@bndry/hook-guidance` is built by CI but not published yet, and the older `@matt82198/hook-guidance@0.6.1` on npm predates the intake command. Once the new package is published, one session can load it from your project:
+`@bndry.dev/hook-guidance` is built by CI but not published yet, and the older `@matt82198/hook-guidance@0.6.1` on npm predates the intake command. Once the new package is published, one session can load it from your project:
 
 ~~~sh
-npm install --save-dev @bndry/hook-guidance
-claude --plugin-dir ./node_modules/@bndry/hook-guidance
+npm install --save-dev @bndry.dev/hook-guidance
+claude --plugin-dir ./node_modules/@bndry.dev/hook-guidance
 ~~~
 
 ## Validate & Test Locally

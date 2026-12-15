@@ -51,7 +51,7 @@ Pair the guard with managed settings so a failing hook blocks instead of failing
 }
 ```
 
-`hook-guidance` adds guidance only. Keep your permission settings and enforcing hooks in place. The [config lab](https://bndry.dev/pricing) generates a managed-settings file you can review before using.
+`hook-guidance` adds guidance only. Keep your permission settings and enforcing hooks in place. The [guardrails page](https://bndry.dev/guardrails) includes a fail-closed managed-settings example you can review before using.
 
 Details, including the composition order and the failure modes: [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md).
 
@@ -65,15 +65,15 @@ Numbers come from [docs/BENCHMARKS.md](./docs/BENCHMARKS.md) and are single-mach
 
 ## npm packages
 
-Each plugin builds into its own package: `@bndry/hook-guidance`, `@bndry/permissions`, `@bndry/maps` and `@bndry/review-workflow`.
+Each plugin builds into its own package: `@bndry.dev/hook-guidance`, `@bndry.dev/permissions`, `@bndry.dev/maps` and `@bndry.dev/review-workflow`.
 
-**Status: not published yet.** The registry still holds `@matt82198/hook-guidance@0.6.1`, which predates the intake command and the permissions plugin. Publishing the `@bndry` scope needs the `bndry` organization on npmjs.com and a trusted publisher on each package that names `publish.yml`. The four packages are built and install-tested on every pull request. They go out through [`publish.yml`](./.github/workflows/publish.yml) when a release is published, never from a laptop. Until then, use the marketplace.
+**Status: not published yet.** The `bndry.dev` organization is registered on npmjs.com, but no `@bndry.dev/*` package has been released. The registry still holds the older `@matt82198/hook-guidance@0.6.1`, which predates the intake command and the permissions plugin. The four packages are built and install-tested on every pull request. They go out only through [`publish.yml`](./.github/workflows/publish.yml) when a GitHub release is published, never from a laptop: the first release uses a short-lived `NPM_BOOTSTRAP_TOKEN` secret to create the four packages, then each package gets a trusted publisher naming `publish.yml` and the secret is deleted. Until then, use the marketplace.
 
 Once published, one session can load a package directly:
 
 ```bash
-npm install --save-dev @bndry/permissions
-claude --plugin-dir ./node_modules/@bndry/permissions
+npm install --save-dev @bndry.dev/permissions
+claude --plugin-dir ./node_modules/@bndry.dev/permissions
 ```
 
 To build and check the tarballs yourself:
@@ -98,7 +98,7 @@ Every plugin has to keep four promises, enforced by `tests/marketplace-packs.tes
 - [Changelog](./CHANGELOG.md)
 - [Architecture](./docs/ARCHITECTURE.md)
 - [Benchmarks and method](./docs/BENCHMARKS.md)
-- [bndry.dev](https://bndry.dev): channels, registry, trust primitives, field notes
+- [bndry.dev](https://bndry.dev): channels, boundary threads, and the guardrails catalog
 
 ## License
 

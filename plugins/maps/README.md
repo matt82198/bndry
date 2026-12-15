@@ -24,7 +24,7 @@ claude plugin install maps@bndry --scope user
 
 Then **restart Claude Code** (plugin modules load once at process startup; `/clear` alone does not load newly installed mods).
 
-`@bndry/maps` is built by CI but not published to npm yet. Use the marketplace until it is.
+`@bndry.dev/maps` is built by CI but not published to npm yet. Use the marketplace until it is.
 
 ## Optional `.claude/maps.json`
 

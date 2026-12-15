@@ -1,5 +1,5 @@
 {
-  "name": "@bndry/permissions",
+  "name": "@bndry.dev/permissions",
   "version": "0.1.0",
   "description": "Ask-by-default permission guard for Claude Code: fail-closed tool.check, per-scope denial memory and narrow-rule coaching. Zero dependencies, no network.",
   "license": "MIT",

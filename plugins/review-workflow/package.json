@@ -1,5 +1,5 @@
 {
-  "name": "@bndry/review-workflow",
+  "name": "@bndry.dev/review-workflow",
   "version": "0.1.0",
   "description": "Opt-in workflow hints for Claude Code: independent in-context and blind PR review, and subagent dispatch conventions. Zero dependencies, no network.",
   "license": "MIT",

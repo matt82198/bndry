@@ -33,8 +33,13 @@ jobs:
           cat "$RUNNER_TEMP/packs/SHA256SUMS.txt"
 
   publish:
-    # Enable after each package has a trusted publisher on npm that names this workflow file.
-    if: vars.NPM_TRUSTED_PUBLISHING == 'true' && github.event_name == 'release' && !github.event.release.prerelease && github.repository == 'matt82198/bndry'
+    # Runs only for a published, non-prerelease GitHub release. Two ways to authenticate:
+    #   1. vars.NPM_TRUSTED_PUBLISHING == 'true': npm trusted publishing (OIDC). Each @bndry.dev/* package
+    #      must have a trusted publisher naming matt82198/bndry and this workflow file.
+    #   2. secrets.NPM_BOOTSTRAP_TOKEN: a short-lived token for the first release only, which creates the
+    #      packages (a trusted publisher cannot be added to a package that does not exist yet).
+    # With neither set, the job fails before it publishes anything.
+    if: github.event_name == 'release' && !github.event.release.prerelease && github.repository == 'matt82198/bndry'
     needs: main-full
     runs-on: ubuntu-latest
     permissions:
@@ -50,8 +55,28 @@ jobs:
           package-manager-cache: false
       - env:
           SUMS: ${{ needs.main-full.outputs.sums }}
+          TRUSTED: ${{ vars.NPM_TRUSTED_PUBLISHING }}
+          NPM_BOOTSTRAP: ${{ secrets.NPM_BOOTSTRAP_TOKEN }}
         run: |
           set -euo pipefail
+          mode=""
+          if [ "${TRUSTED:-}" = "true" ]; then
+            mode="oidc"
+          elif [ -n "${NPM_BOOTSTRAP:-}" ]; then
+            mode="bootstrap"
+            export NPM_CONFIG_USERCONFIG="$RUNNER_TEMP/npmrc"
+            trap 'rm -f "$RUNNER_TEMP/npmrc"' EXIT
+            umask 077
+            : > "$RUNNER_TEMP/npmrc"
+            npm config set //registry.npmjs.org/:_authToken "$NPM_BOOTSTRAP" --userconfig "$RUNNER_TEMP/npmrc"
+          else
+            echo "Publish blocked: neither vars.NPM_TRUSTED_PUBLISHING is true nor secrets.NPM_BOOTSTRAP_TOKEN is set."
+            echo "First release: add a short-lived NPM_BOOTSTRAP_TOKEN secret limited to the bndry.dev scope."
+            echo "After the packages exist: delete that secret, add a GitHub Actions trusted publisher"
+            echo "(owner matt82198, repository bndry, workflow publish.yml) to each package, and set"
+            echo "the repository variable NPM_TRUSTED_PUBLISHING to true."
+            exit 1
+          fi
           # Tag forms: <plugin>--v<version> publishes one plugin; v<version> publishes every
           # plugin whose current version is not on npm yet, and must match hook-guidance.
           tag="$GITHUB_REF_NAME"
@@ -70,5 +95,8 @@ jobs:
             expected="$(echo "$SUMS" | jq -r --arg n "$pkg" '.[] | select(.n == $n) | .s')"
             archive="$(cd "$dir" && npm pack --ignore-scripts --silent --pack-destination "$RUNNER_TEMP")"
             echo "$expected  $RUNNER_TEMP/$archive" | sha256sum --check -
-            npm publish "$RUNNER_TEMP/$archive" --access public --ignore-scripts --registry=https://registry.npmjs.org/
+            npm publish "$RUNNER_TEMP/$archive" --provenance --access public --ignore-scripts --registry=https://registry.npmjs.org/
           done
+          if [ "$mode" = "bootstrap" ]; then
+            echo "Bootstrap publish finished. Delete NPM_BOOTSTRAP_TOKEN, add trusted publishers, and set NPM_TRUSTED_PUBLISHING to true."
+          fi

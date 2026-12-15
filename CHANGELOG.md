@@ -8,11 +8,11 @@ Packaging and naming. No behavior change in any `register.js`.
 - The marketplace is named `bndry`. Plugins install as `<plugin>@bndry`.
 - `review-workflow` is now listed in the marketplace. Its README already told people to install it, but the listing was missing, so the command failed.
 - The `hook-guidance` listing no longer advertises worker routing and PR review, which moved out of that plugin in 0.7.0.
-- Every plugin now builds an npm package: `@bndry/hook-guidance`, `@bndry/permissions`, `@bndry/maps`, `@bndry/review-workflow`. Each tarball holds six files and no dependencies, and CI installs each one alone and runs its tests.
+- Every plugin now builds an npm package: `@bndry.dev/hook-guidance`, `@bndry.dev/permissions`, `@bndry.dev/maps`, `@bndry.dev/review-workflow`. Each tarball holds six files and no dependencies, and CI installs each one alone and runs its tests.
 - `permissions`, `maps` and `review-workflow` ship their own `LICENSE`.
 - Added `tests/marketplace-packs.test.mjs`, `scripts/pack-verify.mjs`, `REVIEW.md` and `docs/ARCHITECTURE.md`.
-- `publish.yml` checks and packs all four plugins and publishes only from a release, through npm trusted publishing.
-- npm still holds the older `@matt82198/hook-guidance@0.6.1`. The new packages are not published yet.
+- `publish.yml` checks and packs all four plugins and publishes only from a release. The first release can use a short-lived `NPM_BOOTSTRAP_TOKEN` secret to create the packages; after that, publishing is through npm trusted publishing.
+- npm still holds the older `@matt82198/hook-guidance@0.6.1`. The new `@bndry.dev/*` packages are not published yet.
 
 ## [0.7.0] - 2026-12-14
 
