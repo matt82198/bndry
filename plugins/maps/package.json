@@ -1,0 +1,38 @@
+{
+  "name": "@matt82198/bndry-maps",
+  "version": "0.1.0",
+  "description": "Deferred codebase-map discovery for Claude Code: workspace map paths and top headings surface only when Agent or Task is discovered. Zero dependencies, no network.",
+  "license": "MIT",
+  "type": "module",
+  "exports": {
+    ".": "./hooks/register.js",
+    "./hooks/register.js": "./hooks/register.js"
+  },
+  "author": "Matt Culliton",
+  "homepage": "https://bndry.dev/hub",
+  "bugs": {
+    "url": "https://github.com/matt82198/bndry/issues"
+  },
+  "keywords": [
+    "bndry",
+    "claude-code",
+    "claude-code-plugin",
+    "ai-agents",
+    "context-engineering",
+    "codebase-map"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/matt82198/bndry.git",
+    "directory": "plugins/maps"
+  },
+  "files": [
+    ".claude-plugin/plugin.json",
+    "hooks/hooks.json",
+    "hooks/register.js"
+  ],
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
+  }
+}

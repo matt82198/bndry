@@ -11,11 +11,13 @@ Opt-in Claude Code Mods plugin for **PR review and worker-routing workflow hints
 ## Quick Install
 
 ```bash
-claude plugin marketplace add matt82198/hook-guidance
-claude plugin install review-workflow@hook-guidance --scope user
+claude plugin marketplace add matt82198/bndry
+claude plugin install review-workflow@bndry --scope user
 ```
 
 Then **restart Claude Code** (plugin modules load once at process startup).
+
+`@matt82198/bndry-review-workflow` is built by CI but not published to npm yet. Use the marketplace until it is.
 
 ## Validate & Test Locally
 

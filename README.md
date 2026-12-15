@@ -1,23 +1,44 @@
-# Hook guidance — Behavioral & Governance Control-Plane Marketplace for Claude Code
+# bndry
 
-Zero-bloat policy distribution on tool discovery (`tool.describe`) paired with pre-execution stateful permission guards (`tool.check`), post-execution denial memory & coaching (`tool.call`), and fail-closed managed boundaries (`onFailure: "block"`, `allowManagedHooksOnly`). Three independent, zero-dependency marketplace plugins — install any combination.
+**Prompts suggest. Boundaries hold.**
+
+Runtime boundaries for Claude Code, written as small plugins with no dependencies and no network access. They put rules in front of the model at the moment it picks a tool, and put a guard in front of the tool before it runs. [bndry.dev](https://bndry.dev) is the community site and registry for the same work.
 
 <picture>
-  <source media="(max-width: 600px)" srcset="assets/read-example-small.svg">
-  <img src="assets/read-example.svg" width="100%" alt="After cat config.toml returns port = 3000, hook-guidance reminds Claude to call Read on /app/config.toml before drafting Edit or Write.">
+  <img src="assets/bndry-architecture.svg" width="100%" alt="A tool call passes tool.describe steering, a tool.check permission guard, execution, and tool.call denial memory. Four plugins attach at those points.">
 </picture>
 
-| Plugin | Version | Control-Plane Role |
-|---|---:|---|
-| [hook-guidance](./plugins/hook-guidance/README.md) | `0.7.0` | Mechanical tool-safety guidance (`claim-binding`, `unread-read-cue`, `adaptive-learning`, `failure-guidance`): read-before-edit & unread Read cues, structured command failure guidance, and bounded adaptive learning from repeated denials. |
-| [permissions](./plugins/permissions/README.md) | `0.1.0` | Stateful permission control plane: `tool.describe` fail-closed guidance, pre-execution `tool.check` guard (`ask` escalation on protected/credential targets, denied-root overlaps, resolution failures, and never-auto-allow actions; fail-closed `deny` on hook errors or invalid policy shapes; `max(ceiling, downstream, local)`), and post-execution `tool.call` denial memory & narrow-rule / one-time confirmation coaching. |
-| [maps](./plugins/maps/README.md) | `0.1.0` | Dynamic workspace map paths and `##` section headings injected only when Claude discovers `Agent` or `Task`. |
+## The plugins
 
-## Two-Plane Control Architecture
+| Plugin | Version | Plane | What it does |
+|---|---:|---|---|
+| [`hook-guidance`](./plugins/hook-guidance/README.md) | `0.7.1` | steer | Read-before-edit and unread-file cues, claim-binding, structured command failure guidance, and bounded learning from repeated denials. |
+| [`maps`](./plugins/maps/README.md) | `0.1.0` | steer | Workspace map paths and top headings, shown only when `Agent` or `Task` is discovered. Idle sessions pay nothing. |
+| [`permissions`](./plugins/permissions/README.md) | `0.1.0` | guard | Fail-closed `tool.check` that returns only `ask` or `deny`, resolves real paths before judging them, and remembers denials so a refused edit can't be retried through the shell. |
+| [`review-workflow`](./plugins/review-workflow/README.md) | `0.1.0` | steer, opt-in | Hints for independent in-context and blind PR review and for subagent dispatch. Off unless you install it. |
 
-1. **JIT Policy Plane (`tool.describe`):** Injects behavioral and permission rules only on the exact tools that need them (keeping `Agent`/`Task` deferred and leaving unrelated tools untouched) — zero system-prompt bloat.
-2. **Stateful Guard & Denial Coaching Plane (`tool.check` + `tool.call`):** Pre-execution gating runs in `tool.check`, returning only `ask` or `deny` (never `allow`) with final decision `max(ceiling, downstream, local)` — escalating protected/credential targets (such as `.claude/settings*.json`, `managed-settings.json`, and `.claude/hooks/**`), denied-root overlaps, resolution failures, unclassified input, and never-auto-allow actions to `ask`, and failing closed to `deny` on hook errors or invalid policy shapes. Post-execution `tool.call` records per-scope denial memory (bounded at 32 entries with fail-closed overflow) and appends narrow-rule or explicit one-time confirmation coaching.
-3. **Fail-Closed Managed Boundaries:** Pair marketplace plugins with managed Claude Code settings so hook failures block rather than fail open and user/project settings cannot override managed policy hooks:
+Install one, or all four, from this repository's marketplace:
+
+```bash
+claude plugin marketplace add matt82198/bndry
+claude plugin install permissions@bndry --scope user
+claude plugin install hook-guidance@bndry --scope user
+claude plugin install maps@bndry --scope user
+claude plugin install review-workflow@bndry --scope user
+```
+
+> [!IMPORTANT]
+> Restart your running `claude` process after installing or updating. Clearing the conversation does not reload plugin modules. `claude plugin list` shows the enabled versions.
+
+This repository used to be `matt82198/hook-guidance`. GitHub redirects the old address, so existing clones and `marketplace add matt82198/hook-guidance` keep working. The marketplace is now named `bndry`, so installed plugins appear as `<plugin>@bndry`. If you installed from the old name, run `claude plugin marketplace add matt82198/bndry` and reinstall.
+
+## How the boundary works
+
+1. **Steer at the point of use.** Rules ride on the tool description the model reads when it discovers a tool, not in a resident system prompt. Tools nobody discovers cost nothing.
+2. **Guard before execution.** `permissions` runs on `tool.check` and decides with `max(ceiling, downstream, local)`. It can only escalate: protected paths, credentials, denied-root overlaps, unresolved paths and never-auto-allow actions become `ask`; hook errors and invalid policy become `deny`.
+3. **Remember after a denial.** `tool.call` records what was refused, keyed by real path and basename, so the same target can't be reached by switching from `Edit` to `Bash`.
+
+Pair the guard with managed settings so a failing hook blocks instead of failing open:
 
 ```json
 {
@@ -30,104 +51,55 @@ Zero-bloat policy distribution on tool discovery (`tool.describe`) paired with p
 }
 ```
 
-## What's new in 0.7.0
+`hook-guidance` adds guidance only. Keep your permission settings and enforcing hooks in place. The [config lab](https://bndry.dev/pricing) generates a managed-settings file you can review before using.
 
-`hook-guidance` `0.7.0` focuses strictly on mechanical tool-safety guidance (`CAPABILITIES`: `claim-binding`, `unread-read-cue`, `adaptive-learning`, `failure-guidance`):
+Details, including the composition order and the failure modes: [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md).
 
-- **Read-before-edit & unread Read cues:** `Edit` and `Write` remind Claude to call `Read` on the exact `file_path` before editing or overwriting existing files, and `Bash`, `PowerShell`, and `Grep` results flag up to three existing unread files per call.
-- **Structured command failure guidance & intake:** Shipped defaults and `.claude/failure-guidance.json` append `Known command shapes:` hints to `Bash`/`PowerShell` descriptions and `Failure guidance [<id>]:` remediation blocks on matching nonzero exits, while recording unmatched nonzero exits as sanitized candidates in `$.store`.
-- **WAL-backed bounded adaptive learning:** Recurring authenticated policy denials are recorded in `.claude/hook-guidance-wal.jsonl` (mirrored in `$.store`) and promoted under bounded per-tool limits.
-- **Decoupled workflow hints:** Subjective PR review, worker-routing, and team-roster hints were removed from `hook-guidance` and moved to the optional opt-in [`review-workflow`](./plugins/review-workflow/README.md) plugin (`v0.1.0`).
+## Measured, with limits
 
-`hook-guidance` adds guidance only; keep your permission settings, enforcing hooks, and validators in place.
+Numbers come from [docs/BENCHMARKS.md](./docs/BENCHMARKS.md) and are single-machine runs on Claude Code 2.1.337:
 
----
+- `tool.describe` latency was 1.4 to 3.6 ms across the arms. `prompt.context` was slower, up to 39.3 ms in one arm, and 25.7 ms combined when deferred `Agent` discovery chained through `maps`.
+- The 54% boot-brief reduction (20,916 B to about 9,544 B) measured several changes together, including map pointers and project scoping. It does not measure 0.7.x on its own.
+- The compliance trials used N=5 on one model. Treat them as a direction, not a rate.
 
-## Install or update
+## npm packages
 
-Install directly from this repository using Claude Code's built-in plugin marketplace CLI.
+Each plugin builds into its own package: `@matt82198/bndry-hook-guidance`, `@matt82198/bndry-permissions`, `@matt82198/bndry-maps` and `@matt82198/bndry-review-workflow`.
 
-```bash
-# 1. Add the marketplace from GitHub
-claude plugin marketplace add matt82198/hook-guidance
+**Status: not published yet.** The registry still holds `@matt82198/hook-guidance@0.6.1`, which predates the intake command and the permissions plugin. The four new packages are built and install-tested on every pull request. They go out through [`publish.yml`](./.github/workflows/publish.yml) when a release is published, never from a laptop. Until then, use the marketplace.
 
-# 2. Install only the plugins you want
-claude plugin install hook-guidance@hook-guidance --scope user
-claude plugin install permissions@hook-guidance --scope user
-claude plugin install maps@hook-guidance --scope user
-
-# 3. Verify installed plugins
-claude plugin list
-```
-
-For existing installations, update each plugin independently with `claude plugin update <plugin>@hook-guidance --scope user`.
-
-> [!IMPORTANT]
-> **Restart your running `claude` process after installing or updating.**
-> Clearing the conversation alone does not reload plugin modules. Check the version and enabled status with `claude plugin list`.
-
-### Alternative npm distribution
-
-The npm distribution contains only the hook-guidance plugin. To load a published version for a single session, run these commands in your project.
+Once published, one session can load a package directly:
 
 ```bash
-npm install --save-dev @matt82198/hook-guidance
-claude --plugin-dir ./node_modules/@matt82198/hook-guidance
+npm install --save-dev @matt82198/bndry-permissions
+claude --plugin-dir ./node_modules/@matt82198/bndry-permissions
 ```
 
-Use the marketplace for permissions and maps. The npm package does not register a marketplace or install a CLI.
-
----
-
-## Customize & Validate
-
-All three plugins require zero build steps and no external runtime dependencies.
-
-- Configure [adaptive learning](./plugins/hook-guidance/README.md) in `.claude/hook-guidance.json` or set `HOOK_GUIDANCE_LEARN` to `auto`, `observe` or `off`.
-- Pair [`permissions`](./plugins/permissions/README.md) with `"allowManagedHooksOnly": true` and `"onFailure": "block"` for fail-closed governance.
-- Edit [`plugins/maps/hooks/register.js`](./plugins/maps/hooks/register.js) (or drop a `.claude/maps.json` `{ "maps": ["docs/API-MAP.md"] }` file into any repo) to customize discovered map files.
-
-Run these checks from the repository root.
+To build and check the tarballs yourself:
 
 ```bash
-claude plugin validate plugins/hook-guidance && claude plugin test plugins/hook-guidance
-claude plugin validate plugins/permissions   && claude plugin test plugins/permissions
-claude plugin validate plugins/maps          && claude plugin test plugins/maps
+npm run pack:all     # validate, test, pack, install each tarball alone, test the installed copy
 ```
 
----
+That writes the tarballs, `SHA256SUMS.txt` and `manifest.json` to `dist/packs/`.
 
-## Releases
+## Develop
 
-The first npm version goes through npm staging and maintainer approval. For later releases, configure `publish.yml` as a trusted publisher on npm and set the repository variable `NPM_TRUSTED_PUBLISHING` to `true`. Publishing a stable GitHub release with a matching version tag runs the checks and publishes the verified tarball. See the [changelog](./CHANGELOG.md).
-
-## Historical benchmarks
-
-[Benchmark results and methodology](./docs/BENCHMARKS.md) cover earlier releases and workspace changes on Claude Code 2.1.337. The reported 54% reduction measured the combined startup brief after several changes, including map pointers and project scoping. It does not measure 0.7.0 in isolation.
-
----
-
-## Repository Layout
-
-```text
-.
-├── .claude-plugin/
-│   └── marketplace.json                   # Marketplace catalog (hook-guidance + permissions + maps)
-├── assets/
-│   └── read-example*.svg                  # Bash result and Read reminder
-├── docs/
-│   └── BENCHMARKS.md                      # Full A/B methodology & Slice 1–6 telemetry
-├── plugins/
-│   ├── hook-guidance/                     # v0.7.0 — Mechanical read-before-edit cues, claim-binding, failure guidance, WAL adaptive learning
-│   ├── permissions/                       # v0.1.0 — Stateful permission control plane (tool.describe, tool.check guard, tool.call denial memory/coaching)
-│   ├── maps/                              # v0.1.0 — Dynamic cwd map & heading discovery
-│   └── review-workflow/                   # v0.1.0 — Optional opt-in PR review & worker-routing hints (not in marketplace.json catalog)
-├── LICENSE                                # MIT License
-└── README.md                              # You are here
+```bash
+npm test             # marketplace and manifest checks, then claude plugin test on all four plugins
+npm run validate     # claude plugin validate on the marketplace and each plugin
 ```
 
----
+Every plugin has to keep four promises, enforced by `tests/marketplace-packs.test.mjs` and by [REVIEW.md](./REVIEW.md): it is listed in the marketplace, its manifests agree, it has no runtime dependencies, and `network.hosts` stays empty.
+
+## More
+
+- [Changelog](./CHANGELOG.md)
+- [Architecture](./docs/ARCHITECTURE.md)
+- [Benchmarks and method](./docs/BENCHMARKS.md)
+- [bndry.dev](https://bndry.dev): channels, registry, trust primitives, field notes
 
 ## License
 
-[MIT License](./LICENSE)
+[MIT](./LICENSE)

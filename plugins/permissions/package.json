@@ -1,0 +1,39 @@
+{
+  "name": "@matt82198/bndry-permissions",
+  "version": "0.1.0",
+  "description": "Ask-by-default permission guard for Claude Code: fail-closed tool.check, per-scope denial memory and narrow-rule coaching. Zero dependencies, no network.",
+  "license": "MIT",
+  "type": "module",
+  "exports": {
+    ".": "./hooks/register.js",
+    "./hooks/register.js": "./hooks/register.js"
+  },
+  "author": "Matt Culliton",
+  "homepage": "https://bndry.dev/hub",
+  "bugs": {
+    "url": "https://github.com/matt82198/bndry/issues"
+  },
+  "keywords": [
+    "bndry",
+    "claude-code",
+    "claude-code-plugin",
+    "ai-agents",
+    "guardrails",
+    "permissions",
+    "fail-closed"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/matt82198/bndry.git",
+    "directory": "plugins/permissions"
+  },
+  "files": [
+    ".claude-plugin/plugin.json",
+    "hooks/hooks.json",
+    "hooks/register.js"
+  ],
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
+  }
+}

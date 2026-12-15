@@ -1,5 +1,5 @@
 {
-  "name": "hook-guidance",
+  "name": "bndry",
   "owner": {
     "name": "Matt Culliton"
   },
@@ -7,20 +7,25 @@
     {
       "name": "hook-guidance",
       "source": "./plugins/hook-guidance",
-      "description": "Claude Code plugin for worker routing, pull request reviews, read-before-edit reminders and adaptive tool guidance."
-    },
-    {
-      "name": "maps",
-      "source": "./plugins/maps",
-      "description": "Just-In-Time codebase map discovery for Claude Code: dynamically surface verified project map paths and headings on Agent/Task discovery with zero boot bloat."
+      "description": "Mechanical tool-safety guidance for Claude Code: read-before-edit and unread-file cues, claim-binding, structured command failure guidance, and bounded learning from repeated denials."
     },
     {
       "name": "permissions",
       "source": "./plugins/permissions",
-      "description": "Permission governance for Claude Code: allow/ask/deny tiers, narrow allowlists, never-auto-allow boundaries, and anti-workaround denial requests."
+      "description": "Ask-by-default permission guard for Claude Code: fail-closed tool.check, per-scope denial memory, and narrow-rule coaching that never suggests persistent allow rules for interpreters."
+    },
+    {
+      "name": "maps",
+      "source": "./plugins/maps",
+      "description": "Just-in-time codebase map discovery for Claude Code: workspace map paths and top headings appear only when Agent or Task is discovered, at zero boot cost."
+    },
+    {
+      "name": "review-workflow",
+      "source": "./plugins/review-workflow",
+      "description": "Opt-in workflow hints for Claude Code: independent in-context and blind PR review, and subagent dispatch conventions."
     }
   ],
   "metadata": {
-    "description": "Behavioral tool guidance, permission governance, and workspace map discovery for Claude Code."
+    "description": "bndry: zero-dependency runtime boundaries for Claude Code. Point-of-use tool steering, ask-by-default permission guards, and workspace map discovery (https://bndry.dev)."
   }
 }

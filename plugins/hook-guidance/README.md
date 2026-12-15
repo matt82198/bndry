@@ -1,4 +1,4 @@
-# hook-guidance 0.7.0
+# hook-guidance 0.7.1
 
 This Claude Code plugin adds mechanical guidance to built-in tool descriptions, selected tool results and the prompt context. It leaves enforcement to your permission settings and validators, and leaves subjective PR review, worker routing, and grant policies to dedicated workflow plugins.
 
@@ -61,26 +61,28 @@ Structured entries in shipped defaults and `.claude/failure-guidance.json` appen
 Promote or manage entries with the deterministic intake command from your project directory:
 
 ```bash
-npm --prefix ./node_modules/@matt82198/hook-guidance run intake -- add --id acr-codex-review-model-id --tool Bash,PowerShell \
+npm --prefix ./node_modules/@matt82198/bndry-hook-guidance run intake -- add --id acr-codex-review-model-id --tool Bash,PowerShell \
   --command-include aesop-code-review --command-include pr-check --flag-value --review-model=codex,codex:gpt-6.2-astra --exit-code 2 \
   --substring "Codex rejected model" --passing-shape "Pass an explicit supported model ID: aesop-code-review pr-check ... --review-model codex:gpt-6.3-astra"
-npm --prefix ./node_modules/@matt82198/hook-guidance run intake -- list
+npm --prefix ./node_modules/@matt82198/bndry-hook-guidance run intake -- list
 ```
+
+From a clone of the repository, use `npm --prefix plugins/hook-guidance run intake -- list` instead of the `node_modules` path.
 
 ## Quick Install
 
 ```bash
-claude plugin marketplace add matt82198/hook-guidance
-claude plugin install hook-guidance@hook-guidance --scope user
+claude plugin marketplace add matt82198/bndry
+claude plugin install hook-guidance@bndry --scope user
 ```
 
-To update an existing installation, run `claude plugin update hook-guidance@hook-guidance --scope user`. Restart Claude Code and check `claude plugin list` for the enabled version. The optional maps companion is available separately from the marketplace.
+To update an existing installation, run `claude plugin update hook-guidance@bndry --scope user`. Restart Claude Code and check `claude plugin list` for the enabled version. The optional maps companion is available separately from the marketplace.
 
-For a single session using the npm distribution, run these commands from your project after the package is published.
+`@matt82198/bndry-hook-guidance` is built by CI but not published yet, and the older `@matt82198/hook-guidance@0.6.1` on npm predates the intake command. Once the new package is published, one session can load it from your project:
 
 ~~~sh
-npm install --save-dev @matt82198/hook-guidance
-claude --plugin-dir ./node_modules/@matt82198/hook-guidance
+npm install --save-dev @matt82198/bndry-hook-guidance
+claude --plugin-dir ./node_modules/@matt82198/bndry-hook-guidance
 ~~~
 
 ## Validate & Test Locally
@@ -94,4 +96,4 @@ claude plugin test plugins/hook-guidance
 
 ## Customization
 
-Edit the top-level constants in [`hooks/register.js`](https://github.com/matt82198/hook-guidance/blob/main/plugins/hook-guidance/hooks/register.js) (`CAPABILITIES`, `DEFAULT_LEARNING_CONFIG`, `DEFERRED_HINTS`, `EAGER_HINTS`, `EVIDENCE_INVARIANT`) and update [`guidance.test.ts`](https://github.com/matt82198/hook-guidance/blob/main/plugins/hook-guidance/guidance.test.ts).
+Edit the top-level constants in [`hooks/register.js`](https://github.com/matt82198/bndry/blob/main/plugins/hook-guidance/hooks/register.js) (`CAPABILITIES`, `DEFAULT_LEARNING_CONFIG`, `DEFERRED_HINTS`, `EAGER_HINTS`, `EVIDENCE_INVARIANT`) and update [`guidance.test.ts`](https://github.com/matt82198/bndry/blob/main/plugins/hook-guidance/guidance.test.ts).

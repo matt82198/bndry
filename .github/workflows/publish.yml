@@ -1,4 +1,4 @@
-name: Hook guidance
+name: bndry
 on:
   pull_request:
   push:
@@ -13,7 +13,7 @@ jobs:
   main-full:
     runs-on: ubuntu-latest
     outputs:
-      sha256: ${{ steps.pack.outputs.sha256 }}
+      sums: ${{ steps.pack.outputs.sums }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -23,38 +23,18 @@ jobs:
           node-version: 24.19.0
           package-manager-cache: false
       - run: npm install -g @anthropic-ai/claude-code@2.1.346
-      - run: |
-          claude plugin validate plugins/hook-guidance
-          claude plugin test plugins/hook-guidance
-          claude plugin validate plugins/maps
-          claude plugin test plugins/maps
+      - name: Marketplace and manifest contract
+        run: node --test tests/marketplace-packs.test.mjs
       - id: pack
-        working-directory: plugins/hook-guidance
+        name: Validate, test, pack, install each tarball alone, test the installed copy
         run: |
-          npm pack --ignore-scripts --json > "$RUNNER_TEMP/pack.json"
-          node --input-type=module <<'JS'
-          import {readFileSync} from 'node:fs';
-          import assert from 'node:assert/strict';
-          const [pkg] = JSON.parse(readFileSync(process.env.RUNNER_TEMP + '/pack.json'));
-          const plugin = JSON.parse(readFileSync('.claude-plugin/plugin.json'));
-          assert.equal(pkg.name, '@matt82198/hook-guidance');
-          assert.equal(pkg.version, plugin.version);
-          if (process.env.GITHUB_EVENT_NAME === 'release') assert.equal(process.env.GITHUB_REF_NAME, 'v' + pkg.version);
-          assert.deepEqual(pkg.files.map(f => f.path).sort(), [
-            '.claude-plugin/plugin.json', 'LICENSE', 'README.md', 'hooks/hooks.json', 'hooks/register.js', 'package.json'
-          ]);
-          JS
-          archive=$(realpath matt82198-hook-guidance-*.tgz)
-          echo "sha256=$(sha256sum "$archive" | cut -d ' ' -f1)" >> "$GITHUB_OUTPUT"
-          npm install --prefix "$RUNNER_TEMP/proof" --no-save --no-audit --no-fund --ignore-scripts "$archive"
-          plugin="$RUNNER_TEMP/proof/node_modules/@matt82198/hook-guidance"
-          claude plugin validate "$plugin"
-          cp guidance.test.ts "$plugin/"
-          claude plugin test "$plugin"
+          node scripts/pack-verify.mjs --out-dir "$RUNNER_TEMP/packs"
+          echo "sums=$(jq -c '[.[] | {n: .name, v: .version, s: .sha256}]' "$RUNNER_TEMP/packs/manifest.json")" >> "$GITHUB_OUTPUT"
+          cat "$RUNNER_TEMP/packs/SHA256SUMS.txt"
 
   publish:
-    # Enable after the first staged release and npm trusted publisher setup.
-    if: vars.NPM_TRUSTED_PUBLISHING == 'true' && github.event_name == 'release' && !github.event.release.prerelease && github.repository == 'matt82198/hook-guidance'
+    # Enable after each package has a trusted publisher on npm that names this workflow file.
+    if: vars.NPM_TRUSTED_PUBLISHING == 'true' && github.event_name == 'release' && !github.event.release.prerelease && github.repository == 'matt82198/bndry'
     needs: main-full
     runs-on: ubuntu-latest
     permissions:
@@ -68,10 +48,27 @@ jobs:
         with:
           node-version: 24.19.0
           package-manager-cache: false
-      - working-directory: plugins/hook-guidance
-        env:
-          EXPECTED: ${{ needs.main-full.outputs.sha256 }}
+      - env:
+          SUMS: ${{ needs.main-full.outputs.sums }}
         run: |
-          archive=$(npm pack --ignore-scripts --silent)
-          echo "$EXPECTED  $archive" | sha256sum --check -
-          npm publish "$archive" --access public --ignore-scripts --registry=https://registry.npmjs.org/
+          set -euo pipefail
+          # Tag forms: <plugin>--v<version> publishes one plugin; v<version> publishes every
+          # plugin whose current version is not on npm yet, and must match hook-guidance.
+          tag="$GITHUB_REF_NAME"
+          version_of() { node -p "JSON.parse(require('fs').readFileSync('plugins/$1/package.json','utf8')).version"; }
+          case "$tag" in
+            *--v*) only="${tag%%--v*}"; want="${tag##*--v}"; [ "$(version_of "$only")" = "$want" ] || { echo "tag $tag does not match plugins/$only"; exit 1; } ;;
+            v*)    only=""; want="${tag#v}"; [ "$(version_of hook-guidance)" = "$want" ] || { echo "tag $tag does not match hook-guidance $(version_of hook-guidance)"; exit 1; } ;;
+            *)     echo "unsupported release tag $tag"; exit 1 ;;
+          esac
+          for dir in plugins/*/; do
+            name="$(basename "$dir")"
+            if [ -n "$only" ] && [ "$only" != "$name" ]; then continue; fi
+            pkg="$(node -p "JSON.parse(require('fs').readFileSync('plugins/$name/package.json','utf8')).name")"
+            ver="$(version_of "$name")"
+            if npm view "$pkg@$ver" version >/dev/null 2>&1; then echo "skip $pkg@$ver: already on npm"; continue; fi
+            expected="$(echo "$SUMS" | jq -r --arg n "$pkg" '.[] | select(.n == $n) | .s')"
+            archive="$(cd "$dir" && npm pack --ignore-scripts --silent --pack-destination "$RUNNER_TEMP")"
+            echo "$expected  $RUNNER_TEMP/$archive" | sha256sum --check -
+            npm publish "$RUNNER_TEMP/$archive" --access public --ignore-scripts --registry=https://registry.npmjs.org/
+          done

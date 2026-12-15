@@ -1,9 +1,33 @@
-# permissions
+# permissions (`v0.1.0`)
 
-Portable stateful permission control-plane plugin for Claude Code (zero deps, air-gapped, repo-generic).
+An ask-by-default permission guard for Claude Code. No dependencies, no network.
 
-- **Guard (`tool.check`)**: returns only `ask` or `deny` (never `allow`); final decision is `max(ceiling, downstream, local)`. Any resolution failure, missing live cwd, protected/credential target, never-auto-allow action, unclassified input, or search overlapping a denied root escalates to `ask`; hook errors or invalid policy shapes fail closed to `deny` and record the denial.
-- **Denial Coach & Memory (`tool.call`)**: records per-scope denied targets/roots (bounded at 32 with fail-closed overflow; reset on `session.start` / `agent.spawn`) and appends narrow-rule or explicit one-time confirmation guidance without suggesting persistent allow rules for `never-auto-allow` actions, interpreters, or test runners with arguments.
-- **Prompt Guidance (`tool.describe`)**: injects fail-closed (`onFailure: "block"`, `allowManagedHooksOnly`) guidance on shell/file/delegation tools and keeps `Agent`/`Task` deferred.
+- **Guard (`tool.check`).** Returns only `ask` or `deny`, never `allow`. The final decision is `max(ceiling, downstream, local)`, so it can tighten a decision and never loosen one. A resolution failure, a missing working directory, a protected or credential target, a never-auto-allow action, unclassifiable input, or a search that overlaps a denied root all become `ask`. A hook error or an invalid policy shape becomes `deny` and is recorded.
+- **Denial memory and coach (`tool.call`).** Records denied targets and roots per scope (32 entries, overflow fails closed, reset on `session.start` and `agent.spawn`). After a denial it appends a narrow-rule suggestion or a request for one-time confirmation. It never suggests a persistent allow rule for a never-auto-allow action, an interpreter, or a test runner with arguments.
+- **Prompt guidance (`tool.describe`).** Adds short fail-closed guidance to the shell, file and delegation tools, and keeps `Agent` and `Task` deferred.
 
-Install: `/plugin install permissions --marketplace matt82198/hook-guidance` | Validate & test: `claude plugin validate plugins/permissions && claude plugin test plugins/permissions`
+The guard judges what a path resolves to, not how it is spelled, and it remembers a refusal across tools: a denied `Edit` of an env file also stops `Clear-Content` on the same file from the shell.
+
+## Install
+
+```bash
+claude plugin marketplace add matt82198/bndry
+claude plugin install permissions@bndry --scope user
+```
+
+Restart Claude Code afterwards. Plugin modules load once at process start.
+
+`@matt82198/bndry-permissions` is built by CI but not published to npm yet. Use the marketplace until it is.
+
+## Pair it with managed settings
+
+The guard is only as strong as the way it fails. Set `allowManagedHooksOnly` and `onFailure: "block"` so a crashed or removed hook blocks instead of passing. The [config lab](https://bndry.dev/pricing) generates a file you can review.
+
+## Validate and test
+
+From the repository root:
+
+```bash
+claude plugin validate plugins/permissions
+claude plugin test plugins/permissions
+```
