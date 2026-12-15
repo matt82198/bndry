@@ -51,7 +51,7 @@ Pair the guard with managed settings so a failing hook blocks instead of failing
 }
 ```
 
-`hook-guidance` adds guidance only. Keep your permission settings and enforcing hooks in place. The [guardrails page](https://bndry.dev/guardrails) includes a fail-closed managed-settings example you can review before using.
+`hook-guidance` adds guidance only. Keep your permission settings and enforcing hooks in place. The [registry](https://bndry.dev/registry) includes a fail-closed managed-settings example you can review before using.
 
 Details, including the composition order and the failure modes: [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md).
 
@@ -67,9 +67,9 @@ Numbers come from [docs/BENCHMARKS.md](./docs/BENCHMARKS.md) and are single-mach
 
 Each plugin builds into its own package: `@bndry.dev/hook-guidance`, `@bndry.dev/permissions`, `@bndry.dev/maps` and `@bndry.dev/review-workflow`.
 
-**Status: not published yet.** The `bndry.dev` organization is registered on npmjs.com, but no `@bndry.dev/*` package has been released. The registry still holds the older `@matt82198/hook-guidance@0.6.1`, which predates the intake command and the permissions plugin. The four packages are built and install-tested on every pull request. They go out only through [`publish.yml`](./.github/workflows/publish.yml) when a GitHub release is published, never from a laptop: the first release uses a short-lived `NPM_BOOTSTRAP_TOKEN` secret to create the four packages, then each package gets a trusted publisher naming `publish.yml` and the secret is deleted. Until then, use the marketplace.
+All four packages are published under the `bndry.dev` organization on npm (replacing the older `@matt82198/hook-guidance@0.6.1`, which predates the intake command and the permissions plugin). Every pull request validates, packs, and isolation-tests each tarball, and releases publish exclusively through [`publish.yml`](./.github/workflows/publish.yml) on GitHub Release, never from a laptop.
 
-Once published, one session can load a package directly:
+Load any published package directly in one session:
 
 ```bash
 npm install --save-dev @bndry.dev/permissions
@@ -98,7 +98,7 @@ Every plugin has to keep four promises, enforced by `tests/marketplace-packs.tes
 - [Changelog](./CHANGELOG.md)
 - [Architecture](./docs/ARCHITECTURE.md)
 - [Benchmarks and method](./docs/BENCHMARKS.md)
-- [bndry.dev](https://bndry.dev): channels, boundary threads, and the guardrails catalog
+- [bndry.dev](https://bndry.dev): channels, boundary threads, and the package registry
 
 ## License
 

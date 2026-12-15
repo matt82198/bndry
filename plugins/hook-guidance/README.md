@@ -78,7 +78,7 @@ claude plugin install hook-guidance@bndry --scope user
 
 To update an existing installation, run `claude plugin update hook-guidance@bndry --scope user`. Restart Claude Code and check `claude plugin list` for the enabled version. The optional maps companion is available separately from the marketplace.
 
-`@bndry.dev/hook-guidance` is built by CI but not published yet, and the older `@matt82198/hook-guidance@0.6.1` on npm predates the intake command. Once the new package is published, one session can load it from your project:
+`@bndry.dev/hook-guidance` is also published on npm (replacing `@matt82198/hook-guidance@0.6.1`, which predated the intake command). Load it directly from your project:
 
 ~~~sh
 npm install --save-dev @bndry.dev/hook-guidance
