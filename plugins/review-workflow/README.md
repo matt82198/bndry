@@ -17,7 +17,7 @@ claude plugin install review-workflow@bndry --scope user
 
 Then **restart Claude Code** (plugin modules load once at process startup).
 
-`@matt82198/bndry-review-workflow` is built by CI but not published to npm yet. Use the marketplace until it is.
+`@bndry/review-workflow` is built by CI but not published to npm yet. Use the marketplace until it is.
 
 ## Validate & Test Locally
 

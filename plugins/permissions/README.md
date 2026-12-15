@@ -17,7 +17,7 @@ claude plugin install permissions@bndry --scope user
 
 Restart Claude Code afterwards. Plugin modules load once at process start.
 
-`@matt82198/bndry-permissions` is built by CI but not published to npm yet. Use the marketplace until it is.
+`@bndry/permissions` is built by CI but not published to npm yet. Use the marketplace until it is.
 
 ## Pair it with managed settings
 

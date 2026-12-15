@@ -1,5 +1,5 @@
 {
-  "name": "@matt82198/bndry-review-workflow",
+  "name": "@bndry/review-workflow",
   "version": "0.1.0",
   "description": "Opt-in workflow hints for Claude Code: independent in-context and blind PR review, and subagent dispatch conventions. Zero dependencies, no network.",
   "license": "MIT",
@@ -9,7 +9,7 @@
     "./hooks/register.js": "./hooks/register.js"
   },
   "author": "Matt Culliton",
-  "homepage": "https://bndry.dev/hub",
+  "homepage": "https://bndry.dev/guardrails",
   "bugs": {
     "url": "https://github.com/matt82198/bndry/issues"
   },

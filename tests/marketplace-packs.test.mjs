@@ -30,7 +30,7 @@ test('marketplace entries resolve to plugin directories whose manifests agree', 
     const manifest = readJson(dir, '.claude-plugin', 'plugin.json');
     const pack = readJson(dir, 'package.json');
     assert.equal(manifest.name, entry.name);
-    assert.equal(pack.name, `@matt82198/bndry-${entry.name}`);
+    assert.equal(pack.name, `@bndry/${entry.name}`);
     assert.equal(pack.version, manifest.version, `${entry.name}: package.json and plugin.json versions`);
     assert.equal(manifest.license, 'MIT');
     assert.equal(pack.license, 'MIT');
@@ -64,11 +64,14 @@ test('every install command in the docs names a plugin that the marketplace publ
   assert.ok(seen >= onDisk.length, 'each plugin documents its install command');
 });
 
-test('every npm package named in the docs is a package this repo builds', () => {
+test('every npm package named in the docs is a package this repo builds, all under @bndry', () => {
   const built = new Set(onDisk.map(name => readJson('plugins', name, 'package.json').name));
-  const docs = ['README.md', 'CHANGELOG.md', ...onDisk.map(name => join('plugins', name, 'README.md'))];
+  assert.ok([...built].every(name => name.startsWith('@bndry/')), 'every package is published under the @bndry scope');
+  const docs = ['README.md', 'CHANGELOG.md', 'docs/ARCHITECTURE.md', 'REVIEW.md', ...onDisk.map(name => join('plugins', name, 'README.md'))];
   for (const doc of docs) {
-    for (const [name] of readText(doc).matchAll(/@matt82198\/bndry-[\w-]+/g)) {
+    const text = readText(doc);
+    assert.ok(!text.includes('@matt82198/bndry-'), `${doc} still uses the old package scope`);
+    for (const [name] of text.matchAll(/@bndry\/[\w-]+/g)) {
       assert.ok(built.has(name), `${doc} names ${name}, which no plugin builds`);
     }
   }

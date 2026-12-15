@@ -65,15 +65,15 @@ Numbers come from [docs/BENCHMARKS.md](./docs/BENCHMARKS.md) and are single-mach
 
 ## npm packages
 
-Each plugin builds into its own package: `@matt82198/bndry-hook-guidance`, `@matt82198/bndry-permissions`, `@matt82198/bndry-maps` and `@matt82198/bndry-review-workflow`.
+Each plugin builds into its own package: `@bndry/hook-guidance`, `@bndry/permissions`, `@bndry/maps` and `@bndry/review-workflow`.
 
-**Status: not published yet.** The registry still holds `@matt82198/hook-guidance@0.6.1`, which predates the intake command and the permissions plugin. The four new packages are built and install-tested on every pull request. They go out through [`publish.yml`](./.github/workflows/publish.yml) when a release is published, never from a laptop. Until then, use the marketplace.
+**Status: not published yet.** The registry still holds `@matt82198/hook-guidance@0.6.1`, which predates the intake command and the permissions plugin. Publishing the `@bndry` scope needs the `bndry` organization on npmjs.com and a trusted publisher on each package that names `publish.yml`. The four packages are built and install-tested on every pull request. They go out through [`publish.yml`](./.github/workflows/publish.yml) when a release is published, never from a laptop. Until then, use the marketplace.
 
 Once published, one session can load a package directly:
 
 ```bash
-npm install --save-dev @matt82198/bndry-permissions
-claude --plugin-dir ./node_modules/@matt82198/bndry-permissions
+npm install --save-dev @bndry/permissions
+claude --plugin-dir ./node_modules/@bndry/permissions
 ```
 
 To build and check the tarballs yourself:

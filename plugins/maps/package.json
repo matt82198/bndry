@@ -1,5 +1,5 @@
 {
-  "name": "@matt82198/bndry-maps",
+  "name": "@bndry/maps",
   "version": "0.1.0",
   "description": "Deferred codebase-map discovery for Claude Code: workspace map paths and top headings surface only when Agent or Task is discovered. Zero dependencies, no network.",
   "license": "MIT",
@@ -9,7 +9,7 @@
     "./hooks/register.js": "./hooks/register.js"
   },
   "author": "Matt Culliton",
-  "homepage": "https://bndry.dev/hub",
+  "homepage": "https://bndry.dev/guardrails",
   "bugs": {
     "url": "https://github.com/matt82198/bndry/issues"
   },

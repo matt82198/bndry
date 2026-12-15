@@ -1,5 +1,5 @@
 {
-  "name": "@matt82198/bndry-permissions",
+  "name": "@bndry/permissions",
   "version": "0.1.0",
   "description": "Ask-by-default permission guard for Claude Code: fail-closed tool.check, per-scope denial memory and narrow-rule coaching. Zero dependencies, no network.",
   "license": "MIT",
@@ -9,7 +9,7 @@
     "./hooks/register.js": "./hooks/register.js"
   },
   "author": "Matt Culliton",
-  "homepage": "https://bndry.dev/hub",
+  "homepage": "https://bndry.dev/guardrails",
   "bugs": {
     "url": "https://github.com/matt82198/bndry/issues"
   },
