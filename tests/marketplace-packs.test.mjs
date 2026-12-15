@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync, readdirSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { pathToFileURL } from 'node:url';
@@ -94,3 +96,46 @@ for (const name of onDisk) {
     }
   });
 }
+
+test('pack-verify rejects optionalDependencies, peerDependencies, and bundledDependencies', () => {
+  const tempRoot = mkdtempSync(join(tmpdir(), 'bndry-verify-deps-'));
+  try {
+    cpSync(join(ROOT, '.claude-plugin'), join(tempRoot, '.claude-plugin'), { recursive: true });
+    cpSync(join(ROOT, 'plugins'), join(tempRoot, 'plugins'), { recursive: true });
+    mkdirSync(join(tempRoot, 'scripts'), { recursive: true });
+    cpSync(join(ROOT, 'scripts', 'pack-verify.mjs'), join(tempRoot, 'scripts', 'pack-verify.mjs'));
+    cpSync(join(ROOT, 'LICENSE'), join(tempRoot, 'LICENSE'));
+
+    const fakeDep = join(tempRoot, 'fake-dep');
+    mkdirSync(fakeDep, { recursive: true });
+    writeFileSync(join(fakeDep, 'package.json'), '{"name":"fake-dep","version":"1.0.0"}\n');
+    const fakeDepSpec = `file:${fakeDep.replace(/\\/g, '/')}`;
+
+    const pkgPath = join(tempRoot, 'plugins', 'hook-guidance', 'package.json');
+    const basePkg = JSON.parse(readFileSync(pkgPath, 'utf8'));
+
+    const cases = [
+      ['optionalDependencies', { 'fake-dep': fakeDepSpec }],
+      ['peerDependencies', { 'fake-dep': '1.0.0' }],
+      ['bundledDependencies', ['fake-dep']],
+      ['bundleDependencies', ['fake-dep']],
+    ];
+
+    for (const [field, value] of cases) {
+      writeFileSync(pkgPath, JSON.stringify({ ...basePkg, [field]: value }, null, 2) + '\n');
+      const outDir = join(tempRoot, `out-${field}`);
+      const res = spawnSync(process.execPath, [join(tempRoot, 'scripts', 'pack-verify.mjs'), '--out-dir', outDir], {
+        cwd: tempRoot,
+        encoding: 'utf8',
+      });
+      assert.notEqual(res.status, 0, `expected pack-verify to reject ${field}, stdout:\n${res.stdout}`);
+      assert.ok(
+        res.stderr.includes(`FAIL ${basePkg.name}: ${field} are not allowed`),
+        `expected stderr to reject ${field}, got:\n${res.stderr}`,
+      );
+      assert.equal(existsSync(join(outDir, 'manifest.json')), false, `${field}: manifest.json must not be written`);
+    }
+  } finally {
+    rmSync(tempRoot, { recursive: true, force: true, maxRetries: 3 });
+  }
+});
