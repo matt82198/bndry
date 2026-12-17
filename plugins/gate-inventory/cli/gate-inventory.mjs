@@ -111,82 +111,116 @@ function walkFiles(rootDir, opts = {}) {
 }
 
 export function stripShellComments(text) {
-  let out = "";
-  let inSingle = false;
-  let inDouble = false;
-  for (let i = 0; i < text.length; i++) {
-    const ch = text[i];
-    if (inSingle) {
-      out += ch;
-      if (ch === "'") inSingle = false;
-      continue;
-    }
-    if (inDouble) {
-      out += ch;
-      if (ch === "\\" && i + 1 < text.length) {
-        out += text[++i];
-      } else if (ch === '"') {
-        inDouble = false;
+  const lines = text.split(/\r?\n/);
+  const outLines = [];
+  let heredocDelim = null;
+
+  for (let lineIdx = 0; lineIdx < lines.length; lineIdx++) {
+    const line = lines[lineIdx];
+    if (heredocDelim !== null) {
+      if (line.trim() === heredocDelim) {
+        heredocDelim = null;
       }
+      outLines.push("");
       continue;
     }
-    if (ch === "'") {
-      inSingle = true;
-      out += ch;
-      continue;
-    }
-    if (ch === '"') {
-      inDouble = true;
-      out += ch;
-      continue;
-    }
-    if (ch === "\\" && i + 1 < text.length) {
-      out += ch + text[++i];
-      continue;
-    }
-    if (ch === "#") {
-      const prev = i === 0 ? "\n" : text[i - 1];
-      if (prev === "\n" || prev === "\r" || prev === " " || prev === "\t" || prev === ";" || prev === "|" || prev === "&" || prev === "(") {
-        while (i < text.length && text[i] !== "\n") i++;
-        if (i < text.length) out += "\n";
+
+    let out = "";
+    let inSingle = false;
+    let inDouble = false;
+    for (let i = 0; i < line.length; i++) {
+      const ch = line[i];
+      if (inSingle) {
+        out += ch;
+        if (ch === "'") inSingle = false;
         continue;
       }
+      if (inDouble) {
+        out += ch;
+        if (ch === "\\" && i + 1 < line.length) {
+          out += line[++i];
+        } else if (ch === '"') {
+          inDouble = false;
+        }
+        continue;
+      }
+      if (ch === "'") {
+        // Ignore contractions / apostrophes preceded by a word character (e.g. "Don't skip lint")
+        const prev = i > 0 ? line[i - 1] : "";
+        if (/[A-Za-z0-9_]/.test(prev)) {
+          out += ch;
+          continue;
+        }
+        inSingle = true;
+        out += ch;
+        continue;
+      }
+      if (ch === '"') {
+        inDouble = true;
+        out += ch;
+        continue;
+      }
+      if (ch === "\\" && i + 1 < line.length) {
+        out += ch + line[++i];
+        continue;
+      }
+      if (ch === "#") {
+        const prev = i === 0 ? "\n" : line[i - 1];
+        if (prev === "\n" || prev === "\r" || prev === " " || prev === "\t" || prev === ";" || prev === "|" || prev === "&" || prev === "(") {
+          break;
+        }
+      }
+      out += ch;
     }
-    out += ch;
+
+    // Detect shell heredoc opener on the unstripped code portion (e.g. `cat <<EOF`, `cat <<-'END'`)
+    const hdMatch = out.match(/<<-?\s*['"]?([A-Za-z_][A-Za-z0-9_]*)['"]?(?:\s|$)/);
+    if (hdMatch) {
+      heredocDelim = hdMatch[1];
+    }
+    outLines.push(out);
   }
-  return out;
+  return outLines.join("\n");
 }
+
+const JS_REGEX_PREFIX_KEYWORDS = new Set([
+  "return", "case", "throw", "in", "of", "typeof", "void", "delete", "yield", "await", "else", "do",
+]);
 
 export function stripJsComments(text) {
   let out = "";
   let inSingle = false;
   let inDouble = false;
   let inTemplate = false;
+  let canStartRegex = true;
+  let lastWord = "";
+
   for (let i = 0; i < text.length; i++) {
     const ch = text[i];
     const next = text[i + 1];
     if (inSingle) {
       out += ch;
       if (ch === "\\" && i + 1 < text.length) out += text[++i];
-      else if (ch === "'") inSingle = false;
+      else if (ch === "'" || ch === "\n") { inSingle = false; canStartRegex = ch === "\n"; }
       continue;
     }
     if (inDouble) {
       out += ch;
       if (ch === "\\" && i + 1 < text.length) out += text[++i];
-      else if (ch === '"') inDouble = false;
+      else if (ch === '"' || ch === "\n") { inDouble = false; canStartRegex = ch === "\n"; }
       continue;
     }
     if (inTemplate) {
       out += ch;
       if (ch === "\\" && i + 1 < text.length) out += text[++i];
-      else if (ch === "`") inTemplate = false;
+      else if (ch === "`") { inTemplate = false; canStartRegex = false; }
       continue;
     }
     if (ch === "/" && next === "/") {
       i += 2;
       while (i < text.length && text[i] !== "\n") i++;
       if (i < text.length) out += "\n";
+      lastWord = "";
       continue;
     }
     if (ch === "/" && next === "*") {
@@ -197,24 +231,61 @@ export function stripJsComments(text) {
       }
       i += 1;
       out += " ";
+      lastWord = "";
+      continue;
+    }
+    if (ch === "/" && canStartRegex) {
+      // Consume regex literal /.../flags so quotes inside regex (e.g. /'/g) never open string state
+      out += ch;
+      i += 1;
+      let inClass = false;
+      while (i < text.length && text[i] !== "\n") {
+        const rc = text[i];
+        out += rc;
+        if (rc === "\\" && i + 1 < text.length && text[i + 1] !== "\n") {
+          out += text[++i];
+        } else if (rc === "[") {
+          inClass = true;
+        } else if (rc === "]" && inClass) {
+          inClass = false;
+        } else if (rc === "/" && !inClass) {
+          break;
+        }
+        i += 1;
+      }
+      canStartRegex = false;
+      lastWord = "";
       continue;
     }
     if (ch === "'") {
       inSingle = true;
       out += ch;
+      lastWord = "";
       continue;
     }
     if (ch === '"') {
       inDouble = true;
       out += ch;
+      lastWord = "";
       continue;
     }
     if (ch === "`") {
       inTemplate = true;
       out += ch;
+      lastWord = "";
       continue;
     }
     out += ch;
+    if (/[A-Za-z0-9_$]/.test(ch)) {
+      lastWord += ch;
+      canStartRegex = JS_REGEX_PREFIX_KEYWORDS.has(lastWord);
+    } else if (!/\s/.test(ch)) {
+      lastWord = "";
+      canStartRegex = "([{:;,=!&|^~+-*%<>?".includes(ch);
+    } else if (lastWord) {
+      canStartRegex = JS_REGEX_PREFIX_KEYWORDS.has(lastWord);
+      lastWord = "";
+    }
   }
   return out;
 }
@@ -372,7 +443,7 @@ function stripCommentsForFile(filePath, text) {
   if (/^#!.*\b(pwsh|powershell)\b/i.test(firstLine)) {
     return stripPowerShellComments(text);
   }
-  return stripJsComments(stripShellComments(text));
+  return stripShellComments(text);
 }
 
 export function extractWorkflowCommands(yamlText) {
@@ -740,23 +811,51 @@ function collectRootInvokers(root, allFiles) {
   return { textInvokers, directModuleInvokers };
 }
 
-function findReferencedGates(text, sourceRelPath, gateSet, { isRootInvoker = false, rootPosix = "" } = {}) {
+function resolvePluginRootForSource(absRoot, sourceRelPath) {
+  if (!sourceRelPath) return null;
+  if (sourceRelPath === "hooks/hooks.json") return "";
+  if (sourceRelPath.endsWith("/hooks/hooks.json")) {
+    return sourceRelPath.slice(0, -"/hooks/hooks.json".length);
+  }
+  let dir = path.posix.dirname(sourceRelPath);
+  for (let i = 0; i < 32; i++) {
+    const manifestPath = dir === "." ? path.join(absRoot, ".claude-plugin", "plugin.json") : path.join(absRoot, dir, ".claude-plugin", "plugin.json");
+    if (fs.existsSync(manifestPath)) {
+      return dir === "." ? "" : dir;
+    }
+    if (dir === "." || dir === "") break;
+    const parent = path.posix.dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  return null;
+}
+
+function findReferencedGates(text, sourceRelPath, gateSet, { isRootInvoker = false, rootPosix = "", pluginRoot = null } = {}) {
   const matched = new Set();
   const normalizedText = text.replace(/\\/g, "/");
   const rootPrefix = rootPosix ? (rootPosix.endsWith("/") ? rootPosix : `${rootPosix}/`) : "";
   const rootPrefixLow = process.platform === "win32" ? rootPrefix.toLowerCase() : rootPrefix;
   const sourceDir = sourceRelPath ? path.posix.dirname(sourceRelPath) : ".";
 
-  // Extract tokens bounded strictly by non-path delimiters (never '/').
-  const tokenRe = /(?:^|[\s"'`(\[=:,;|&])([^\s"'`()[\]=:,;|&<>]+)(?=$|[\s"'`)\],;:&|><])/g;
+  // Extract tokens bounded strictly by non-path delimiters (preserving leading Windows drive prefix C:/...).
+  const tokenRe = /(?:^|[\s"'`(\[=:,;|&])((?:[A-Za-z]:\/)?[^\s"'`()[\]=:,;|&<>]+)(?=$|[\s"'`)\],;:&|><])/g;
   let m;
   while ((m = tokenRe.exec(normalizedText)) !== null) {
     let tok = m[1];
-    // Strip known repo-root variable prefixes (e.g. ${CLAUDE_PLUGIN_ROOT}/..., $GITHUB_WORKSPACE/...)
-    tok = tok.replace(
-      /^(?:\$\{(?:CLAUDE_PLUGIN_ROOT|GITHUB_WORKSPACE|REPO_ROOT|ROOT)\}|\$(?:CLAUDE_PLUGIN_ROOT|GITHUB_WORKSPACE|REPO_ROOT|ROOT))\//,
-      ""
-    );
+    // Resolve ${CLAUDE_PLUGIN_ROOT}/... strictly against the plugin's own directory (never repo root by default)
+    const pluginVarRe = /^(?:\$\{CLAUDE_PLUGIN_ROOT\}|\$CLAUDE_PLUGIN_ROOT)\//;
+    if (pluginVarRe.test(tok)) {
+      if (pluginRoot === null) continue;
+      const tail = tok.replace(pluginVarRe, "");
+      tok = pluginRoot ? `${pluginRoot}/${tail}` : tail;
+    } else {
+      // Strip known repo-root variable prefixes (e.g. $GITHUB_WORKSPACE/..., $REPO_ROOT/...)
+      tok = tok.replace(
+        /^(?:\$\{(?:GITHUB_WORKSPACE|REPO_ROOT|ROOT)\}|\$(?:GITHUB_WORKSPACE|REPO_ROOT|ROOT))\//,
+        ""
+      );
+    }
     // Strip exact absolute repo root prefix if present
     if (rootPrefix) {
       const cmp = process.platform === "win32" ? tok.toLowerCase() : tok;
@@ -827,7 +926,8 @@ export function checkGateInventory({ root = process.cwd(), configPath, allowlist
   }
 
   for (const inv of textInvokers) {
-    const refs = findReferencedGates(inv.text, inv.sourceRelPath, gateSet, { isRootInvoker: true, rootPosix });
+    const pluginRoot = resolvePluginRootForSource(absRoot, inv.sourceRelPath);
+    const refs = findReferencedGates(inv.text, inv.sourceRelPath, gateSet, { isRootInvoker: true, rootPosix, pluginRoot });
     for (const target of refs) {
       invokersByGate.get(target).push(inv.label);
       if (!liveSet.has(target)) {
@@ -849,7 +949,8 @@ export function checkGateInventory({ root = process.cwd(), configPath, allowlist
       continue;
     }
     const stripped = stripCommentsForFile(absCurrent, content);
-    const refs = findReferencedGates(stripped, current, gateSet, { isRootInvoker: false, rootPosix });
+    const pluginRoot = resolvePluginRootForSource(absRoot, current);
+    const refs = findReferencedGates(stripped, current, gateSet, { isRootInvoker: false, rootPosix, pluginRoot });
     for (const target of refs) {
       if (!invokersByGate.get(target).includes(`transitive:${current}`)) {
         invokersByGate.get(target).push(`transitive:${current}`);
@@ -973,5 +1074,5 @@ function isEntry() {
 }
 
 if (isEntry()) {
-  process.exit(runCli());
+  process.exitCode = runCli();
 }
