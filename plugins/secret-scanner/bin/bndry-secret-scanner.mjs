@@ -384,6 +384,9 @@ function handlePreToolUse() {
         }
       }
     } else if (action.kind === "push") {
+      if (action.prefixes.length && !action.remote) {
+        return emitPreToolUse("deny", "Specify a remote for git push --all, --branches, --tags or --mirror (fail-closed).");
+      }
       const ranges = pushRanges(repoDir, action);
       if (!ranges) return emitPreToolUse("deny", "Cannot resolve git push sources (fail-closed).");
       for (const range of ranges) {
@@ -420,7 +423,8 @@ function handleInstallHooks(argv) {
   mkdirSync(hooksDir, { recursive: true });
   const launcherPosix = LAUNCHER_JS.replace(/\\/g, "/");
 
-  for (const hookName of ["pre-commit", "pre-push"]) {
+  const hookNames = ["pre-commit", "pre-push"];
+  for (const hookName of hookNames) {
     const dest = join(hooksDir, hookName);
     if (existsSync(dest) && !force) {
       const existing = readFileSync(dest, "utf8");
@@ -431,6 +435,9 @@ function handleInstallHooks(argv) {
         return 1;
       }
     }
+  }
+  for (const hookName of hookNames) {
+    const dest = join(hooksDir, hookName);
     const script = [
       "#!/usr/bin/env sh",
       HOOK_MARKER,

@@ -277,6 +277,76 @@ test("round 2 item 9: empty amends and intentional empty commits still scan chan
   });
 });
 
+test("round 3 item 1: redirections keep bypass flags in the same command", () => {
+  for (const command of [
+    "git commit 2>&1 --no-verify", "git commit >&2 -n", "git push &>file --no-verify",
+    "git push 2>&1 --no-verify", "git commit 2>&1 -n", 'git commit &>> "two words" -n',
+  ]) {
+    assert.match(detectGitHookBypass(command) ?? "", /--no-verify/, command);
+    assert.match(JSON.parse(preflight(command)).hookSpecificOutput.permissionDecisionReason, /--no-verify/);
+  }
+  assert.equal(detectGitHookBypass("git commit -m ok & echo --no-verify"), null);
+  assert.equal(detectGitHookBypass("git push 2>&1 && echo --no-verify"), null);
+});
+
+test("round 3 item 2: PowerShell encoded command prefixes require a plain invocation", () => {
+  for (const command of [
+    "powershell -en QQ==", "pwsh -enc:QQ==", "PowerShell.exe -EncodedCommand:QQ==",
+    "pwsh -NoProfile -EnCoDeDc QQ==", "pwsh /enc QQ==", "pwsh -e QQ==", "pwsh -ec QQ==",
+  ]) {
+    assert.match(detectGitHookBypass(command) ?? "", /run the plain/i, command);
+    assert.match(JSON.parse(preflight(command, "PowerShell")).hookSpecificOutput.permissionDecisionReason, /run the plain/i);
+  }
+  for (const command of ["echo -e hello", "git commit -m '-enc:QQ=='", "pwsh -ExecutionPolicy RemoteSigned"]) {
+    assert.equal(detectGitHookBypass(command), null, command);
+  }
+});
+
+test("round 3 item 3: prefix pushes without a remote fail closed", () => {
+  withTempDir(repo => {
+    initTempRepo(repo);
+    for (const flag of ["--all", "--branches", "--tags", "--mirror"]) {
+      const result = preflight("git push " + flag, "Bash", repo);
+      assert.match(result, /"permissionDecision":"deny"/, "missing remote for " + flag);
+      assert.match(result, /remote/i);
+    }
+    assert.equal(preflight("git push --all origin", "Bash", repo), "");
+    assert.equal(preflight("git push --all 2>&1 origin", "Bash", repo), "");
+    assert.match(preflight("git push --all &>log", "Bash", repo), /Specify a remote/);
+  });
+});
+
+test("round 3 item 4: a foreign pre-push leaves pre-commit untouched", () => {
+  withTempDir(repo => {
+    git(repo, ["init", "-b", "main"]);
+    const hooks = join(repo, ".git", "hooks");
+    const commit = join(hooks, "pre-commit");
+    const push = join(hooks, "pre-push");
+    const custom = "#!/bin/sh\necho custom\n";
+    writeFileSync(push, custom);
+    for (const existing of [null, "# managed-by: @bndry.dev/secret-scanner\necho old\n"]) {
+      if (existing) writeFileSync(commit, existing);
+      const result = runLauncher(["install-hooks", "--repo", repo]);
+      assert.equal(result.status, 1, result.stderr);
+      assert.match(result.stderr, /REFUSED.*pre-push/);
+      assert.equal(readFileSync(push, "utf8"), custom);
+      assert.equal(existsSync(commit) ? readFileSync(commit, "utf8") : null, existing, "pre-commit changed on refusal");
+    }
+  });
+});
+
+test("round 3 item 5: tool.check denies missing and non-string commands", async () => {
+  const handlers = {};
+  register((name, filter, fn) => { handlers[name] = fn; });
+  for (const tool of ["Bash", "PowerShell"]) {
+    for (const args of [{}, { command: null }, { command: 1 }, { command: ["git"] }]) {
+      const out = await handlers["tool.check"]({}, { tool, args }, async () => ({ decision: "allow" }));
+      assert.equal(out.decision, "deny", tool + " " + JSON.stringify(args));
+      assert.match(out.reason, /fail-closed/);
+    }
+  }
+});
+
 function checkHistory(repo, filename) {
   const result = runLauncher(["scan", "--history", "--repo", repo], { cwd: repo });
   assert.equal(result.status, 1, result.stdout + result.stderr);

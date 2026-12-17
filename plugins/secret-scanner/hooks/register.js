@@ -77,15 +77,31 @@ function shellCommands(command, powershell) {
   let argv = [];
   let word = null;
   let quote = "";
+  let redirectTarget = false;
+  function finishWord() {
+    if (word === null) return;
+    if (!redirectTarget) argv.push(word);
+    redirectTarget = false;
+    word = null;
+  }
   const escape = powershell ? "\x60" : "\\";
   for (let i = 0; i < command.length; i++) {
     const ch = command[i];
+    // Keep descriptor duplication and combined output redirects out of Git's argv.
+    const redirect = !quote && /[<>&]/.test(ch) && /^(?:[<>]&|&>>?)/.exec(command.slice(i));
+    if (redirect) {
+      if (ch !== "&" && /^\d+$/.test(word)) word = null;
+      finishWord();
+      redirectTarget = true;
+      i += redirect[0].length - 1;
+      continue;
+    }
     if (!quote && /[\s;|&]/.test(ch)) {
-      if (word !== null) argv.push(word);
-      word = null;
+      finishWord();
       if (argv.length && /[;\r\n|&]/.test(ch)) {
         commands.push(argv);
         argv = [];
+        redirectTarget = false;
       }
       continue;
     }
@@ -104,7 +120,7 @@ function shellCommands(command, powershell) {
       word += ch;
     }
   }
-  if (word !== null) argv.push(word);
+  finishWord();
   if (argv.length) commands.push(argv);
   return { commands, unresolved: unresolved || Boolean(quote) };
 }
@@ -147,6 +163,13 @@ function gitInvocation(argv, git) {
   return { verb: "help", args: [], dirs, hooksPath };
 }
 
+function isEncodedCommand(arg) {
+  const match = /^(?:--?|\/)(e[a-z]*)(?::|$)/i.exec(arg);
+  if (!match) return false;
+  const option = match[1].toLowerCase();
+  return option === "ec" || "encodedcommand".startsWith(option);
+}
+
 export function inspectGitCommand(command, powershell = false) {
   const invocations = [];
   if (typeof command !== "string" || !command.trim()) return { invocations, reason: null };
@@ -166,6 +189,10 @@ export function inspectGitCommand(command, powershell = false) {
     }
     // Look for nested commands even inside another invocation's expansion.
     // A plain Git command's literal arguments (e.g. its message) are data.
+    const shell = argv.findIndex(arg => /(?:^|[/\\])(?:pwsh|powershell)(?:\.exe)?$/i.test(arg));
+    if (shell >= 0 && (git < 0 || shell < git) && argv.slice(shell + 1).some(isEncodedCommand)) {
+      return { reason: plainCommandReason };
+    }
     if ((git < 0 || unresolved) &&
         (/(?:^|[^\w.])git(?:\.exe)?\s/i.test(argv.slice(git + 1).join(" ")) ||
          argv.some(arg => /^[-/]EncodedCommand$/i.test(arg)))) {
@@ -229,10 +256,10 @@ export function register(on) {
       }
       const args = getEventArgs(event);
       // Conflicting or unreadable args/input: the command cannot be checked, so deny.
-      if (args === null) {
+      if (args === null || typeof args.command !== "string") {
         return { decision: "deny", reason: FAIL_DENY };
       }
-      const bypassReason = typeof args.command === "string" ? detectGitHookBypass(args.command, event.tool === "PowerShell") : null;
+      const bypassReason = detectGitHookBypass(args.command, event.tool === "PowerShell");
       const local = bypassReason ? { decision: "deny", reason: bypassReason } : null;
       const base = await next(event);
       const validBase =
