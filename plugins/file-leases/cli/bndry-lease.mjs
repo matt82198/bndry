@@ -34,6 +34,21 @@ function parseArgs(argv) {
     help: false,
   };
 
+  const readFlagValue = (flagName, arg, index) => {
+    if (arg.includes('=')) {
+      const val = arg.slice(flagName.length + 1);
+      if (val.length === 0) {
+        throw new RangeError(`${flagName} requires a value`);
+      }
+      return { value: val, nextIndex: index };
+    }
+    const next = argv[index + 1];
+    if (next === undefined || next.length === 0 || (next.startsWith('-') && next !== '-')) {
+      throw new RangeError(`${flagName} requires a value`);
+    }
+    return { value: next, nextIndex: index + 1 };
+  };
+
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === '--') {
@@ -47,13 +62,21 @@ function parseArgs(argv) {
     } else if (arg === '-h' || arg === '--help') {
       flags.help = true;
     } else if (arg === '--owner' || arg.startsWith('--owner=')) {
-      flags.owner = arg.includes('=') ? arg.slice('--owner='.length) : argv[++i];
+      const res = readFlagValue('--owner', arg, i);
+      flags.owner = res.value;
+      i = res.nextIndex;
     } else if (arg === '--ttl' || arg.startsWith('--ttl=')) {
-      flags.ttl = arg.includes('=') ? arg.slice('--ttl='.length) : argv[++i];
+      const res = readFlagValue('--ttl', arg, i);
+      flags.ttl = res.value;
+      i = res.nextIndex;
     } else if (arg === '--store' || arg.startsWith('--store=')) {
-      flags.store = arg.includes('=') ? arg.slice('--store='.length) : argv[++i];
+      const res = readFlagValue('--store', arg, i);
+      flags.store = res.value;
+      i = res.nextIndex;
     } else if (arg === '--repo-root' || arg.startsWith('--repo-root=')) {
-      flags.repoRoot = arg.includes('=') ? arg.slice('--repo-root='.length) : argv[++i];
+      const res = readFlagValue('--repo-root', arg, i);
+      flags.repoRoot = res.value;
+      i = res.nextIndex;
     } else if (arg.startsWith('-')) {
       throw new RangeError(`Unknown flag: ${arg}`);
     } else {

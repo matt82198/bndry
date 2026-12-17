@@ -794,3 +794,30 @@ test('F6: sub-millisecond positive TTLs that round to 0ms are rejected with Rang
     assert.equal(cliRes.code, 2);
   });
 });
+
+test('F7: CLI rejects dangling value flags and prevents --owner from swallowing --json', () => {
+  withTempDir((dir) => {
+    const storeDir = path.join(dir, 'store');
+    const clock = () => 1_700_000_000_000;
+
+    // Dangling --ttl
+    const rTtl = captureCli(['claim', 'src/a.ts', '--owner', 'sess-1', '--store', storeDir, '--ttl'], { cwd: dir, clock });
+    assert.equal(rTtl.code, 2);
+
+    // Dangling --store
+    const rStore = captureCli(['list', '--store'], { cwd: dir, clock });
+    assert.equal(rStore.code, 2);
+
+    // Dangling --repo-root
+    const rRoot = captureCli(['list', '--store', storeDir, '--repo-root'], { cwd: dir, clock });
+    assert.equal(rRoot.code, 2);
+
+    // --owner followed immediately by --json must not treat '--json' as the owner string.
+    const rOwnerFlag = captureCli(['claim', 'src/a.ts', '--store', storeDir, '--owner', '--json'], { cwd: dir, clock });
+    assert.equal(rOwnerFlag.code, 2);
+
+    // Verify no lease was created by any of the invalid invocations.
+    const store = new FsClaimStore(storeDir, { clock });
+    assert.deepEqual(store.list({ includeExpired: true }), []);
+  });
+});
