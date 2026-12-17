@@ -735,3 +735,48 @@ test("emit resolves relative repo-local test shim (./run-tests) against throwawa
     assert.equal(verRes.status, 0, `verify failed for relative-shim receipt:\n${verRes.stdout}\n${verRes.stderr}`);
   });
 });
+
+test("verify handles malformed receipt envelopes (non-dict receipt/sig, non-list parts) cleanly with exit 2", () => {
+  withTempDir((dir) => {
+    const repo = makeTempRepo(dir);
+    const cases = [
+      {
+        name: "non-dict receipt",
+        payload: { receipt: "not-a-dict", sig: {} },
+      },
+      {
+        name: "non-list parts and non-dict sig",
+        payload: { receipt: { schema: 1, parts: 123 }, sig: "not-a-dict" },
+      },
+    ];
+
+    for (const [idx, c] of cases.entries()) {
+      const receiptPath = join(dir, `malformed-${idx}.json`);
+      writeFileSync(receiptPath, JSON.stringify(c.payload), "utf8");
+      const res = runCli([
+        "verify",
+        "--receipt",
+        receiptPath,
+        "--repo",
+        repo,
+        "--head",
+        "HEAD",
+        "--base-ref",
+        "main",
+        "--required",
+        "test",
+      ]);
+      assert.equal(
+        res.status,
+        2,
+        `${c.name}: expected exit 2, got ${res.status}\nstdout=${res.stdout}\nstderr=${res.stderr}`,
+      );
+      assert.match(res.stdout || "", /receipt CANNOT EVALUATE/, `${c.name}: stdout must report receipt CANNOT EVALUATE`);
+      assert.doesNotMatch(
+        res.stderr || "",
+        /Traceback|AttributeError|TypeError/,
+        `${c.name}: stderr must not contain Traceback, AttributeError, or TypeError`,
+      );
+    }
+  });
+});

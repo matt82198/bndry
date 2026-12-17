@@ -237,15 +237,19 @@ def main(argv=None, environ=None) -> int:
         allow_no_required=args.allow_no_required_parts,
     )
     label = {0: "VALID", 1: "INVALID", 2: "CANNOT EVALUATE"}[code]
-    receipt_obj = envelope.get("receipt") if isinstance(envelope, dict) else {}
-    sig_obj = envelope.get("sig") if isinstance(envelope, dict) else {}
+    raw_receipt = envelope.get("receipt") if isinstance(envelope, dict) else None
+    raw_sig = envelope.get("sig") if isinstance(envelope, dict) else None
+    receipt_obj = raw_receipt if isinstance(raw_receipt, dict) else {}
+    sig_obj = raw_sig if isinstance(raw_sig, dict) else {}
+    parts_obj = receipt_obj.get("parts")
+    parts_len = len(parts_obj) if isinstance(parts_obj, list) else 0
     print(
         "receipt %s (tree=%s scheme=%s parts=%d)"
         % (
             label,
-            str((receipt_obj or {}).get("tree_hash", "?"))[:12],
-            (sig_obj or {}).get("scheme"),
-            len((receipt_obj or {}).get("parts") or []),
+            str(receipt_obj.get("tree_hash", "?"))[:12],
+            sig_obj.get("scheme"),
+            parts_len,
         )
     )
     for reason in reasons:
