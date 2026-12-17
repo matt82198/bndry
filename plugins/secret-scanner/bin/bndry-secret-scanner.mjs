@@ -171,20 +171,26 @@ function parseRepoAndConfigFlags(argv) {
   return { repo: resolve(repo), config, rest };
 }
 
+// Blanking quoted text hid quoted verbs and flags ("commit", "--no-verify") from
+// every matcher. Unwrapping keeps the word, which is what git actually receives.
 function stripQuoted(cmd) {
   return String(cmd ?? "").replace(/'[^']*'|"(?:\\.|[^"\\])*"/g, " ");
 }
 
+function unquoteWords(cmd) {
+  return String(cmd ?? "").replace(/["']/g, "");
+}
+
 function detectBypassInCommand(command) {
-  const unquoted = stripQuoted(command);
+  const unquoted = unquoteWords(command);
   if (/\bgit(?:\.exe)?\b[^\n;|&]*\b(?:commit|push)\b[^\n;|&]*--no-verify\b/i.test(unquoted)) {
     return "Blocked by @bndry.dev/secret-scanner: --no-verify bypasses secret scanning hooks.";
   }
-  if (/\bgit(?:\.exe)?\b[^\n;|&]*\bcommit\b[^\n;|&]*(?:\s|^)-n(?:\s|$)/i.test(unquoted)) {
+  if (/\bgit(?:\.exe)?\b[^\n;|&]*\bcommit\b[^\n;|&]*(?:\s|^)-(?=[a-zA-Z]{1,3}(?:\s|$))[a-zA-Z]*n[a-zA-Z]*(?=\s|$)/i.test(unquoted)) {
     return "Blocked by @bndry.dev/secret-scanner: git commit -n bypasses secret scanning hooks.";
   }
   if (
-    /\bgit(?:\.exe)?\b[^\n;|&]*(?:-c\s+core\.hooksPath\s*=|\bconfig\b[^\n;|&]*\bcore\.hooksPath\s+\S)/i.test(unquoted) ||
+    /\bgit(?:\.exe)?\b[^\n;|&]*(?:-c\s*core\.hooksPath\s*=|\bconfig\b[^\n;|&]*\bcore\.hooksPath\s+\S)/i.test(unquoted) ||
     /\bGIT_CONFIG_KEY_\d+\s*=\s*core\.hooksPath\b/i.test(unquoted)
   ) {
     return "Blocked by @bndry.dev/secret-scanner: overriding core.hooksPath disables secret scanning hooks.";
@@ -294,18 +300,21 @@ function handlePreToolUse() {
 
   for (const seg of segments) {
     const unq = stripQuoted(seg);
-    if (!/\bgit(?:\.exe)?\b/i.test(unq)) continue;
+    const words = unquoteWords(seg);
+    if (!/\bgit(?:\.exe)?\b/i.test(words)) continue;
     if (/\bgit(?:\.exe)?\b[^\n;|&]*\badd\b/i.test(unq)) {
       sawGitAdd = true;
     }
-    if (/\bgit(?:\.exe)?\b[^\n;|&]*\bcommit\b/i.test(unq)) {
-      if (/\s--(?:dry-run|help)\b/i.test(unq)) continue;
+    if (/\bgit(?:\.exe)?\b[^\n;|&]*\bcommit\b/i.test(words)) {
+      // A --dry-run/--help consumed as the -m/-F value is a message, not a flag.
+      const flagWords = words.replace(/(?:^|\s)-[mF]\s+\S+/g, " ");
+      if (/\s--(?:dry-run|help)\b/i.test(flagWords)) continue;
       if (sawGitAdd) sawGitAddBeforeCommit = true;
-      const autoStage = /(?:^|\s)(?:--all|-[a-z]*a[a-z]*)(?:\s|$)/i.test(unq);
+      const autoStage = /(?:^|\s)(?:--all|-[a-z]*a[a-z]*)(?:\s|$)/i.test(words);
       actions.push({ kind: "commit", segment: seg, autoStage });
     }
-    if (/\bgit(?:\.exe)?\b[^\n;|&]*\bpush\b/i.test(unq)) {
-      if (/(?:^|\s)(?:--dry-run|-n|--delete|-d|--help)(?:\s|$)/i.test(unq)) continue;
+    if (/\bgit(?:\.exe)?\b[^\n;|&]*\bpush\b/i.test(words)) {
+      if (/(?:^|\s)(?:--dry-run|-n|--delete|-d|--help)(?:\s|$)/i.test(words)) continue;
       actions.push({ kind: "push", segment: seg });
     }
   }

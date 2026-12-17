@@ -563,6 +563,23 @@ test("item 6 regression: tool.check denies fail-closed when args and input confl
   assert.equal(out.decision, "deny", `conflicting args/input must fail closed; got ${JSON.stringify(out)}`);
 });
 
+test("item 2 regression: PreToolUse denies quoted, attached and combined git bypass forms", () => {
+  const cases = [
+    'bash -c "git commit --no-verify -m x"',
+    "git -ccore.hooksPath=/dev/null commit -m --dry-run",
+    "git commit -nm x",
+    'git "commit" --no-verify -m x',
+  ];
+  for (const command of cases) {
+    const res = runLauncher(["pretooluse"], {
+      cwd: PLUGIN_DIR,
+      input: JSON.stringify({ tool_name: "Bash", tool_input: { command }, cwd: PLUGIN_DIR }),
+    });
+    const out = JSON.parse(res.stdout);
+    assert.equal(out.hookSpecificOutput.permissionDecision, "deny", `must deny: ${command}; got ${res.stdout}`);
+  }
+});
+
 test("item 5 regression: a scan that inspects 0 files fails closed instead of CLEAN", () => {
   withTempDir((dir) => {
     const stdinRes = runLauncher(["scan", "--from-stdin"], { cwd: dir, input: "" });
