@@ -820,6 +820,10 @@ test('R7: plugin and standalone guards use the same environment overrides', asyn
       assert.equal(verdict?.decision, 'deny');
       assert.match(verdict.reason, /leased by a /);
     }
+    const broken = { get() { throw new TypeError('environment failed'); } };
+    const verdict = await pluginCheck()({ fs: pluginFs, env: broken }, event);
+    assert.equal(verdict?.decision, 'deny');
+    assert.match(verdict.reason, /environment failed/);
   });
 });
 
@@ -871,6 +875,31 @@ test('R11: extended Windows paths share keys and UNC roots stay distinct', () =>
   assert.equal(canonicalClaimPath('\\\\?\\UNC\\Server\\Share\\X'), '//server/share/x');
   assert.equal(canonicalClaimPath('\\\\server\\share\\..\\x'), '//server/share/x');
   assert.notEqual(canonicalClaimPath('\\\\server\\share\\x'), canonicalClaimPath('/server/share/x'));
+});
+
+test('R-PATHS: sandbox resolves new files at ordinary and extended Windows roots', async () => {
+  const check = pluginCheck({ storeDir: '/store', env: {}, clock: () => 0 });
+  for (const [root, ordinary, extended] of [
+    ['C:/', 'C:\\new.txt', '\\\\?\\C:\\new.txt'],
+    ['//server/share', '\\\\server\\share\\new.txt', '\\\\?\\UNC\\server\\share\\new.txt'],
+  ]) {
+    const leaseFile = '/store/leases/' + leaseKeyForPath(canonicalClaimPath(ordinary)) + '.lease.json';
+    const api = { fs: {
+      stat(p, options) {
+        if (options?.resolve) return p === root ? { realPath: root } : undefined;
+        if (p === '/store' || p === '/store/leases') return { kind: 'dir' };
+        if (p === leaseFile) return { kind: 'file' };
+      },
+      read: () => JSON.stringify({ leaseId: 'id', owner: 'owner', expiresAtMs: 1000 }),
+    } };
+    for (const file_path of [ordinary, extended]) {
+      const event = { tool: 'Write', args: { file_path }, session_id: 'other' };
+      const result = await check(api, event);
+      assert.equal(result?.decision, 'deny');
+      assert.match(result.reason, /leased by owner/);
+      assert.equal(await check(api, { ...event, session_id: 'owner' }), undefined);
+    }
+  }
 });
 
 test('R11: sandbox uses resolved paths for existing files and new files under aliases', async () => {

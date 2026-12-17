@@ -148,12 +148,15 @@ function applyCasePolicy(value, casePolicy, repoRoot) {
   return value;
 }
 
-function normalizePosixSlashes(raw) {
-  const slashed = String(raw).replace(/\\/g, '/')
+function normalizeWindowsPrefix(raw) {
+  return String(raw).replace(/\\/g, '/')
     .replace(/^\/\/\?\/UNC\//i, '//')
     .replace(/^\/\/\?\/(?=[a-z]:\/)/i, '');
+}
+
+function normalizePosixSlashes(raw) {
   let prefix = '';
-  let rest = slashed;
+  let rest = normalizeWindowsPrefix(raw);
 
   const unc = /^\/\/([^/]+)\/+([^/]+)(?:\/|$)/.exec(rest);
   if (unc) {
@@ -315,7 +318,8 @@ async function safeStat($, p, options) {
 async function pluginRealPath($, input) {
   if (!input) return input;
   if (!isAbsoluteAnyPlatform(input)) throw new Error('Cannot determine realPath without an absolute path');
-  let current = input.replace(/\\/g, '/');
+  // Preserve ".." until the host has resolved any symlinks before it.
+  let current = normalizeWindowsPrefix(input);
   const tail = [];
   while (current) {
     const stat = await safeStat($, current, { resolve: true });
@@ -346,12 +350,23 @@ async function pluginRealPath($, input) {
 async function pluginLocation($, options, cwd) {
   async function env(name) {
     if (options.env) return options.env[name];
-    if (typeof $.env?.get === 'function') {
-      const result = unwrapEnvelope(await $.env.get(name));
-      if (!result.ok) throw new Error(result.error);
-      return result.value;
+    let raw;
+    try {
+      raw = name === 'BNDRY_LEASE_DIR'
+        ? $.env.get('BNDRY_LEASE_DIR')
+        : $.env.get('BNDRY_REPO_ROOT');
+    } catch (err) {
+      // Only fall back for a missing capability. A failing getter must deny the write.
+      if (!(err instanceof TypeError) || ![
+        "Cannot read properties of undefined (reading 'get')",
+        "Cannot read properties of null (reading 'get')",
+        '$.env.get is not a function',
+      ].includes(err.message)) throw err;
+      return typeof process !== 'undefined' ? process.env?.[name] : undefined;
     }
-    return typeof process !== 'undefined' ? process.env?.[name] : undefined;
+    const result = unwrapEnvelope(await raw);
+    if (!result.ok) throw new Error(result.error);
+    return result.value;
   }
   const storeDir = options.storeDir ?? await env('BNDRY_LEASE_DIR');
   const repoRoot = options.repoRoot ?? await env('BNDRY_REPO_ROOT');
