@@ -520,6 +520,29 @@ test("item 4 regression: ignorePaths ['env'] cannot bypass scanning staged .env 
   });
 });
 
+test("item 1 regression: initial push with no remote base scans the full history, not 0 commits", () => {
+  const secret = frag("gh", "p_", "A1b2C3d4E5f6", "G7h8I9j0K1l2M3n4");
+  const zero = "0000000000000000000000000000000000000000";
+  withTempDir((dir) => {
+    git(dir, ["init", "-b", "main"]);
+    git(dir, ["config", "user.name", "Test User"]);
+    git(dir, ["config", "user.email", "test@example.com"]);
+    writeFileSync(join(dir, "leak.txt"), `${secret}\n`, "utf8");
+    git(dir, ["add", "leak.txt"]);
+    git(dir, ["commit", "-m", "leak"]);
+    const sha = git(dir, ["rev-parse", "HEAD"]);
+
+    const res = runLauncher(["pre-push", "--repo", dir], {
+      cwd: dir,
+      input: `refs/heads/main ${sha} refs/heads/main ${zero}\n`,
+    });
+    const combined = `${res.stdout}\n${res.stderr}`;
+    assert.equal(res.status, 1, `initial push with a leaked secret must be blocked; got rc=${res.status}: ${combined}`);
+    assert.ok(!combined.includes("CLEAN:"), combined);
+    assert.ok(!combined.includes(secret), "must not leak raw secret");
+  });
+});
+
 test("item 5 regression: a scan that inspects 0 files fails closed instead of CLEAN", () => {
   withTempDir((dir) => {
     const stdinRes = runLauncher(["scan", "--from-stdin"], { cwd: dir, input: "" });

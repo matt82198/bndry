@@ -89,7 +89,9 @@ function resolveDefaultBaseSha(repoDir, localSha) {
   if (!headSym.error && headSym.status === 0 && headSym.stdout.trim()) {
     candidates.push(headSym.stdout.trim());
   }
-  candidates.push("origin/main", "origin/master", "main", "master");
+  // Only remote-tracking bases are valid. A local main/master is the branch being
+  // pushed on an initial push; using it yields an empty <sha>..<sha> range (0 commits).
+  candidates.push("origin/main", "origin/master");
   for (const ref of candidates) {
     const rev = runGit(repoDir, ["rev-parse", "--verify", "--quiet", `${ref}^{commit}`]);
     if (rev.error || rev.status !== 0) continue;
