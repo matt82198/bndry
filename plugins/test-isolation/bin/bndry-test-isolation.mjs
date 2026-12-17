@@ -99,26 +99,41 @@ export function parseCliArgs(argv, env = process.env) {
 }
 
 export function buildIsolatedEnv(baseEnv, isolatedHome) {
-  const xdgConfigHome = path.join(isolatedHome, ".config");
-  const appData = path.join(isolatedHome, "AppData", "Roaming");
-  const localAppData = path.join(isolatedHome, "AppData", "Local");
-  const gitConfigGlobal = path.join(isolatedHome, ".gitconfig");
+  const resolvedHome = path.resolve(isolatedHome);
+  const xdgConfigHome = path.join(resolvedHome, ".config");
+  const appData = path.join(resolvedHome, "AppData", "Roaming");
+  const localAppData = path.join(resolvedHome, "AppData", "Local");
+  const claudeConfigDir = path.join(resolvedHome, ".claude");
+  const gitConfigGlobal = path.join(resolvedHome, ".gitconfig");
 
   fs.mkdirSync(xdgConfigHome, { recursive: true });
   fs.mkdirSync(appData, { recursive: true });
   fs.mkdirSync(localAppData, { recursive: true });
   fs.writeFileSync(gitConfigGlobal, "", "utf8");
 
-  return {
+  const nextEnv = {
     ...baseEnv,
-    HOME: isolatedHome,
-    USERPROFILE: isolatedHome,
+    HOME: resolvedHome,
+    USERPROFILE: resolvedHome,
     XDG_CONFIG_HOME: xdgConfigHome,
     APPDATA: appData,
     LOCALAPPDATA: localAppData,
+    CLAUDE_CONFIG_DIR: claudeConfigDir,
     GIT_CONFIG_GLOBAL: gitConfigGlobal,
+    GIT_CONFIG_NOSYSTEM: "1",
     GIT_TERMINAL_PROMPT: "0",
   };
+
+  const driveMatch = /^([A-Za-z]:)(\\.*)?$/.exec(resolvedHome);
+  if (driveMatch) {
+    nextEnv.HOMEDRIVE = driveMatch[1];
+    nextEnv.HOMEPATH = driveMatch[2] || "\\";
+  } else {
+    delete nextEnv.HOMEDRIVE;
+    delete nextEnv.HOMEPATH;
+  }
+
+  return nextEnv;
 }
 
 function hashFileSync(filePath, fsOps) {

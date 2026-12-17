@@ -518,3 +518,48 @@ test("T9: fails closed when --home-root does not exist or is not a directory", (
     rmDir(tmp);
   }
 });
+
+test("T10: isolates CLAUDE_CONFIG_DIR, HOMEDRIVE/HOMEPATH, and sets GIT_CONFIG_NOSYSTEM=1", () => {
+  const tmp = makeTempDir("bndry-iso-t10-");
+  const fakeHome = path.join(tmp, "real-home");
+  const nonGitDir = path.join(tmp, "not-a-repo");
+  const reportFile = path.join(tmp, "env-report.json");
+  fs.mkdirSync(fakeHome, { recursive: true });
+  fs.mkdirSync(nonGitDir, { recursive: true });
+
+  try {
+    const parentEnv = {
+      ...process.env,
+      CLAUDE_CONFIG_DIR: path.join(fakeHome, ".claude"),
+      HOMEDRIVE: "Z:",
+      HOMEPATH: "\\leaked-parent-home",
+    };
+    const script = [
+      "const fs = require('node:fs');",
+      `fs.writeFileSync(${JSON.stringify(reportFile)}, JSON.stringify({`,
+      "  HOME: process.env.HOME,",
+      "  CLAUDE_CONFIG_DIR: process.env.CLAUDE_CONFIG_DIR,",
+      "  HOMEDRIVE: process.env.HOMEDRIVE,",
+      "  HOMEPATH: process.env.HOMEPATH,",
+      "  GIT_CONFIG_NOSYSTEM: process.env.GIT_CONFIG_NOSYSTEM,",
+      "}));",
+    ].join(" ");
+    const res = runCli([
+      "--home-root", fakeHome,
+      "--repo", nonGitDir,
+      "--",
+      process.execPath, "-e", script,
+    ], { env: parentEnv });
+    assert.equal(res.status, 0, `expected exit 0, stderr:\n${res.stderr}`);
+    const seen = JSON.parse(fs.readFileSync(reportFile, "utf8"));
+    assert.equal(seen.GIT_CONFIG_NOSYSTEM, "1");
+    assert.equal(seen.CLAUDE_CONFIG_DIR, path.join(seen.HOME, ".claude"));
+    assert.notEqual(seen.HOMEDRIVE, "Z:");
+    assert.notEqual(seen.HOMEPATH, "\\leaked-parent-home");
+    if (process.platform === "win32") {
+      assert.equal(`${seen.HOMEDRIVE}${seen.HOMEPATH}`, seen.HOME);
+    }
+  } finally {
+    rmDir(tmp);
+  }
+});
