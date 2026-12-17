@@ -23,6 +23,11 @@
       "name": "review-workflow",
       "source": "./plugins/review-workflow",
       "description": "Opt-in workflow hints for Claude Code: independent in-context and blind PR review, and subagent dispatch conventions."
+    },
+    {
+      "name": "trust-boundary",
+      "source": "./plugins/trust-boundary",
+      "description": "Fail-closed PreToolUse trust boundary for Claude Code: worktree-only guardrail edits, git/gh bypass-flag blocking, dynamic default-branch protection, and a hash-chained denial log."
     }
   ],
   "metadata": {
