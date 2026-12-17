@@ -21,8 +21,8 @@ const GIT_REF_LINE_RE = /^[0-9a-f]{40,64}\trefs\/.+$/;
 const USAGE = `Usage: bndry-test-isolation [options] -- <command> [args...]
 
 Options:
-  --home-root <dir>   Real-home directory watched by the home tripwire (default: os.homedir())
-  --watch <path>      Path relative to --home-root (or absolute) to hash before/after.
+  --profile-dir <dir>   Real-home directory watched by the home tripwire (default: os.homedir())
+  --watch <path>      Path relative to --profile-dir (or absolute) to hash before/after.
                       Repeatable or comma-separated. Defaults: .claude, .gitconfig, .config/git
   --repo <dir>        Git repository directory for the remote tripwire (default: cwd)
   --remote <name>     Git remote name to check via ls-remote --heads (default: origin)
@@ -39,7 +39,7 @@ export function parseCliArgs(argv, env = process.env) {
   const optionTokens = sep === -1 ? argv : argv.slice(0, sep);
   const commandTokens = sep === -1 ? [] : argv.slice(sep + 1);
 
-  let homeRoot = env.BNDRY_TEST_ISOLATION_HOME_ROOT || os.homedir();
+  let homeRoot = env.BNDRY_TEST_ISOLATION_PROFILE_DIR || os.homedir();
   let repoDir = process.cwd();
   let remoteName = "origin";
   const watchList = [];
@@ -52,13 +52,13 @@ export function parseCliArgs(argv, env = process.env) {
     if (tok === "--version") {
       return { ok: true, version: true };
     }
-    if (tok === "--home-root" || tok === "--repo" || tok === "--remote" || tok === "--watch") {
+    if (tok === "--profile-dir" || tok === "--repo" || tok === "--remote" || tok === "--watch") {
       const val = optionTokens[i + 1];
       if (val === undefined || val === "") {
         return { ok: false, exitCode: 2, error: `Missing value for ${tok}` };
       }
       i += 1;
-      if (tok === "--home-root") homeRoot = val;
+      if (tok === "--profile-dir") homeRoot = val;
       else if (tok === "--repo") repoDir = val;
       else if (tok === "--remote") remoteName = val;
       else if (tok === "--watch") {
@@ -187,13 +187,13 @@ export function snapshotHomePaths(homeRoot, watchPaths, fsOps = fs) {
   } catch (err) {
     return {
       ok: false,
-      error: `home-tripwire baseline error: --home-root is not accessible (${homeRoot}): ${err?.code || err?.message || String(err)}`,
+      error: `home-tripwire baseline error: --profile-dir is not accessible (${homeRoot}): ${err?.code || err?.message || String(err)}`,
     };
   }
   if (!rootSt || !rootSt.isDirectory()) {
     return {
       ok: false,
-      error: `home-tripwire baseline error: --home-root is not a directory (${homeRoot})`,
+      error: `home-tripwire baseline error: --profile-dir is not a directory (${homeRoot})`,
     };
   }
 

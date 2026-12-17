@@ -80,7 +80,7 @@ test("T1: isolates HOME/USERPROFILE/XDG_CONFIG_HOME/APPDATA/LOCALAPPDATA/GIT_CON
     ].join(" ");
 
     const res = runCli([
-      "--home-root", fakeHome,
+      "--profile-dir", fakeHome,
       "--repo", nonGitDir,
       "--",
       process.execPath, "-e", childScript,
@@ -99,7 +99,7 @@ test("T1: isolates HOME/USERPROFILE/XDG_CONFIG_HOME/APPDATA/LOCALAPPDATA/GIT_CON
     assert.equal(fs.existsSync(seen.HOME), false, "throwaway home must be removed after exit");
 
     const nonZero = runCli([
-      "--home-root", fakeHome,
+      "--profile-dir", fakeHome,
       "--repo", nonGitDir,
       "--",
       process.execPath, "-e", "process.exit(42);",
@@ -124,7 +124,7 @@ test("T2: home tripwire fails closed and names changed path when child mutates r
   try {
     // 2a: clean run writing only inside isolated HOME passes
     const clean = runCli([
-      "--home-root", fakeHome,
+      "--profile-dir", fakeHome,
       "--repo", nonGitDir,
       "--",
       process.execPath, "-e", "require('node:fs').writeFileSync(require('node:path').join(process.env.HOME, 'ok.txt'), 'ok');",
@@ -134,7 +134,7 @@ test("T2: home tripwire fails closed and names changed path when child mutates r
     // 2b: child creates a file inside real-home stand-in ~/.claude and exits 0 -> wrapper MUST fail non-zero
     const leakedPath = path.join(fakeHome, ".claude", "leaked.txt");
     const leakCreate = runCli([
-      "--home-root", fakeHome,
+      "--profile-dir", fakeHome,
       "--repo", nonGitDir,
       "--",
       process.execPath, "-e", `require('node:fs').writeFileSync(${JSON.stringify(leakedPath)}, 'oops'); process.exit(0);`,
@@ -145,7 +145,7 @@ test("T2: home tripwire fails closed and names changed path when child mutates r
     // 2c: child modifies ~/.gitconfig and exits 0 -> wrapper MUST fail non-zero
     const gitconfigPath = path.join(fakeHome, ".gitconfig");
     const leakMod = runCli([
-      "--home-root", fakeHome,
+      "--profile-dir", fakeHome,
       "--repo", nonGitDir,
       "--",
       process.execPath, "-e", `require('node:fs').appendFileSync(${JSON.stringify(gitconfigPath)}, '# mutated\\n');`,
@@ -156,7 +156,7 @@ test("T2: home tripwire fails closed and names changed path when child mutates r
     // 2d: child deletes ~/.config/git/ignore and exits 0 -> wrapper MUST fail non-zero
     const ignorePath = path.join(fakeHome, ".config", "git", "ignore");
     const leakDel = runCli([
-      "--home-root", fakeHome,
+      "--profile-dir", fakeHome,
       "--repo", nonGitDir,
       "--",
       process.execPath, "-e", `require('node:fs').unlinkSync(${JSON.stringify(ignorePath)});`,
@@ -167,7 +167,7 @@ test("T2: home tripwire fails closed and names changed path when child mutates r
     // 2e: configurable --watch path detects creation of previously absent file
     const customFile = path.join(fakeHome, ".custom-watched");
     const leakCustom = runCli([
-      "--home-root", fakeHome,
+      "--profile-dir", fakeHome,
       "--watch", ".custom-watched",
       "--repo", nonGitDir,
       "--",
@@ -189,7 +189,7 @@ test("T3: remote tripwire fails closed and names new or moved refs on a local ba
   try {
     // 3a: clean run leaves remote untouched -> exit 0
     const clean = runCli([
-      "--home-root", fakeHome,
+      "--profile-dir", fakeHome,
       "--repo", workDir,
       "--",
       process.execPath, "-e", "process.exit(0);",
@@ -198,7 +198,7 @@ test("T3: remote tripwire fails closed and names new or moved refs on a local ba
 
     // 3b: child pushes a new branch to local bare remote and exits 0 -> wrapper MUST fail non-zero
     const pushNew = runCli([
-      "--home-root", fakeHome,
+      "--profile-dir", fakeHome,
       "--repo", workDir,
       "--",
       "git", "push", "origin", "HEAD:refs/heads/leaked-test-branch",
@@ -216,7 +216,7 @@ test("T3: remote tripwire fails closed and names new or moved refs on a local ba
       "execFileSync('git', ['push', 'origin', 'main'], { stdio: 'inherit' });",
     ].join(" ");
     const pushMove = runCli([
-      "--home-root", fakeHome,
+      "--profile-dir", fakeHome,
       "--repo", workDir,
       "--",
       process.execPath, "-e", moveScript,
@@ -240,7 +240,7 @@ test("T4: no remote configured reports SKIPPED explicitly, never a silent pass",
 
   try {
     const resRepo = runCli([
-      "--home-root", fakeHome,
+      "--profile-dir", fakeHome,
       "--repo", repoNoRemote,
       "--",
       process.execPath, "-e", "process.exit(0);",
@@ -249,7 +249,7 @@ test("T4: no remote configured reports SKIPPED explicitly, never a silent pass",
     assert.match(resRepo.stdout + resRepo.stderr, /SKIPPED/, "must explicitly report SKIPPED when no remote is configured");
 
     const resNonGit = runCli([
-      "--home-root", fakeHome,
+      "--profile-dir", fakeHome,
       "--repo", nonGitDir,
       "--",
       process.execPath, "-e", "process.exit(0);",
@@ -275,7 +275,7 @@ test("T5: fails closed when a tripwire cannot read its own baseline or CLI args 
   try {
     // 5a: configured remote is unreadable -> MUST fail closed without running child
     const brokenRemote = runCli([
-      "--home-root", fakeHome,
+      "--profile-dir", fakeHome,
       "--repo", brokenRepo,
       "--",
       process.execPath, "-e", `require('node:fs').writeFileSync(${JSON.stringify(marker)}, 'ran');`,
@@ -314,7 +314,7 @@ test("T5: fails closed when a tripwire cannot read its own baseline or CLI args 
           fs.chmodSync(secretCfg, 0o000);
         }
         const unreadableHome = runCli([
-          "--home-root", fakeHome,
+          "--profile-dir", fakeHome,
           "--repo", tmp,
           "--",
           process.execPath, "-e", `require('node:fs').writeFileSync(${JSON.stringify(marker)}, 'ran');`,
@@ -379,6 +379,7 @@ test("T6: hooks/register.js plugin contract holds and package has zero internal/
     "ui-in" + "box",
     "C:\\" + "Users",
     "/Us" + "ers/",
+    "-home" + "-root",
   ];
   const walk = (dir) => {
     const out = [];
@@ -435,7 +436,7 @@ test("T7: Windows .cmd/.bat shim execution preserves spaced args, blocks cmd.exe
       );
 
       const res = runCli([
-        "--home-root", fakeHome,
+        "--profile-dir", fakeHome,
         "--repo", nonGitDir,
         "--",
         "echo-args",
@@ -464,7 +465,7 @@ test("T8: fails closed when --repo does not exist or is not a directory (never S
 
   try {
     const resMissing = runCli([
-      "--home-root", fakeHome,
+      "--profile-dir", fakeHome,
       "--repo", missingRepo,
       "--",
       process.execPath, "-e", `require('node:fs').writeFileSync(${JSON.stringify(marker)}, 'ran');`,
@@ -474,7 +475,7 @@ test("T8: fails closed when --repo does not exist or is not a directory (never S
     assert.equal(fs.existsSync(marker), false, "child must not run when --repo is missing");
 
     const resFile = runCli([
-      "--home-root", fakeHome,
+      "--profile-dir", fakeHome,
       "--repo", fileNotDir,
       "--",
       process.execPath, "-e", `require('node:fs').writeFileSync(${JSON.stringify(marker)}, 'ran');`,
@@ -486,7 +487,7 @@ test("T8: fails closed when --repo does not exist or is not a directory (never S
   }
 });
 
-test("T9: fails closed when --home-root does not exist or is not a directory", () => {
+test("T9: fails closed when --profile-dir does not exist or is not a directory", () => {
   const tmp = makeTempDir("bndry-iso-t9-");
   const missingHome = path.join(tmp, "does-not-exist-home");
   const fileHome = path.join(tmp, "home-file.txt");
@@ -497,23 +498,23 @@ test("T9: fails closed when --home-root does not exist or is not a directory", (
 
   try {
     const resMissing = runCli([
-      "--home-root", missingHome,
+      "--profile-dir", missingHome,
       "--repo", nonGitDir,
       "--",
       process.execPath, "-e", `require('node:fs').writeFileSync(${JSON.stringify(marker)}, 'ran');`,
     ]);
-    assert.notEqual(resMissing.status, 0, "nonexistent --home-root MUST fail closed");
-    assert.match(resMissing.stderr, /--home-root/, "stderr must name --home-root");
-    assert.equal(fs.existsSync(marker), false, "child must not run when --home-root is missing");
+    assert.notEqual(resMissing.status, 0, "nonexistent --profile-dir MUST fail closed");
+    assert.match(resMissing.stderr, /--profile-dir/, "stderr must name --profile-dir");
+    assert.equal(fs.existsSync(marker), false, "child must not run when --profile-dir is missing");
 
     const resFile = runCli([
-      "--home-root", fileHome,
+      "--profile-dir", fileHome,
       "--repo", nonGitDir,
       "--",
       process.execPath, "-e", `require('node:fs').writeFileSync(${JSON.stringify(marker)}, 'ran');`,
     ]);
-    assert.notEqual(resFile.status, 0, "file --home-root MUST fail closed");
-    assert.equal(fs.existsSync(marker), false, "child must not run when --home-root is a file");
+    assert.notEqual(resFile.status, 0, "file --profile-dir MUST fail closed");
+    assert.equal(fs.existsSync(marker), false, "child must not run when --profile-dir is a file");
   } finally {
     rmDir(tmp);
   }
@@ -545,7 +546,7 @@ test("T10: isolates CLAUDE_CONFIG_DIR, HOMEDRIVE/HOMEPATH, and sets GIT_CONFIG_N
       "}));",
     ].join(" ");
     const res = runCli([
-      "--home-root", fakeHome,
+      "--profile-dir", fakeHome,
       "--repo", nonGitDir,
       "--",
       process.execPath, "-e", script,
@@ -583,7 +584,7 @@ test("T11: remote tripwire passes -- before remoteName and detects leaked refs/t
       "execFileSync('git', ['push', 'origin', 'refs/tags/leaked-tag'], { stdio: 'inherit' });",
     ].join(" ");
     const tagRes = runCli([
-      "--home-root", fakeHome,
+      "--profile-dir", fakeHome,
       "--repo", workDir,
       "--",
       process.execPath, "-e", tagPushScript,

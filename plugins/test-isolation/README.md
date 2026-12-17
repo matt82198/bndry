@@ -20,8 +20,8 @@ bndry-test-isolation --watch .claude,.gitconfig,.config/git -- pytest
 
 Options before `--`:
 
-- `--home-root <dir>` — Override the real-home directory watched by the home tripwire (default: `os.homedir()`).
-- `--watch <path>` — Path relative to `--home-root` (or absolute) to hash before and after. Repeatable or comma-separated. Defaults: `.claude`, `.gitconfig`, `.config/git`.
+- `--profile-dir <dir>` — Override the real-home directory watched by the home tripwire (default: `os.homedir()`).
+- `--watch <path>` — Path relative to `--profile-dir` (or absolute) to hash before and after. Repeatable or comma-separated. Defaults: `.claude`, `.gitconfig`, `.config/git`.
 - `--repo <dir>` — Git repository directory for the remote tripwire (default: current working directory).
 - `--remote <name>` — Git remote name checked by `git ls-remote --refs` (default: `origin`).
 
