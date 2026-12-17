@@ -65,6 +65,15 @@ function hasCryptography() {
   return r.status === 0;
 }
 
+function hasNpm() {
+  const r = spawnSync(process.platform === "win32" ? "npm.cmd" : "npm", ["--version"], {
+    encoding: "utf8",
+    windowsHide: true,
+    timeout: 5000,
+  });
+  return !r.error && r.status === 0;
+}
+
 function withTempDir(fn) {
   const dir = mkdtempSync(join(tmpdir(), "bndry-rg-test-"));
   try {
@@ -232,6 +241,43 @@ test("emit writes receipt only on exit 0, scrubs secrets/GIT_*, and survives squ
   });
 });
 
+test("emit --cmd unquotes arguments on Windows so quoted failing code fails closed and unclosed quotes exit 2", () => {
+  withTempDir((dir) => {
+    const repo = makeTempRepo(dir);
+    const secret = randomBytes(24).toString("hex");
+    const failReceiptPath = join(dir, "cmd-fail-should-not-exist.json");
+    const passReceiptPath = join(dir, "cmd-pass-receipt.json");
+    const badSyntaxReceiptPath = join(dir, "cmd-bad-syntax.json");
+
+    // 1. Quoted failing code via --cmd must execute sys.exit(1), exit non-zero, and NOT emit a receipt.
+    const failRes = runCli(
+      ["emit", "--repo", repo, "--out", failReceiptPath, "--scheme", "hmac-sha256", "--base-ref", "main", "--cmd", `${PY} -c "import sys; sys.exit(1)"`],
+      { RECEIPT_GATE_HMAC_SECRET: secret },
+    );
+    assert.notEqual(failRes.status, 0, `emit --cmd with failing code must exit non-zero, got status=${failRes.status} stdout=${failRes.stdout} stderr=${failRes.stderr}`);
+    assert.equal(existsSync(failReceiptPath), false, "emit --cmd must NOT write a receipt on non-zero test exit");
+
+    // 2. Quoted passing code via --cmd must execute, exit 0, and emit a receipt with parsed test_count.
+    const passRes = runCli(
+      ["emit", "--repo", repo, "--out", passReceiptPath, "--scheme", "hmac-sha256", "--base-ref", "main", "--cmd", `${PY} -c "print('Ran 1 test')"`],
+      { RECEIPT_GATE_HMAC_SECRET: secret },
+    );
+    assert.equal(passRes.status, 0, `emit --cmd with passing code failed:\n${passRes.stdout}\n${passRes.stderr}`);
+    assert.equal(existsSync(passReceiptPath), true, "emit --cmd must write receipt on exit 0");
+    const envJson = JSON.parse(readFileSync(passReceiptPath, "utf8"));
+    assert.equal(envJson.receipt.parts[0].exit_code, 0);
+    assert.equal(envJson.receipt.parts[0].test_count, 1);
+
+    // 3. Unclosed quote in --cmd must fail closed with exit 2 and NOT emit a receipt.
+    const badSyntaxRes = runCli(
+      ["emit", "--repo", repo, "--out", badSyntaxReceiptPath, "--scheme", "hmac-sha256", "--base-ref", "main", "--cmd", `${PY} -c "import sys`],
+      { RECEIPT_GATE_HMAC_SECRET: secret },
+    );
+    assert.equal(badSyntaxRes.status, 2, `unclosed quote in --cmd must exit 2, got status=${badSyntaxRes.status} stderr=${badSyntaxRes.stderr}`);
+    assert.equal(existsSync(badSyntaxReceiptPath), false, "unclosed quote in --cmd must NOT write a receipt");
+  });
+});
+
 test("negative verification cases fail closed (tampered, wrong tree, head-supplied keyring, unreadable keyring) and catch an always-pass verifier", () => {
   withTempDir((dir) => {
     const repo = makeTempRepo(dir, "main-repo");
@@ -374,6 +420,85 @@ test("negative verification cases fail closed (tampered, wrong tree, head-suppli
   });
 });
 
+test("default .receipt-gate.json is read strictly from committed HEAD, ignoring uncommitted or untracked working-tree config", () => {
+  withTempDir((dir) => {
+    const secret = randomBytes(24).toString("hex");
+
+    // 1. Committed HEAD:.receipt-gate.json runs a failing command; uncommitted working-tree
+    // edit replaces it with a passing command. emit MUST fail non-zero and write no receipt.
+    const dirtyRepo = makeTempRepo(dir, "dirty-cfg-repo");
+    const cfgPath = join(dirtyRepo, ".receipt-gate.json");
+    writeFileSync(
+      cfgPath,
+      JSON.stringify({ testCommand: [PY, "-c", "import sys; sys.exit(1)"] }),
+      "utf8",
+    );
+    runGit(dirtyRepo, ["add", ".receipt-gate.json"]);
+    runGit(dirtyRepo, ["commit", "-m", "commit failing receipt-gate config"]);
+
+    // Uncommitted working-tree edit tries to neutralize the committed failing test command.
+    writeFileSync(
+      cfgPath,
+      JSON.stringify({ testCommand: [PY, "-c", "print(1)"] }),
+      "utf8",
+    );
+    const dirtyReceipt = join(dir, "dirty-cfg-receipt.json");
+    const dirtyRes = runCli(
+      ["emit", "--repo", dirtyRepo, "--out", dirtyReceipt, "--scheme", "hmac-sha256", "--base-ref", "main"],
+      { RECEIPT_GATE_HMAC_SECRET: secret },
+    );
+    assert.notEqual(
+      dirtyRes.status,
+      0,
+      `emit MUST ignore uncommitted .receipt-gate.json edit and fail; got status=${dirtyRes.status} stdout=${dirtyRes.stdout} stderr=${dirtyRes.stderr}`,
+    );
+    assert.equal(existsSync(dirtyReceipt), false, "emit MUST NOT write a receipt when committed HEAD config fails");
+
+    // 2. Untracked working-tree .receipt-gate.json (not committed on HEAD) must fail closed.
+    const untrackedRepo = makeTempRepo(dir, "untracked-cfg-repo");
+    writeFileSync(
+      join(untrackedRepo, ".receipt-gate.json"),
+      JSON.stringify({ testCommand: [PY, "-c", "print('Ran 1 test')"] }),
+      "utf8",
+    );
+    const untrackedReceipt = join(dir, "untracked-cfg-receipt.json");
+    const untrackedRes = runCli(
+      ["emit", "--repo", untrackedRepo, "--out", untrackedReceipt, "--scheme", "hmac-sha256", "--base-ref", "main"],
+      { RECEIPT_GATE_HMAC_SECRET: secret },
+    );
+    assert.notEqual(
+      untrackedRes.status,
+      0,
+      `emit MUST fail closed when .receipt-gate.json is only untracked; got status=${untrackedRes.status} stdout=${untrackedRes.stdout} stderr=${untrackedRes.stderr}`,
+    );
+    assert.equal(existsSync(untrackedReceipt), false, "emit MUST NOT write a receipt from untracked .receipt-gate.json");
+
+    // 3. Committed HEAD:.receipt-gate.json with a passing command succeeds and verifies.
+    const passingRepo = makeTempRepo(dir, "passing-cfg-repo");
+    writeFileSync(
+      join(passingRepo, ".receipt-gate.json"),
+      JSON.stringify({ testCommand: [PY, "-c", "print('Ran 1 test')"] }),
+      "utf8",
+    );
+    runGit(passingRepo, ["add", ".receipt-gate.json"]);
+    runGit(passingRepo, ["commit", "-m", "commit passing receipt-gate config"]);
+
+    const passReceipt = join(dir, "passing-cfg-receipt.json");
+    const passRes = runCli(
+      ["emit", "--repo", passingRepo, "--out", passReceipt, "--scheme", "hmac-sha256", "--base-ref", "main"],
+      { RECEIPT_GATE_HMAC_SECRET: secret },
+    );
+    assert.equal(passRes.status, 0, `emit failed with committed passing config:\n${passRes.stdout}\n${passRes.stderr}`);
+    assert.equal(existsSync(passReceipt), true, "emit must write receipt when committed HEAD config passes");
+
+    const verRes = runCli(
+      ["verify", "--receipt", passReceipt, "--repo", passingRepo, "--head", "HEAD", "--base-ref", "main", "--required", "test"],
+      { RECEIPT_GATE_HMAC_SECRET: secret },
+    );
+    assert.equal(verRes.status, 0, `verify failed for committed-config receipt:\n${verRes.stdout}\n${verRes.stderr}`);
+  });
+});
+
 test("packaged files strip all repo-specific names, personal paths, and committed key material", () => {
   const forbidden = /\baesop\b|py-shard-|claudemd|conductor3|C:\\Users\\|\/Users\/|BEGIN (?:PRIVATE|OPENSSH PRIVATE) KEY/i;
   const walk = (dir) => {
@@ -393,4 +518,37 @@ test("packaged files strip all repo-specific names, personal paths, and committe
     const text = readFileSync(file, "utf8");
     assert.doesNotMatch(text, forbidden, `${rel} contains forbidden repo-specific or key token`);
   }
+});
+
+test("emit resolves .cmd/.bat shims on Windows (e.g. npm) without shell=True and fails closed on missing commands", () => {
+  withTempDir((dir) => {
+    const repo = makeTempRepo(dir);
+    const secret = randomBytes(24).toString("hex");
+
+    // 1. Non-existent executable must fail with exit=2 and NOT write a receipt.
+    const missingReceiptPath = join(dir, "missing-cmd-receipt.json");
+    const missingRes = runCli(
+      ["emit", "--repo", repo, "--out", missingReceiptPath, "--scheme", "hmac-sha256", "--base-ref", "main", "--", "definitely-not-a-real-cmd-xyz123", "--version"],
+      { RECEIPT_GATE_HMAC_SECRET: secret },
+    );
+    assert.equal(missingRes.status, 2, `missing command must exit 2, got ${missingRes.status}:\n${missingRes.stdout}\n${missingRes.stderr}`);
+    assert.equal(existsSync(missingReceiptPath), false, "emit must NOT write a receipt when executable does not exist");
+
+    // 2. npm shim (.cmd on Windows) must execute via PATHEXT resolution and write a valid receipt.
+    if (hasNpm()) {
+      const npmReceiptPath = join(dir, "npm-receipt.json");
+      const npmRes = runCli(
+        ["emit", "--repo", repo, "--out", npmReceiptPath, "--scheme", "hmac-sha256", "--base-ref", "main", "--", "npm", "--version"],
+        { RECEIPT_GATE_HMAC_SECRET: secret },
+      );
+      assert.equal(npmRes.status, 0, `emit with npm --version failed:\n${npmRes.stdout}\n${npmRes.stderr}`);
+      assert.equal(existsSync(npmReceiptPath), true, "emit must write a receipt for npm --version");
+
+      const verNpm = runCli(
+        ["verify", "--receipt", npmReceiptPath, "--repo", repo, "--head", "HEAD", "--base-ref", "main", "--required", "test"],
+        { RECEIPT_GATE_HMAC_SECRET: secret },
+      );
+      assert.equal(verNpm.status, 0, `verify of npm receipt failed:\n${verNpm.stdout}\n${verNpm.stderr}`);
+    }
+  });
 });
