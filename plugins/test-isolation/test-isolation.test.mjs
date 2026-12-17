@@ -1,0 +1,392 @@
+import assert from "node:assert/strict";
+import { execFileSync, spawnSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+
+const PKG_DIR = path.dirname(fileURLToPath(import.meta.url));
+const CLI_PATH = path.join(PKG_DIR, "bin", "bndry-test-isolation.mjs");
+
+function makeTempDir(prefix) {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+function rmDir(dir) {
+  fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+}
+
+function runCli(args, opts = {}) {
+  return spawnSync(process.execPath, [CLI_PATH, ...args], {
+    cwd: opts.cwd ?? PKG_DIR,
+    env: opts.env ?? process.env,
+    encoding: "utf8",
+    timeout: 30_000,
+  });
+}
+
+function git(cwd, args, extraEnv = {}) {
+  return execFileSync("git", args, {
+    cwd,
+    encoding: "utf8",
+    env: { ...process.env, GIT_TERMINAL_PROMPT: "0", ...extraEnv },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+}
+
+function setupBareAndClone(baseDir) {
+  const bareDir = path.join(baseDir, "origin.git");
+  const workDir = path.join(baseDir, "work");
+  const emptyGitCfg = path.join(baseDir, "empty-gitconfig");
+  fs.mkdirSync(bareDir, { recursive: true });
+  fs.mkdirSync(workDir, { recursive: true });
+  fs.writeFileSync(emptyGitCfg, "", "utf8");
+  const gitEnv = { GIT_CONFIG_GLOBAL: emptyGitCfg };
+  git(bareDir, ["init", "--bare"], gitEnv);
+  git(workDir, ["init", "-b", "main"], gitEnv);
+  git(workDir, ["remote", "add", "origin", bareDir], gitEnv);
+  fs.writeFileSync(path.join(workDir, "README.txt"), "hello\n", "utf8");
+  git(workDir, ["add", "README.txt"], gitEnv);
+  git(workDir, ["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "init"], gitEnv);
+  git(workDir, ["push", "-u", "origin", "main"], gitEnv);
+  return { bareDir, workDir };
+}
+
+test("T1: isolates HOME/USERPROFILE/XDG_CONFIG_HOME/APPDATA/LOCALAPPDATA/GIT_CONFIG_GLOBAL, passes exit code, cleans up", () => {
+  const tmp = makeTempDir("bndry-iso-t1-");
+  const fakeHome = path.join(tmp, "real-home");
+  const nonGitDir = path.join(tmp, "not-a-repo");
+  const reportFile = path.join(tmp, "child-env.json");
+  fs.mkdirSync(fakeHome, { recursive: true });
+  fs.mkdirSync(nonGitDir, { recursive: true });
+
+  try {
+    const childScript = [
+      "const fs = require('node:fs');",
+      "const path = require('node:path');",
+      `const report = ${JSON.stringify(reportFile)};`,
+      "fs.writeFileSync(path.join(process.env.HOME, 'ephemeral.txt'), 'temp');",
+      "fs.writeFileSync(report, JSON.stringify({",
+      "  HOME: process.env.HOME,",
+      "  USERPROFILE: process.env.USERPROFILE,",
+      "  XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME,",
+      "  APPDATA: process.env.APPDATA,",
+      "  LOCALAPPDATA: process.env.LOCALAPPDATA,",
+      "  GIT_CONFIG_GLOBAL: process.env.GIT_CONFIG_GLOBAL,",
+      "  gitConfigExists: fs.existsSync(process.env.GIT_CONFIG_GLOBAL),",
+      "  gitConfigContent: fs.readFileSync(process.env.GIT_CONFIG_GLOBAL, 'utf8'),",
+      "}));",
+    ].join(" ");
+
+    const res = runCli([
+      "--home-root", fakeHome,
+      "--repo", nonGitDir,
+      "--",
+      process.execPath, "-e", childScript,
+    ]);
+    assert.equal(res.status, 0, `expected exit 0, stderr:\n${res.stderr}`);
+
+    const seen = JSON.parse(fs.readFileSync(reportFile, "utf8"));
+    assert.ok(seen.HOME && seen.HOME !== fakeHome && seen.HOME !== os.homedir(), "HOME must be a throwaway dir");
+    assert.equal(seen.USERPROFILE, seen.HOME);
+    assert.ok(seen.XDG_CONFIG_HOME.startsWith(seen.HOME), "XDG_CONFIG_HOME inside throwaway home");
+    assert.ok(seen.APPDATA.startsWith(seen.HOME), "APPDATA inside throwaway home");
+    assert.ok(seen.LOCALAPPDATA.startsWith(seen.HOME), "LOCALAPPDATA inside throwaway home");
+    assert.ok(seen.GIT_CONFIG_GLOBAL.startsWith(seen.HOME), "GIT_CONFIG_GLOBAL inside throwaway home");
+    assert.equal(seen.gitConfigExists, true);
+    assert.equal(seen.gitConfigContent, "");
+    assert.equal(fs.existsSync(seen.HOME), false, "throwaway home must be removed after exit");
+
+    const nonZero = runCli([
+      "--home-root", fakeHome,
+      "--repo", nonGitDir,
+      "--",
+      process.execPath, "-e", "process.exit(42);",
+    ]);
+    assert.equal(nonZero.status, 42, "wrapper must pass through child exit code 42");
+  } finally {
+    rmDir(tmp);
+  }
+});
+
+test("T2: home tripwire fails closed and names changed path when child mutates real-home stand-in", () => {
+  const tmp = makeTempDir("bndry-iso-t2-");
+  const fakeHome = path.join(tmp, "real-home");
+  const nonGitDir = path.join(tmp, "not-a-repo");
+  fs.mkdirSync(path.join(fakeHome, ".claude"), { recursive: true });
+  fs.mkdirSync(path.join(fakeHome, ".config", "git"), { recursive: true });
+  fs.mkdirSync(nonGitDir, { recursive: true });
+  fs.writeFileSync(path.join(fakeHome, ".claude", "settings.json"), '{"ok":true}\n', "utf8");
+  fs.writeFileSync(path.join(fakeHome, ".gitconfig"), "[user]\n\tname = Original\n", "utf8");
+  fs.writeFileSync(path.join(fakeHome, ".config", "git", "ignore"), "*.log\n", "utf8");
+
+  try {
+    // 2a: clean run writing only inside isolated HOME passes
+    const clean = runCli([
+      "--home-root", fakeHome,
+      "--repo", nonGitDir,
+      "--",
+      process.execPath, "-e", "require('node:fs').writeFileSync(require('node:path').join(process.env.HOME, 'ok.txt'), 'ok');",
+    ]);
+    assert.equal(clean.status, 0, `clean run should exit 0, stderr:\n${clean.stderr}`);
+
+    // 2b: child creates a file inside real-home stand-in ~/.claude and exits 0 -> wrapper MUST fail non-zero
+    const leakedPath = path.join(fakeHome, ".claude", "leaked.txt");
+    const leakCreate = runCli([
+      "--home-root", fakeHome,
+      "--repo", nonGitDir,
+      "--",
+      process.execPath, "-e", `require('node:fs').writeFileSync(${JSON.stringify(leakedPath)}, 'oops'); process.exit(0);`,
+    ]);
+    assert.notEqual(leakCreate.status, 0, "wrapper MUST exit non-zero on ~/.claude leak");
+    assert.match(leakCreate.stderr, /leaked\.txt/, "stderr must name the leaked path");
+
+    // 2c: child modifies ~/.gitconfig and exits 0 -> wrapper MUST fail non-zero
+    const gitconfigPath = path.join(fakeHome, ".gitconfig");
+    const leakMod = runCli([
+      "--home-root", fakeHome,
+      "--repo", nonGitDir,
+      "--",
+      process.execPath, "-e", `require('node:fs').appendFileSync(${JSON.stringify(gitconfigPath)}, '# mutated\\n');`,
+    ]);
+    assert.notEqual(leakMod.status, 0, "wrapper MUST exit non-zero on ~/.gitconfig modification");
+    assert.match(leakMod.stderr, /\.gitconfig/, "stderr must name .gitconfig");
+
+    // 2d: child deletes ~/.config/git/ignore and exits 0 -> wrapper MUST fail non-zero
+    const ignorePath = path.join(fakeHome, ".config", "git", "ignore");
+    const leakDel = runCli([
+      "--home-root", fakeHome,
+      "--repo", nonGitDir,
+      "--",
+      process.execPath, "-e", `require('node:fs').unlinkSync(${JSON.stringify(ignorePath)});`,
+    ]);
+    assert.notEqual(leakDel.status, 0, "wrapper MUST exit non-zero on ~/.config/git/ignore deletion");
+    assert.match(leakDel.stderr, /ignore/, "stderr must name deleted file");
+
+    // 2e: configurable --watch path detects creation of previously absent file
+    const customFile = path.join(fakeHome, ".custom-watched");
+    const leakCustom = runCli([
+      "--home-root", fakeHome,
+      "--watch", ".custom-watched",
+      "--repo", nonGitDir,
+      "--",
+      process.execPath, "-e", `require('node:fs').writeFileSync(${JSON.stringify(customFile)}, 'created');`,
+    ]);
+    assert.notEqual(leakCustom.status, 0, "wrapper MUST exit non-zero on watched path creation");
+    assert.match(leakCustom.stderr, /\.custom-watched/, "stderr must name custom watched path");
+  } finally {
+    rmDir(tmp);
+  }
+});
+
+test("T3: remote tripwire fails closed and names new or moved refs on a local bare remote", () => {
+  const tmp = makeTempDir("bndry-iso-t3-");
+  const fakeHome = path.join(tmp, "real-home");
+  fs.mkdirSync(fakeHome, { recursive: true });
+  const { workDir } = setupBareAndClone(tmp);
+
+  try {
+    // 3a: clean run leaves remote untouched -> exit 0
+    const clean = runCli([
+      "--home-root", fakeHome,
+      "--repo", workDir,
+      "--",
+      process.execPath, "-e", "process.exit(0);",
+    ], { cwd: workDir });
+    assert.equal(clean.status, 0, `clean remote run should exit 0, stderr:\n${clean.stderr}`);
+
+    // 3b: child pushes a new branch to local bare remote and exits 0 -> wrapper MUST fail non-zero
+    const pushNew = runCli([
+      "--home-root", fakeHome,
+      "--repo", workDir,
+      "--",
+      "git", "push", "origin", "HEAD:refs/heads/leaked-test-branch",
+    ], { cwd: workDir });
+    assert.notEqual(pushNew.status, 0, "wrapper MUST exit non-zero when child pushes a new remote branch");
+    assert.match(pushNew.stderr, /refs\/heads\/leaked-test-branch/, "stderr must name the new remote ref");
+
+    // 3c: child moves an existing remote branch (main) and exits 0 -> wrapper MUST fail non-zero
+    const moveScript = [
+      "const { execFileSync } = require('node:child_process');",
+      "const fs = require('node:fs');",
+      "fs.appendFileSync('README.txt', 'more\\n');",
+      "execFileSync('git', ['add', 'README.txt'], { stdio: 'inherit' });",
+      "execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-m', 'move'], { stdio: 'inherit' });",
+      "execFileSync('git', ['push', 'origin', 'main'], { stdio: 'inherit' });",
+    ].join(" ");
+    const pushMove = runCli([
+      "--home-root", fakeHome,
+      "--repo", workDir,
+      "--",
+      process.execPath, "-e", moveScript,
+    ], { cwd: workDir });
+    assert.notEqual(pushMove.status, 0, "wrapper MUST exit non-zero when child moves an existing remote ref");
+    assert.match(pushMove.stderr, /refs\/heads\/main/, "stderr must name the moved remote ref");
+  } finally {
+    rmDir(tmp);
+  }
+});
+
+test("T4: no remote configured reports SKIPPED explicitly, never a silent pass", () => {
+  const tmp = makeTempDir("bndry-iso-t4-");
+  const fakeHome = path.join(tmp, "real-home");
+  const repoNoRemote = path.join(tmp, "repo-no-remote");
+  const nonGitDir = path.join(tmp, "non-git");
+  fs.mkdirSync(fakeHome, { recursive: true });
+  fs.mkdirSync(repoNoRemote, { recursive: true });
+  fs.mkdirSync(nonGitDir, { recursive: true });
+  git(repoNoRemote, ["init", "-b", "main"]);
+
+  try {
+    const resRepo = runCli([
+      "--home-root", fakeHome,
+      "--repo", repoNoRemote,
+      "--",
+      process.execPath, "-e", "process.exit(0);",
+    ]);
+    assert.equal(resRepo.status, 0, `no-remote repo should exit 0, stderr:\n${resRepo.stderr}`);
+    assert.match(resRepo.stdout + resRepo.stderr, /SKIPPED/, "must explicitly report SKIPPED when no remote is configured");
+
+    const resNonGit = runCli([
+      "--home-root", fakeHome,
+      "--repo", nonGitDir,
+      "--",
+      process.execPath, "-e", "process.exit(0);",
+    ]);
+    assert.equal(resNonGit.status, 0);
+    assert.match(resNonGit.stdout + resNonGit.stderr, /SKIPPED/, "must explicitly report SKIPPED outside a git repo");
+  } finally {
+    rmDir(tmp);
+  }
+});
+
+test("T5: fails closed when a tripwire cannot read its own baseline or CLI args are invalid", async () => {
+  const { snapshotHomePaths } = await import("./bin/bndry-test-isolation.mjs");
+  const tmp = makeTempDir("bndry-iso-t5-");
+  const fakeHome = path.join(tmp, "real-home");
+  const brokenRepo = path.join(tmp, "broken-remote-repo");
+  const marker = path.join(tmp, "child-ran.marker");
+  fs.mkdirSync(fakeHome, { recursive: true });
+  fs.mkdirSync(brokenRepo, { recursive: true });
+  git(brokenRepo, ["init", "-b", "main"]);
+  git(brokenRepo, ["remote", "add", "origin", path.join(tmp, "nonexistent-origin.git")]);
+
+  try {
+    // 5a: configured remote is unreadable -> MUST fail closed without running child
+    const brokenRemote = runCli([
+      "--home-root", fakeHome,
+      "--repo", brokenRepo,
+      "--",
+      process.execPath, "-e", `require('node:fs').writeFileSync(${JSON.stringify(marker)}, 'ran');`,
+    ]);
+    assert.notEqual(brokenRemote.status, 0, "unreadable remote baseline MUST exit non-zero");
+    assert.doesNotMatch(brokenRemote.stdout + brokenRemote.stderr, /SKIPPED/, "broken configured remote must NOT report SKIPPED");
+    assert.equal(fs.existsSync(marker), false, "child must not run when baseline fails closed");
+
+    // 5b: deterministic unit check for unreadable home baseline (works even under root on Linux CI)
+    const badSnap = snapshotHomePaths(fakeHome, [".gitconfig"], {
+      lstatSync() {
+        const err = new Error("EACCES: permission denied");
+        err.code = "EACCES";
+        throw err;
+      },
+    });
+    assert.equal(badSnap.ok, false);
+    assert.match(badSnap.error, /\.gitconfig/);
+
+    // 5c: live OS-level unreadable home file check (Windows ACL / non-root POSIX chmod)
+    const canDenyRead = process.platform === "win32" || (typeof process.getuid === "function" && process.getuid() !== 0);
+    if (canDenyRead) {
+      const secretCfg = path.join(fakeHome, ".gitconfig");
+      fs.writeFileSync(secretCfg, "[user]\n\tname = Locked\n", "utf8");
+      const user = process.env.USERNAME || "";
+      try {
+        if (process.platform === "win32") {
+          execFileSync("icacls", [secretCfg, "/deny", `${user}:(R,RD)`], { stdio: "pipe" });
+        } else {
+          fs.chmodSync(secretCfg, 0o000);
+        }
+        const unreadableHome = runCli([
+          "--home-root", fakeHome,
+          "--repo", tmp,
+          "--",
+          process.execPath, "-e", `require('node:fs').writeFileSync(${JSON.stringify(marker)}, 'ran');`,
+        ]);
+        assert.notEqual(unreadableHome.status, 0, "unreadable home baseline MUST fail closed");
+        assert.match(unreadableHome.stderr, /\.gitconfig/, "stderr must name unreadable baseline path");
+        assert.equal(fs.existsSync(marker), false, "child must not run when home baseline is unreadable");
+      } finally {
+        if (process.platform === "win32") {
+          try { execFileSync("icacls", [secretCfg, "/remove:d", user], { stdio: "pipe" }); } catch {}
+        } else {
+          try { fs.chmodSync(secretCfg, 0o600); } catch {}
+        }
+      }
+    }
+
+    // 5d: missing -- separator fails with exit code 2
+    const badUsage = runCli(["echo", "hi"]);
+    assert.equal(badUsage.status, 2);
+  } finally {
+    rmDir(tmp);
+  }
+});
+
+test("T6: hooks/register.js plugin contract holds and package has zero internal/project leaks", async () => {
+  const mod = await import("./hooks/register.js");
+  assert.equal(typeof mod.register, "function");
+  assert.ok(Object.isFrozen(mod.CAPABILITIES) && mod.CAPABILITIES.length > 0);
+
+  const handlers = [];
+  mod.register((event, matchOrFn, maybeFn) => {
+    if (typeof matchOrFn === "function") handlers.push({ event, fn: matchOrFn });
+    else handlers.push({ event, match: matchOrFn, fn: maybeFn });
+  });
+  assert.ok(handlers.some((h) => h.event === "tool.describe" && h.match?.tool === "Bash"));
+  assert.ok(handlers.some((h) => h.event === "tool.describe" && h.match?.tool === "PowerShell"));
+  assert.ok(handlers.some((h) => h.event === "tool.describe" && h.match?.tool === "Agent"));
+  assert.ok(handlers.some((h) => h.event === "tool.describe" && h.match?.tool === "Task"));
+
+  const core = { plugin: "engine", tier: "core" };
+  const bashFn = handlers.find((h) => h.event === "tool.describe" && h.match?.tool === "Bash").fn;
+  const agentFn = handlers.find((h) => h.event === "tool.describe" && h.match?.tool === "Agent").fn;
+
+  const first = await bashFn({}, { tool: "Bash", provider: core }, async () => ({ description: "Core", isDeferred: false }));
+  assert.match(first.description, /bndry-test-isolation/);
+  assert.equal(first.isDeferred, false);
+  const second = await bashFn({}, { tool: "Bash", provider: core }, async () => first);
+  assert.equal(second.description, first.description, "tool.describe must be idempotent");
+
+  const agentRes = await agentFn({}, { tool: "Agent", provider: core }, async () => ({ description: "Core Agent", isDeferred: false }));
+  assert.equal(agentRes.isDeferred, true, "Agent must stay deferred");
+
+  const nonCore = { description: "Keep", isDeferred: false };
+  assert.equal(await bashFn({}, { tool: "Bash", provider: { plugin: "mcp", tier: "core" } }, async () => nonCore), nonCore);
+  assert.equal(await bashFn({}, { tool: "Bash" }, async () => nonCore), nonCore);
+  assert.equal(await bashFn({}, { tool: "Bash", provider: core }, async () => null), null);
+
+  // Verify zero stray internal/project references across all files in plugins/test-isolation/
+  const forbidden = [
+    "ae" + "sop",
+    "conduc" + "tor3",
+    "ui-in" + "box",
+    "C:\\" + "Users",
+    "/Us" + "ers/",
+  ];
+  const walk = (dir) => {
+    const out = [];
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) out.push(...walk(full));
+      else out.push(full);
+    }
+    return out;
+  };
+  for (const file of walk(PKG_DIR)) {
+    const text = fs.readFileSync(file, "utf8").toLowerCase();
+    for (const needle of forbidden) {
+      assert.equal(text.includes(needle.toLowerCase()), false, `${path.relative(PKG_DIR, file)} must not contain ${needle}`);
+    }
+  }
+});

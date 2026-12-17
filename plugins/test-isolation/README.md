@@ -1,0 +1,55 @@
+# test-isolation (`v0.1.0`)
+
+Fail-closed test-runner isolation for Claude Code and local/CI test suites. Node.js only, zero runtime dependencies, no network calls.
+
+## What it does
+
+- **Throwaway home environment.** Creates a fresh temporary directory per run, sets `HOME`, `USERPROFILE`, `XDG_CONFIG_HOME`, `APPDATA`, `LOCALAPPDATA`, and `GIT_CONFIG_GLOBAL` (pointing to an empty gitconfig inside it), runs your test command, passes its exit code through, and removes the temporary directory on exit.
+- **Home tripwire.** Hashes a configurable list of real-home paths before and after the run (defaults: `~/.claude`, `~/.gitconfig`, `~/.config/git`). Any created, modified, or deleted file or directory fails the run and names the changed path.
+- **Remote tripwire.** Runs `git ls-remote --heads <remote>` (default: `origin`) before and after the run. Any new, moved, or deleted remote ref fails the run and names the ref. When no remote is configured, this check explicitly prints `SKIPPED` rather than silently passing.
+- **Fail closed.** If a tripwire cannot read its own baseline (for example, an unreadable watched file or an unreachable configured remote), the wrapper fails the run before executing the test command.
+- **Prompt guidance (`tool.describe`).** Steers shell and delegation tools to wrap test commands with `bndry-test-isolation -- <command>`.
+
+## Usage
+
+```bash
+bndry-test-isolation -- npm test
+bndry-test-isolation -- node --test
+bndry-test-isolation --watch .claude,.gitconfig,.config/git -- pytest
+```
+
+Options before `--`:
+
+- `--home-root <dir>` — Override the real-home directory watched by the home tripwire (default: `os.homedir()`).
+- `--watch <path>` — Path relative to `--home-root` (or absolute) to hash before and after. Repeatable or comma-separated. Defaults: `.claude`, `.gitconfig`, `.config/git`.
+- `--repo <dir>` — Git repository directory for the remote tripwire (default: current working directory).
+- `--remote <name>` — Git remote name checked by `git ls-remote --heads` (default: `origin`).
+
+## Out of scope for v0.1
+
+Outbound network isolation (blocking or rewriting remote URLs inside the wrapped test process) is out of scope for `v0.1.0`. The remote tripwire detects pushed or moved refs after the fact; pair with a container or CI network sandbox if tests must run completely offline.
+
+## Install
+
+```bash
+claude plugin marketplace add matt82198/bndry
+claude plugin install test-isolation@bndry --scope user
+```
+
+Restart Claude Code afterwards. Plugin modules load once at process start.
+
+`@bndry.dev/test-isolation` can also be installed from npm:
+
+```bash
+npm install --save-dev @bndry.dev/test-isolation
+npx bndry-test-isolation -- npm test
+```
+
+## Validate and test
+
+From the repository root:
+
+```bash
+claude plugin validate plugins/test-isolation
+node --test plugins/test-isolation/test-isolation.test.mjs
+```
