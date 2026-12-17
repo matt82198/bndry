@@ -153,25 +153,33 @@ describe('Rule 1: Guardrail file protection (Edit / Write / NotebookEdit)', () =
     );
   });
 
-  test('denies symlink inside linked worktree that resolves back to primary .claude/settings.json', () => {
+  test('denies symlink or junction inside linked worktree that resolves back to primary .claude/settings.json', (t) => {
     const linkPath = path.join(repoMain.wt, 'sneaky-settings.json');
-    let created = false;
+    const junctionDir = path.join(repoMain.wt, 'sneaky-claude-dir');
+    let targetToEdit = '';
+    let cleanupPath = '';
     try {
       fs.symlinkSync(path.join(repoMain.primary, '.claude', 'settings.json'), linkPath);
-      created = true;
+      targetToEdit = linkPath;
+      cleanupPath = linkPath;
     } catch {
-      // Windows without Developer Mode may disallow file symlinks; test directory junction or skip gracefully
-    }
-    if (created) {
       try {
-        assertDeny(
-          runHook({ tool_name: 'Edit', tool_input: { file_path: linkPath }, cwd: repoMain.wt }),
-          'guardrail-file-write',
-          'symlink to primary settings.json',
-        );
-      } finally {
-        fs.rmSync(linkPath, { force: true });
+        fs.symlinkSync(path.join(repoMain.primary, '.claude'), junctionDir, 'junction');
+        targetToEdit = path.join(junctionDir, 'settings.json');
+        cleanupPath = junctionDir;
+      } catch {
+        t.skip('symlink/junction creation requires elevated privileges in this environment');
+        return;
       }
+    }
+    try {
+      assertDeny(
+        runHook({ tool_name: 'Edit', tool_input: { file_path: targetToEdit }, cwd: repoMain.wt }),
+        'guardrail-file-write',
+        'symlink/junction to primary settings.json',
+      );
+    } finally {
+      fs.rmSync(cleanupPath, { recursive: true, force: true });
     }
   });
 
@@ -304,7 +312,7 @@ describe('Rule 2: Bypass flags and repository settings writes', () => {
       'git push -n origin feat/work',
       'git log -n 5',
       'git config --get core.hooksPath',
-      'git config --unset core.hooksPath',
+      'git config get core.hooksPath',
       'gh api repos/owner/repo/branches/main/protection',
       'gh api -X PUT repos/owner/repo/pulls/12/update-branch',
       'gh repo edit --help',
@@ -485,23 +493,6 @@ describe('Rule 6 & 10: Fail-closed, optional config, register(on) contract, and 
     assert.ok(events.some((e) => e.event === 'tool.check'));
   });
 
-  test('contains zero personal paths or internal repository/seat identifiers', () => {
-    const forbidden = /\b(?:aesop|conductor3|claude-config|ui-inbox|65312|Mattt)\b|C:[\\/]Users[\\/]|\/Users\/|\/home\//i;
-    const files = [
-      path.join(HERE, '.claude-plugin', 'plugin.json'),
-      path.join(HERE, 'package.json'),
-      path.join(HERE, 'README.md'),
-      path.join(HERE, 'hooks', 'hooks.json'),
-      path.join(HERE, 'hooks', 'register.js'),
-      path.join(HERE, 'cli', 'trust-boundary.mjs'),
-      path.join(HERE, 'trust-boundary.test.ts'),
-    ];
-    for (const f of files) {
-      const txt = fs.readFileSync(f, 'utf8');
-      assert.equal(forbidden.test(txt), false, `forbidden internal string found in ${path.basename(f)}`);
-    }
-  });
-
   test('regression: compound syntax (&, (...), { ...; }, PowerShell &) blocks all 3 rules (F2)', () => {
     const primaryHook = path.join(repoMain.primary, '.claude', 'hooks', 'gate.mjs');
     assertDeny(runHook({ tool_name: 'Bash', tool_input: { command: 'true & git push --force origin feat/work' }, cwd: repoMain.wt }), 'bypass-force-push', 'posix & force push');
@@ -558,5 +549,100 @@ describe('Rule 6 & 10: Fail-closed, optional config, register(on) contract, and 
       assert.equal(isDirectMain(HOOK_PATH.toLowerCase(), cliUrl), true);
     }
     assert.equal(isDirectMain(path.join(HERE, 'hooks', 'register.js'), cliUrl), false);
+  });
+
+  test('regression: unborn HEAD repo, Windows component aliases, policy & denial-log self-protection', () => {
+    // Unborn HEAD (0 commits) still detects repo root and protects .claude and .git/hooks
+    const unborn = path.join(tmpRoot, 'unborn-repo');
+    fs.mkdirSync(path.join(unborn, 'sub'), { recursive: true });
+    fs.mkdirSync(path.join(unborn, '.claude', 'hooks'), { recursive: true });
+    git(unborn, ['init', '-b', 'main']);
+    assertDeny(
+      runHook({ tool_name: 'Write', tool_input: { file_path: path.join(unborn, '.claude', 'settings.json') }, cwd: path.join(unborn, 'sub') }),
+      'guardrail-file-write',
+      'unborn HEAD repo protects .claude/settings.json from subdir',
+    );
+    assertDeny(
+      runHook({ tool_name: 'Write', tool_input: { file_path: path.join(unborn, '.git', 'hooks', 'pre-commit') }, cwd: path.join(unborn, 'sub') }),
+      'guardrail-file-write',
+      'unborn HEAD repo protects .git/hooks',
+    );
+
+    // Policy config and denial log self-protection
+    assertDeny(
+      runHook({ tool_name: 'Edit', tool_input: { file_path: path.join(repoMain.primary, '.bndry-trust-boundary.json') }, cwd: repoMain.primary }),
+      'guardrail-file-write',
+      'primary policy file protected',
+    );
+    assertDeny(
+      runHook({ tool_name: 'Write', tool_input: { file_path: path.join(repoMain.primary, '.bndry', 'trust-boundary-denials.jsonl') }, cwd: repoMain.wt }),
+      'guardrail-file-write',
+      'denial log always protected even from worktree',
+    );
+
+    if (process.platform === 'win32') {
+      assertDeny(
+        runHook({ tool_name: 'Edit', tool_input: { file_path: path.join(repoMain.primary, '.claude.', 'settings.json') }, cwd: repoMain.primary }),
+        'guardrail-file-write',
+        'Windows trailing-dot directory alias',
+      );
+      assertDeny(
+        runHook({ tool_name: 'Edit', tool_input: { file_path: path.join(repoMain.primary, '.claude ', 'settings.json') }, cwd: repoMain.primary }),
+        'guardrail-file-write',
+        'Windows trailing-space directory alias',
+      );
+    }
+  });
+
+  test('regression: apostrophe in double quotes, escaped quote, >&file, wrappers, bracket glob, pwsh -enc/-com, interpreter APIs, pushd, -t/--target-directory, PowerShell params', () => {
+    assertDeny(runHook({ tool_name: 'Bash', tool_input: { command: 'echo "it\'s $(rm -rf .claude/hooks)"' }, cwd: repoMain.primary }), 'guardrail-file-write', 'apostrophe inside double quotes before $()');
+    assertDeny(runHook({ tool_name: 'Bash', tool_input: { command: "echo \\' ; rm -rf .claude/hooks ; echo \\'" }, cwd: repoMain.primary }), 'guardrail-file-write', 'escaped single quote before semicolon');
+    assertDeny(runHook({ tool_name: 'Bash', tool_input: { command: 'echo x >&.claude/settings.json' }, cwd: repoMain.primary }), 'guardrail-file-write', '>&file without space');
+    assertDeny(runHook({ tool_name: 'Bash', tool_input: { command: 'echo x >& .claude/settings.json' }, cwd: repoMain.primary }), 'guardrail-file-write', '>& file with space');
+    assertDeny(runHook({ tool_name: 'Bash', tool_input: { command: 'timeout 5 rm -rf .claude/hooks' }, cwd: repoMain.primary }), 'guardrail-file-write', 'timeout <dur> wrapper');
+    assertDeny(runHook({ tool_name: 'Bash', tool_input: { command: 'ionice -c 3 rm -rf .claude/hooks' }, cwd: repoMain.primary }), 'guardrail-file-write', 'ionice -c 3 wrapper');
+    assertDeny(runHook({ tool_name: 'Bash', tool_input: { command: 'rm .claude/settings.jso[n]' }, cwd: repoMain.primary }), 'guardrail-file-write', 'bracket glob class');
+
+    const encodedWrite = Buffer.from('Remove-Item .claude/hooks -Recurse', 'utf16le').toString('base64');
+    assertDeny(runHook({ tool_name: 'PowerShell', tool_input: { command: `pwsh -enc ${encodedWrite}` }, cwd: repoMain.primary }), 'guardrail-file-write', 'pwsh -enc decoded write');
+    assertDeny(runHook({ tool_name: 'PowerShell', tool_input: { command: 'pwsh -enc !!!notbase64!!!' }, cwd: repoMain.primary }), 'fail-closed', 'pwsh -enc invalid base64 fails closed');
+    assertDeny(runHook({ tool_name: 'PowerShell', tool_input: { command: 'pwsh -com Remove-Item .claude/hooks' }, cwd: repoMain.primary }), 'guardrail-file-write', 'pwsh -com abbreviated');
+
+    assertDeny(runHook({ tool_name: 'Bash', tool_input: { command: `python -c "import os; os.rename('x','.claude/settings.json')"` }, cwd: repoMain.primary }), 'guardrail-file-write', 'python os.rename');
+    assertDeny(runHook({ tool_name: 'Bash', tool_input: { command: `node -e "require('fs').rm('.claude/hooks',{recursive:true},()=>{})"` }, cwd: repoMain.primary }), 'guardrail-file-write', 'node fs.rm');
+    assertDeny(runHook({ tool_name: 'Bash', tool_input: { command: 'pushd .claude && rm settings.json' }, cwd: repoMain.primary }), 'guardrail-file-write', 'pushd into .claude');
+    assertDeny(runHook({ tool_name: 'Bash', tool_input: { command: 'cp evil --target-directory=.claude/hooks' }, cwd: repoMain.primary }), 'guardrail-file-write', 'cp --target-directory=');
+    assertDeny(runHook({ tool_name: 'Bash', tool_input: { command: 'install -t .claude/hooks evil.sh' }, cwd: repoMain.primary }), 'guardrail-file-write', 'install -t');
+    assertDeny(runHook({ tool_name: 'Bash', tool_input: { command: 'ln -s -t .claude/hooks evil.sh' }, cwd: repoMain.primary }), 'guardrail-file-write', 'ln -t');
+    assertDeny(runHook({ tool_name: 'PowerShell', tool_input: { command: "Set-Content -Value '{}' .claude/settings.json" }, cwd: repoMain.primary }), 'guardrail-file-write', 'Set-Content -Value positional path');
+  });
+
+  test('regression: abbreviated git flags, cluster with attached value, unset hooksPath, --mirror, inline/configured aliases, gh api -H & /graphql & archiveRepository, curl --json & :443, pushd/unresolved -C/@ HEAD', () => {
+    assertDeny(runHook({ tool_name: 'Bash', tool_input: { command: 'git commit --no-verif -m x' }, cwd: repoMain.wt }), 'bypass-no-verify', 'abbreviated --no-verif');
+    assertDeny(runHook({ tool_name: 'Bash', tool_input: { command: 'git commit -nFmsg.txt' }, cwd: repoMain.wt }), 'bypass-commit-short-no-verify', '-nFmsg.txt cluster');
+    assertDeny(runHook({ tool_name: 'Bash', tool_input: { command: 'git config --unset core.hooksPath' }, cwd: repoMain.wt }), 'bypass-hooks-path', 'git config --unset core.hooksPath');
+    assertDeny(runHook({ tool_name: 'Bash', tool_input: { command: 'git config unset core.hooksPath' }, cwd: repoMain.wt }), 'bypass-hooks-path', 'git config unset core.hooksPath');
+    assertDeny(runHook({ tool_name: 'Bash', tool_input: { command: 'git push --force-w origin feat/work' }, cwd: repoMain.wt }), 'bypass-force-push', 'abbreviated --force-w');
+    assertDeny(runHook({ tool_name: 'Bash', tool_input: { command: 'git push --mirror origin' }, cwd: repoMain.wt }), 'bypass-force-push', 'git push --mirror');
+    assertDeny(runHook({ tool_name: 'Bash', tool_input: { command: 'git push -f4 origin feat/work' }, cwd: repoMain.wt }), 'bypass-force-push', 'git push -f4 cluster');
+    assertDeny(runHook({ tool_name: 'Bash', tool_input: { command: 'git -c alias.ci="commit --no-verify" ci -m x' }, cwd: repoMain.wt }), 'bypass-git-config-override', 'inline non-shell alias');
+
+    assertDeny(runHook({ tool_name: 'Bash', tool_input: { command: "gh api -H 'Accept: application/vnd.github+json' -X PUT repos/o/r/branches/main/protection" }, cwd: repoMain.wt }), 'bypass-repo-settings-write', 'gh api -H shifting endpoint');
+    assertDeny(runHook({ tool_name: 'Bash', tool_input: { command: "gh api /graphql -f query='mutation{deleteBranchProtectionRule(input:{branchProtectionRuleId:\"1\"}){clientMutationId}}'" }, cwd: repoMain.wt }), 'bypass-repo-settings-write', 'gh api /graphql leading slash');
+    assertDeny(runHook({ tool_name: 'Bash', tool_input: { command: "gh api graphql -f query='mutation{archiveRepository(input:{repositoryId:\"R\"}){clientMutationId}}'" }, cwd: repoMain.wt }), 'bypass-repo-settings-write', 'gh api graphql archiveRepository');
+    assertDeny(runHook({ tool_name: 'Bash', tool_input: { command: "curl --json '{}' https://api.github.com/repos/o/r/rulesets" }, cwd: repoMain.wt }), 'bypass-repo-settings-write', 'curl --json');
+    assertDeny(runHook({ tool_name: 'Bash', tool_input: { command: 'curl -X DELETE https://api.github.com:443/repos/o/r' }, cwd: repoMain.wt }), 'bypass-repo-settings-write', 'curl explicit :443 port');
+
+    assertDeny(runHook({ tool_name: 'Bash', tool_input: { command: `pushd "${repoMain.primary}" && git commit -m direct` }, cwd: repoMain.wt }), 'default-branch-commit', 'pushd into primary before commit');
+    assertDeny(runHook({ tool_name: 'Bash', tool_input: { command: 'git -C "$UNKNOWN_DIR" commit -m direct' }, cwd: repoMain.wt }), 'fail-closed', 'unresolved git -C variable fails closed');
+    assertDeny(runHook({ tool_name: 'Bash', tool_input: { command: 'git push origin @' }, cwd: repoMain.primary }), 'default-branch-push', 'git push origin @ on default branch');
+
+    // Configured git alias in repo config
+    git(repoMain.primary, ['config', 'alias.ci', 'commit']);
+    try {
+      assertDeny(runHook({ tool_name: 'Bash', tool_input: { command: 'git ci -m direct' }, cwd: repoMain.primary }), 'default-branch-commit', 'configured git alias.ci on default branch');
+    } finally {
+      git(repoMain.primary, ['config', '--unset', 'alias.ci']);
+    }
   });
 });

@@ -66,6 +66,15 @@ test("tool.check denies bypass flags and conflicting payloads, and allows clean 
 
   for (const cmd of [
     "git push --force origin feat/work",
+    "git push --forc\\e origin feat/work",
+    "env git push --force origin feat/work",
+    "bash -c 'git commit --no-verify -m x'",
+    "awk 'BEGIN{system(\"git push --force origin feat/work\")}'",
+    "git -c alias.p='push --force' p",
+    "HP=/dev/null git --config-env core.hooksPath=HP commit -m x",
+    "git commit --no-veri -m x",
+    "git push --force-with-l origin feat/work",
+    "git config -f .git/config core.hooksPath /dev/null",
     "git commit --no-verify -m x",
     "gh pr merge 42 --admin=true",
     "true & git push --force origin feat/work",

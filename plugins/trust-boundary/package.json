@@ -6,7 +6,8 @@
   "type": "module",
   "exports": {
     ".": "./cli/trust-boundary.mjs",
-    "./hooks/register.js": "./hooks/register.js"
+    "./hooks/register.js": "./hooks/register.js",
+    "./hooks/bypass-core.js": "./hooks/bypass-core.js"
   },
   "bin": {
     "bndry-trust-boundary": "./cli/trust-boundary.mjs"
@@ -34,6 +35,7 @@
     ".claude-plugin/plugin.json",
     "hooks/hooks.json",
     "hooks/register.js",
+    "hooks/bypass-core.js",
     "cli/trust-boundary.mjs"
   ],
   "publishConfig": {
