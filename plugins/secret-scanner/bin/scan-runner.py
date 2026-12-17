@@ -289,6 +289,7 @@ def main(argv: list[str] | None = None) -> int:
         files = mod.scan_paths(raw_paths)
         files = [fp for fp in files if _norm_path_for_ignore(str(fp), repo_root) not in ignore_paths]
         file_count = len(files)
+        mod._fail_if_nothing_scanned(mod._count_scannable(files), len(raw_paths))
         for filepath in files:
             try:
                 findings = mod.scan_file(filepath)
@@ -303,8 +304,10 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"FATAL: scan target does not exist: {p_str}", file=sys.stderr)
                 return 2
         files = mod.scan_paths(args.paths)
+        walked_count = len(files)
         files = [fp for fp in files if _norm_path_for_ignore(str(fp), repo_root) not in ignore_paths]
         file_count = len(files)
+        mod._fail_if_nothing_scanned(mod._count_scannable(files), walked_count)
         for filepath in files:
             try:
                 findings = mod.scan_file(filepath)

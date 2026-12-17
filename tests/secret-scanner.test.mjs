@@ -519,3 +519,15 @@ test("item 4 regression: ignorePaths ['env'] cannot bypass scanning staged .env 
     assert.ok(!combined.includes(secret), "must not leak raw secret");
   });
 });
+
+test("item 5 regression: a scan that inspects 0 files fails closed instead of CLEAN", () => {
+  withTempDir((dir) => {
+    const stdinRes = runLauncher(["scan", "--from-stdin"], { cwd: dir, input: "" });
+    assert.notEqual(stdinRes.status, 0, `empty --from-stdin must not exit 0; out=${stdinRes.stdout}`);
+    assert.ok(!stdinRes.stdout.includes("CLEAN:"), stdinRes.stdout);
+
+    const pathRes = runLauncher(["scan", dir], { cwd: dir });
+    assert.notEqual(pathRes.status, 0, `empty directory path scan must not exit 0; out=${pathRes.stdout}`);
+    assert.ok(!pathRes.stdout.includes("CLEAN:"), pathRes.stdout);
+  });
+});
