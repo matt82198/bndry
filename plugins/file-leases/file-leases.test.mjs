@@ -721,3 +721,47 @@ test('F3: symlink or Windows directory junction aliases collide in store and Pre
     assert.throws(() => store.claim([linkNew], 'sess-2', 300), ClaimConflict);
   });
 });
+
+test('F4: register.js tool.check fails closed when injected clock returns NaN', async () => {
+  await withTempDirAsync(async (dir) => {
+    const storeDir = path.join(dir, 'store');
+    new FsClaimStore(storeDir).claim(['c:/repo/locked.ts'], 'sess-1', 300);
+
+    const events = [];
+    plugin.register((event, ...rest) => events.push({ event, handler: rest.at(-1) }), {
+      storeDir,
+      clock: () => Number.NaN,
+    });
+    const checkHandler = events.find((e) => e.event === 'tool.check').handler;
+    const mockApi = {
+      session: { cwd: async () => ({ value: 'C:\\Repo' }) },
+      fs: {
+        stat: async (p) => {
+          try {
+            const st = fs.statSync(p);
+            return { value: { kind: st.isDirectory() ? 'dir' : 'file' } };
+          } catch (err) {
+            if (err && err.code === 'ENOENT') return { value: undefined };
+            return { deny: err.message };
+          }
+        },
+        read: async (p) => {
+          try {
+            return { value: fs.readFileSync(p, 'utf8') };
+          } catch (err) {
+            if (err && err.code === 'ENOENT') return { value: undefined };
+            return { deny: err.message };
+          }
+        },
+      },
+    };
+
+    const verdict = await checkHandler(
+      mockApi,
+      { tool: 'Edit', args: { file_path: 'C:\\Repo\\Locked.ts' }, session_id: 'sess-2', cwd: 'C:\\Repo' },
+      async () => ({ decision: 'allow' }),
+    );
+    assert.equal(verdict.decision, 'deny');
+    assert.match(verdict.reason, /clock|non-finite|fail-closed/i);
+  });
+});

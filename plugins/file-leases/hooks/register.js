@@ -173,6 +173,12 @@ export function register(on, options = {}) {
           }
 
           const nowMs = Number(getClock());
+          if (!Number.isFinite(nowMs)) {
+            return {
+              decision: 'deny',
+              reason: `File lease guard clock returned non-finite value (fail-closed): ${nowMs}`,
+            };
+          }
           for (const canon of candidates) {
             const leaseFile = joinPosix(leasesDir, `${leaseKeyForPath(canon)}.lease.json`);
             const st = await safeStat($, leaseFile);
