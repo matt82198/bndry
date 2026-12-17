@@ -11,6 +11,7 @@ import {
   evaluateReadDecision,
   formatCappedOutput,
   formatInlineFallback,
+  formatReadDenial,
   isCompleteJsonObject,
   isSubagentPayload,
   parseOutputCapConfig,
@@ -625,23 +626,26 @@ export function processPreToolUseRead(payload, options = {}) {
   }
   if (!st.isFile()) return { action: 'allow' };
 
-  let lines = 0;
-  try {
-    lines = countFileLines(realTarget, fsOps);
-  } catch (err) {
-    return failClosed('read-failed', `cannot read target ${target}: ${err?.code || err?.message}`);
-  }
-
   const verdict = evaluateReadDecision({
     filePath: target,
     realFilePath: realTarget,
     sizeBytes: st.size,
-    lineCountVal: lines,
+    lineCountVal: 0,
     limit: payload.tool_input.limit,
     offset: payload.tool_input.offset,
     config,
     sessionId: payload.session_id,
   });
+
+  if (verdict.decision === 'deny' && verdict.reason === 'over_cap') {
+    let lines = 0;
+    try {
+      lines = countFileLines(realTarget, fsOps);
+    } catch (err) {
+      return failClosed('read-failed', `cannot read target ${target}: ${err?.code || err?.message}`);
+    }
+    verdict.message = formatReadDenial(target, st.size, lines, config.readLineCap);
+  }
 
   const ledgerPath = config.ledgerPath === null
     ? null

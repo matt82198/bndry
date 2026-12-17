@@ -308,8 +308,9 @@ export function parseReadCapConfig(rawText) {
   if (obj.read_line_cap !== undefined && (!Number.isSafeInteger(obj.read_line_cap) || obj.read_line_cap <= 0)) {
     return { ok: false, code: 'config-malformed', message: 'read_line_cap must be a positive integer' };
   }
-  if (obj.scope !== undefined && (typeof obj.scope !== 'string' || !SCOPE_SET.has(obj.scope))) {
-    return { ok: false, code: 'config-malformed', message: `invalid scope ${JSON.stringify(obj.scope)} (expected all or subagents)` };
+  const rawScope = obj.scope !== undefined ? obj.scope : root.scope;
+  if (rawScope !== undefined && (typeof rawScope !== 'string' || !SCOPE_SET.has(rawScope))) {
+    return { ok: false, code: 'config-malformed', message: `invalid scope ${JSON.stringify(rawScope)} (expected all or subagents)` };
   }
   if (obj.ledger_path !== undefined && obj.ledger_path !== null && !isSafePathString(obj.ledger_path)) {
     return { ok: false, code: 'config-malformed', message: 'ledger_path must be a non-empty single-line path string or null' };
@@ -358,7 +359,7 @@ export function parseReadCapConfig(rawText) {
         maxBytes: obj.max_bytes ?? DEFAULT_MAX_BYTES,
         ratioB: obj.ratio_b ?? 0.5,
         readLineCap: obj.read_line_cap ?? DEFAULT_READ_LINE_CAP,
-        scope: obj.scope ?? root.scope ?? 'all',
+        scope: rawScope ?? 'all',
         ledgerPath: obj.ledger_path === undefined ? undefined : obj.ledger_path,
         exempt,
         extCeilings,
@@ -378,7 +379,7 @@ export function parseReadCapConfig(rawText) {
       maxBytes: obj.max_bytes,
       ratioB: obj.ratio_b ?? 0.5,
       readLineCap: obj.read_line_cap ?? DEFAULT_READ_LINE_CAP,
-      scope: obj.scope ?? root.scope ?? 'all',
+      scope: rawScope ?? 'all',
       ledgerPath: obj.ledger_path === undefined ? undefined : obj.ledger_path,
       exempt,
       extCeilings,
@@ -748,10 +749,12 @@ async function statViaApi($, filePath) {
       if (r.deny !== undefined || r.error !== undefined || r.isError === true) {
         return { status: 'error', message: String(r.deny ?? r.error ?? 'stat failed') };
       }
-      if (r.value === undefined) return { status: 'absent' };
-      const st = 'value' in r ? r.value : r;
-      if (!st || typeof st !== 'object') return { status: 'error', message: 'invalid stat object' };
-      return { status: 'ok', stat: st };
+      if ('value' in r) {
+        if (r.value === undefined || r.value === null) return { status: 'absent' };
+        if (typeof r.value !== 'object') return { status: 'error', message: 'invalid stat object' };
+        return { status: 'ok', stat: r.value };
+      }
+      return { status: 'ok', stat: r };
     }
     return { status: 'error', message: 'unexpected fs.stat response' };
   } catch (err) {
@@ -822,7 +825,10 @@ export function register(on, options = {}) {
       if (stRes.status === 'error') {
         return { decision: 'deny', reason: `output-cap read-cap ERROR: stat failed (${stRes.message}).` };
       }
-      if (stRes.stat.kind !== 'file') return base;
+      const isRegularFile = typeof stRes.stat.isFile === 'function'
+        ? stRes.stat.isFile()
+        : stRes.stat.kind === 'file';
+      if (!isRegularFile) return base;
 
       const sizeBytes = Number(stRes.stat.size ?? 0);
       const sessionId = String(event?.session_id ?? event?.sessionId ?? event?.agentId ?? 'default-session');
@@ -847,16 +853,36 @@ export function register(on, options = {}) {
 
   on('tool.call', { tool: ['Bash', 'PowerShell'] }, async ($, event, next) => {
     const answered = await next(event);
+    const inlineFailClosed = (errorCode, errorDetail) => {
+      const text = answered.result;
+      const bytes = UTF8_ENCODER.encode(text);
+      return {
+        ...answered,
+        result: formatInlineFallback(text, {
+          bytesLength: bytes.length,
+          hash: sha256Hex(bytes),
+          errorCode,
+          errorDetail,
+        }),
+      };
+    };
     try {
       if (!isPlainObject(answered) || typeof answered.result !== 'string') return answered;
       const cwd = await safeCwd($, event);
-      if (!cwd) return answered;
+      if (!cwd) return inlineFailClosed('missing-cwd', 'missing cwd (fail-closed)');
       const cfgPath = options.configPath || joinPosix(cwd, '.bndry', 'output-cap.json');
       const cfgRead = await readTextViaApi($, cfgPath);
       if (cfgRead.status === 'absent' && !options.configPath) return answered;
-      if (cfgRead.status !== 'ok') return answered;
+      if (cfgRead.status === 'absent') {
+        return inlineFailClosed('config-unreadable', `config unreadable at ${cfgPath} (ENOENT)`);
+      }
+      if (cfgRead.status !== 'ok') {
+        return inlineFailClosed('config-unreadable', cfgRead.message || 'config unreadable');
+      }
       const parsed = parseOutputCapConfig(cfgRead.text);
-      if (!parsed.ok) return answered;
+      if (!parsed.ok) {
+        return inlineFailClosed(parsed.code || 'config-malformed', parsed.message || 'malformed config');
+      }
       const config = parsed.config;
       if (config.mode === 'off') return answered;
       if (config.scope === 'subagents' && !isSubagentPayload(event)) return answered;
@@ -933,8 +959,10 @@ export function register(on, options = {}) {
         { readLineCap: config.readLineCap },
       );
       return { ...answered, result: formatted.text };
-    } catch {
-      return answered;
+    } catch (err) {
+      if (!isPlainObject(answered) || typeof answered.result !== 'string') return answered;
+      const detail = String(err?.message ?? err).replace(/[\r\n]+/g, ' ').trim();
+      return inlineFailClosed('internal-error', detail || 'unexpected error');
     }
   });
 }

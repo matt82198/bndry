@@ -26,6 +26,7 @@ import {
   processPreToolUseRead,
   saveArchive,
 } from './lib/archive.mjs';
+import { handleReadHookResult } from './hooks/pre-tool-use-read.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const POST_HOOK = path.join(HERE, 'hooks', 'post-tool-use.mjs');
@@ -526,18 +527,20 @@ test('PreToolUse Read cap enforces byte ceilings, bounded limits, extensions, an
     assert.equal(askRead(bigJson).status, 0, '.json under extension ceiling allowed');
     assert.equal(askRead(bigFile, { offset: 1, limit: 100 }).status, 0, 'bounded read <= 400 allowed');
 
-    // Unbounded big file denied.
+    // Unbounded big file denied: stdout carries deny JSON and stderr carries full guidance.
     const rBig = askRead(bigFile);
     assert.equal(rBig.status, 2);
     assert.equal(JSON.parse(rBig.stdout).hookSpecificOutput.permissionDecision, 'deny');
     assert.match(rBig.stdout, /offset and limit/i);
+    assert.match(rBig.stderr, /offset and limit/i);
+    assert.match(rBig.stderr, /Grep/i);
 
     // Abusive limit values denied.
     assert.equal(askRead(bigFile, { limit: 0 }).status, 2, 'limit=0 must be denied');
     assert.equal(askRead(bigFile, { limit: 99999 }).status, 2, 'limit > read_line_cap must be denied');
     assert.equal(askRead(bigFile, { offset: 0, limit: 10 }).status, 2, 'offset < 1 must be denied');
 
-    // Directory junction / symlink pointing to large .log file named as .png cannot bypass cap.
+    // Directory junction / symlink pointing to large .log file cannot bypass cap.
     const realSub = path.join(cwd, 'real-sub');
     const linkSub = path.join(cwd, 'link-sub');
     fs.mkdirSync(realSub, { recursive: true });
@@ -546,11 +549,247 @@ test('PreToolUse Read cap enforces byte ceilings, bounded limits, extensions, an
     fs.symlinkSync(realSub, linkSub, 'junction');
     assert.equal(askRead(path.join(linkSub, 'huge.log')).status, 2, 'junction alias to large file must be denied');
 
-    // Malformed array stdin fails closed.
+    // File symlink with exempt extension (.png -> huge.log) must also be denied when OS permits file symlinks.
+    const pngAlias = path.join(cwd, 'alias.png');
+    let createdFileSymlink = false;
+    try {
+      fs.symlinkSync(realLog, pngAlias, 'file');
+      createdFileSymlink = true;
+    } catch {
+      // Unprivileged Windows environments may reject file symlinks with EPERM; covered deterministically below.
+    }
+    if (createdFileSymlink) {
+      assert.equal(askRead(pngAlias).status, 2, 'file symlink alias.png -> huge.log must be denied');
+    }
+
+    // Malformed array stdin fails closed on both stdout JSON and stderr.
     const rArr = runSubprocess(READ_HOOK, null, { raw: '[]', env: { BNDRY_READ_CAP_CONFIG: cfgPath } });
     assert.equal(rArr.status, 2);
     assert.equal(JSON.parse(rArr.stdout).hookSpecificOutput.permissionDecision, 'deny');
+    assert.match(rArr.stderr, /FAIL-CLOSED/i);
   });
+});
+
+test('PreToolUse hook handleReadHookResult fails closed on non-allow actions and writes guidance to stderr', () => {
+  const makeIo = () => {
+    let out = '';
+    let err = '';
+    return {
+      stdout: { write: (s) => { out += s; } },
+      stderr: { write: (s) => { err += s; } },
+      exitCode: undefined,
+      get out() { return out; },
+      get err() { return err; },
+    };
+  };
+
+  const ioAllow = makeIo();
+  handleReadHookResult({ action: 'allow' }, ioAllow);
+  assert.equal(ioAllow.exitCode, 0);
+  assert.equal(ioAllow.out, '');
+  assert.equal(ioAllow.err, '');
+
+  for (const bad of [{ action: 'error' }, { action: 'ask' }, { action: 'unknown' }, null, undefined, {}]) {
+    const io = makeIo();
+    handleReadHookResult(bad, io);
+    assert.equal(io.exitCode, 2, `must fail closed for ${JSON.stringify(bad)}`);
+    assert.equal(JSON.parse(io.out).hookSpecificOutput.permissionDecision, 'deny');
+    assert.match(io.err, /FAIL-CLOSED/i);
+  }
+});
+
+test('parseReadCapConfig validates fallback root.scope when read_cap is nested', () => {
+  const badStr = parseReadCapConfig(JSON.stringify({
+    mode: 'on',
+    max_chars: 100,
+    scope: 'All',
+    read_cap: { mode: 'on', max_bytes: 500 },
+  }));
+  assert.equal(badStr.ok, false);
+  assert.equal(badStr.code, 'config-malformed');
+
+  const badNum = parseReadCapConfig(JSON.stringify({
+    mode: 'on',
+    max_chars: 100,
+    scope: 5,
+    read_cap: { mode: 'off' },
+  }));
+  assert.equal(badNum.ok, false);
+  assert.equal(badNum.code, 'config-malformed');
+
+  const okNested = parseReadCapConfig(JSON.stringify({
+    mode: 'on',
+    max_chars: 100,
+    scope: 'subagents',
+    read_cap: { mode: 'on', max_bytes: 500 },
+  }));
+  assert.equal(okNested.ok, true);
+  assert.equal(okNested.config.scope, 'subagents');
+});
+
+test('processPreToolUseRead defers line-counting until over_cap denial and enforces realpath on spelled-vs-real mismatches', () => {
+  withTempDir((tmp) => {
+    const cwd = path.join(tmp, 'repo');
+    fs.mkdirSync(cwd, { recursive: true });
+    const cfgPath = path.join(tmp, 'cfg.json');
+    fs.writeFileSync(cfgPath, JSON.stringify({
+      read_cap: {
+        mode: 'on',
+        max_bytes: 500,
+        read_line_cap: 400,
+        exempt_basenames: ['README.md'],
+        ledger_path: null,
+      },
+    }));
+
+    const hugeLog = path.join(cwd, 'huge.log');
+    fs.writeFileSync(hugeLog, `${'a'.repeat(100)}\n`.repeat(20));
+    const smallTxt = path.join(cwd, 'small.txt');
+    fs.writeFileSync(smallTxt, 'hello\n');
+    const realPng = path.join(cwd, 'image.png');
+    fs.writeFileSync(realPng, 'p'.repeat(2000));
+    const realReadme = path.join(cwd, 'README.md');
+    fs.writeFileSync(realReadme, 'r'.repeat(2000));
+
+    let readCount = 0;
+    const countingFsOps = {
+      readFileSync(p, ...rest) {
+        if (path.resolve(String(p)) !== path.resolve(cfgPath)) readCount += 1;
+        return fs.readFileSync(p, ...rest);
+      },
+    };
+    const ask = (filePath, extra = {}, fsOps = countingFsOps) => processPreToolUseRead({
+      session_id: 's-lazy',
+      cwd,
+      tool_name: 'Read',
+      tool_input: { file_path: filePath, ...extra },
+    }, { configPath: cfgPath, fsOps });
+
+    assert.equal(ask(smallTxt).action, 'allow');
+    assert.equal(ask(hugeLog, { offset: 1, limit: 50 }).action, 'allow');
+    assert.equal(ask(realPng).action, 'allow');
+    assert.equal(ask(realReadme).action, 'allow');
+    const abCfgPath = path.join(tmp, 'cfg-ab.json');
+    fs.writeFileSync(abCfgPath, JSON.stringify({
+      read_cap: { mode: 'ab', ratio_b: 0, max_bytes: 500, read_line_cap: 400, ledger_path: null },
+    }));
+    const abRes = processPreToolUseRead({
+      session_id: 's-lazy-arm-a',
+      cwd,
+      tool_name: 'Read',
+      tool_input: { file_path: hugeLog },
+    }, {
+      configPath: abCfgPath,
+      fsOps: {
+        readFileSync(p, ...rest) {
+          if (path.resolve(String(p)) !== path.resolve(abCfgPath)) readCount += 1;
+          return fs.readFileSync(p, ...rest);
+        },
+      },
+    });
+    assert.equal(abRes.action, 'allow');
+    assert.equal(readCount, 0, 'allowed reads (under_cap, bounded, exempt_ext, exempt_basename, ab control arm A) must not read file contents');
+
+    const denied = ask(hugeLog);
+    assert.equal(denied.action, 'deny');
+    assert.equal(readCount, 1, 'over_cap denial counts lines once');
+    assert.match(denied.reason, /20 lines/);
+
+    // Deterministic realpath mismatch: spelled .png and exempt README.md resolving to huge.log must be denied.
+    const aliasPng = path.join(cwd, 'disguised.png');
+    const aliasReadme = path.join(cwd, 'sub', 'README.md');
+    const realpathOps = {
+      realpathSync(p) {
+        const norm = path.resolve(String(p));
+        if (norm === path.resolve(aliasPng) || norm === path.resolve(aliasReadme)) return hugeLog;
+        return fs.realpathSync(p);
+      },
+    };
+    const rPngAlias = ask(aliasPng, {}, realpathOps);
+    assert.equal(rPngAlias.action, 'deny', 'spelled .png resolving to huge.log must be denied');
+    assert.equal(rPngAlias.code, 'over_cap');
+
+    const rReadmeAlias = ask(aliasReadme, {}, realpathOps);
+    assert.equal(rReadmeAlias.action, 'deny', 'spelled exempt README.md resolving to huge.log must be denied');
+    assert.equal(rReadmeAlias.code, 'over_cap');
+  });
+});
+
+test('plugin register.js fails closed on tool.call config/runtime errors and supports unwrapped stat objects in tool.check', async () => {
+  const events = [];
+  register((ev, ...rest) => events.push({ ev, match: rest.length > 1 ? rest[0] : null, fn: rest.at(-1) }));
+  const callHandler = events.find((e) => e.ev === 'tool.call').fn;
+  const checkHandler = events.find((e) => e.ev === 'tool.check').fn;
+
+  const sampleOut = 'payload-line-1\npayload-line-2\n';
+
+  // Absent default config remains silent passthrough.
+  const apiAbsentDefault = {
+    session: { cwd: async () => ({ value: '/repo' }) },
+    fs: { read: async () => ({ value: undefined }) },
+  };
+  const rAbsent = await callHandler(apiAbsentDefault, { tool: 'Bash', session_id: 's1', cwd: '/repo' }, async () => ({ result: sampleOut }));
+  assert.equal(rAbsent.result, sampleOut);
+
+  // Malformed config returns lossless inline fallback with config-malformed diagnostic.
+  const apiMalformed = {
+    session: { cwd: async () => ({ value: '/repo' }) },
+    fs: { read: async () => ({ value: '{not-valid-json' }) },
+  };
+  const rMalformed = await callHandler(apiMalformed, { tool: 'Bash', session_id: 's2', cwd: '/repo' }, async () => ({ result: sampleOut }));
+  assert.ok(rMalformed.result.startsWith(sampleOut));
+  assert.match(rMalformed.result, /config-malformed/);
+
+  // Unreadable config (fs.read error) returns lossless inline fallback.
+  const apiUnreadable = {
+    session: { cwd: async () => ({ value: '/repo' }) },
+    fs: { read: async () => ({ error: 'EACCES' }) },
+  };
+  const rUnreadable = await callHandler(apiUnreadable, { tool: 'Bash', session_id: 's3', cwd: '/repo' }, async () => ({ result: sampleOut }));
+  assert.ok(rUnreadable.result.startsWith(sampleOut));
+  assert.match(rUnreadable.result, /config-unreadable/);
+
+  // Explicit options.configPath missing returns lossless inline fallback.
+  const explicitEvents = [];
+  register((ev, ...rest) => explicitEvents.push({ ev, match: rest.length > 1 ? rest[0] : null, fn: rest.at(-1) }), { configPath: '/explicit/missing.json' });
+  const explicitCall = explicitEvents.find((e) => e.ev === 'tool.call').fn;
+  const rExplicitMissing = await explicitCall(apiAbsentDefault, { tool: 'Bash', session_id: 's4', cwd: '/repo' }, async () => ({ result: sampleOut }));
+  assert.ok(rExplicitMissing.result.startsWith(sampleOut));
+  assert.match(rExplicitMissing.result, /config-unreadable/);
+
+  // Unexpected thrown error returns lossless inline fallback.
+  const apiThrow = {
+    session: { cwd: async () => ({ value: '/repo' }) },
+    fs: {
+      read: async () => ({ value: JSON.stringify({ mode: 'on', max_chars: 5 }) }),
+      write: async () => { throw new Error('disk exploded'); },
+    },
+  };
+  const rThrow = await callHandler(apiThrow, { tool: 'Bash', session_id: 's5', cwd: '/repo' }, async () => ({ result: sampleOut }));
+  assert.ok(rThrow.result.startsWith(sampleOut));
+  assert.match(rThrow.result, /internal-error/);
+
+  // tool.check Read supports unwrapped raw stat objects ({ kind: 'file' } and { isFile: () => true }).
+  const readCfg = JSON.stringify({ read_cap: { mode: 'on', max_bytes: 500, read_line_cap: 400 } });
+  const apiRawKind = {
+    session: { cwd: async () => '/repo' },
+    fs: {
+      read: async () => ({ value: readCfg }),
+      stat: async () => ({ size: 5000, kind: 'file', realPath: '/repo/big.log' }),
+    },
+  };
+  const vKind = await checkHandler(apiRawKind, { tool: 'Read', cwd: '/repo', args: { file_path: '/repo/big.log' } }, async () => ({ decision: 'allow' }));
+  assert.equal(vKind.decision, 'deny');
+
+  const apiRawIsFile = {
+    session: { cwd: async () => '/repo' },
+    fs: {
+      read: async () => ({ value: readCfg }),
+      stat: async () => ({ size: 5000, isFile: () => true, realPath: '/repo/big.log' }),
+    },
+  };
+  const vIsFile = await checkHandler(apiRawIsFile, { tool: 'Read', cwd: '/repo', args: { file_path: '/repo/big.log' } }, async () => ({ decision: 'allow' }));
+  assert.equal(vIsFile.decision, 'deny');
 });
 
 test('plugin register.js exposes frozen CAPABILITIES and wires tool.describe, tool.check, and lossless tool.call', async () => {
