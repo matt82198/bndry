@@ -5,11 +5,11 @@
   "license": "MIT",
   "type": "module",
   "exports": {
-    ".": "./hooks/register.js",
+    ".": "./cli/trust-boundary.mjs",
     "./hooks/register.js": "./hooks/register.js"
   },
   "bin": {
-    "bndry-trust-boundary": "./hooks/register.js"
+    "bndry-trust-boundary": "./cli/trust-boundary.mjs"
   },
   "author": "Matt Culliton",
   "homepage": "https://bndry.dev/registry",
@@ -33,7 +33,8 @@
   "files": [
     ".claude-plugin/plugin.json",
     "hooks/hooks.json",
-    "hooks/register.js"
+    "hooks/register.js",
+    "cli/trust-boundary.mjs"
   ],
   "publishConfig": {
     "access": "public",

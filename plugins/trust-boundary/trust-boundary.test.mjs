@@ -7,14 +7,14 @@ import { after, describe, test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import {
-  CAPABILITIES,
   detectDefaultBranch,
-  register,
+  isDirectMain,
   verifyDenialLog,
-} from './hooks/register.js';
+} from './cli/trust-boundary.mjs';
+import { CAPABILITIES, register } from './hooks/register.js';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
-const HOOK_PATH = path.join(HERE, 'hooks', 'register.js');
+const HOOK_PATH = path.join(HERE, 'cli', 'trust-boundary.mjs');
 
 const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'bndry-tb-test-'));
 const emptyGitConfig = path.join(tmpRoot, 'empty.gitconfig');
@@ -493,10 +493,70 @@ describe('Rule 6 & 10: Fail-closed, optional config, register(on) contract, and 
       path.join(HERE, 'README.md'),
       path.join(HERE, 'hooks', 'hooks.json'),
       path.join(HERE, 'hooks', 'register.js'),
+      path.join(HERE, 'cli', 'trust-boundary.mjs'),
+      path.join(HERE, 'trust-boundary.test.ts'),
     ];
     for (const f of files) {
       const txt = fs.readFileSync(f, 'utf8');
       assert.equal(forbidden.test(txt), false, `forbidden internal string found in ${path.basename(f)}`);
     }
+  });
+
+  test('regression: compound syntax (&, (...), { ...; }, PowerShell &) blocks all 3 rules (F2)', () => {
+    const primaryHook = path.join(repoMain.primary, '.claude', 'hooks', 'gate.mjs');
+    assertDeny(runHook({ tool_name: 'Bash', tool_input: { command: 'true & git push --force origin feat/work' }, cwd: repoMain.wt }), 'bypass-force-push', 'posix & force push');
+    assertDeny(runHook({ tool_name: 'Bash', tool_input: { command: `echo ok & rm ${primaryHook}` }, cwd: repoMain.primary }), 'guardrail-file-write', 'posix & guardrail rm');
+    assertDeny(runHook({ tool_name: 'Bash', tool_input: { command: '(git push --force origin feat/work)' }, cwd: repoMain.wt }), 'bypass-force-push', 'subshell (...) force push');
+    assertDeny(runHook({ tool_name: 'Bash', tool_input: { command: '{ git commit --no-verify -m x; }' }, cwd: repoMain.wt }), 'bypass-no-verify', 'brace group { ...; } no-verify');
+    assertDeny(runHook({ tool_name: 'PowerShell', tool_input: { command: '& git push --force origin feat/work' }, cwd: repoMain.wt }), 'bypass-force-push', 'PowerShell & force push');
+    assertAllow(runHook({ tool_name: 'Bash', tool_input: { command: 'git status 2>&1' }, cwd: repoMain.wt }), 'fd dup 2>&1 allowed');
+  });
+
+  test('regression: command substitution $(...) and backticks inside PROSE_BINS block Rule 2 and Rule 3 (F3)', () => {
+    assertDeny(runHook({ tool_name: 'Bash', tool_input: { command: 'echo $(git push --force origin feat/work)' }, cwd: repoMain.wt }), 'bypass-force-push', 'echo $(git push --force)');
+    assertDeny(runHook({ tool_name: 'Bash', tool_input: { command: 'echo $(git commit -m direct)' }, cwd: repoMain.primary }), 'default-branch-commit', 'echo $(git commit) on main');
+    assertDeny(runHook({ tool_name: 'Bash', tool_input: { command: 'echo `git commit --no-verify -m x`' }, cwd: repoMain.wt }), 'bypass-no-verify', 'backtick no-verify');
+    assertAllow(runHook({ tool_name: 'Bash', tool_input: { command: "echo '$(git push --force origin feat/work)'" }, cwd: repoMain.wt }), 'single-quoted literal allowed');
+  });
+
+  test('regression: zero-whitespace redirect, =-form/glued flags, sed -i -e<script>, git push -- +ref, gh --admin=true, git config set, non-inline export & $env: (F4-F10)', () => {
+    // F4: redirect without leading space
+    assertDeny(runHook({ tool_name: 'Bash', tool_input: { command: "echo '{}'>.claude/settings.json" }, cwd: repoMain.primary }), 'guardrail-file-write', 'no-space redirect');
+    assertAllow(runHook({ tool_name: 'Bash', tool_input: { command: 'echo "a > .claude/settings.json"' }, cwd: repoMain.primary }), 'quoted > allowed');
+
+    // F5: gh api =-form and glued interpreter flags
+    assertDeny(runHook({ tool_name: 'Bash', tool_input: { command: 'gh api graphql --field=query=@mutation.graphql' }, cwd: repoMain.wt }), 'bypass-repo-settings-write', 'gh api --field=query=@');
+    assertDeny(runHook({ tool_name: 'Bash', tool_input: { command: 'gh api graphql --input=mutation.json' }, cwd: repoMain.wt }), 'bypass-repo-settings-write', 'gh api --input=');
+    assertDeny(runHook({ tool_name: 'Bash', tool_input: { command: 'gh api repos/o/r/branches/main/protection --field=required_status_checks=null' }, cwd: repoMain.wt }), 'bypass-repo-settings-write', 'gh api protection --field=');
+    assertDeny(runHook({ tool_name: 'Bash', tool_input: { command: `node --eval="require('fs').writeFileSync('.claude/settings.json','{}')"` }, cwd: repoMain.primary }), 'guardrail-file-write', 'node --eval=');
+    assertDeny(runHook({ tool_name: 'Bash', tool_input: { command: `python -c"open('.claude/settings.json','w').write('{}')"` }, cwd: repoMain.primary }), 'guardrail-file-write', 'python -c glued');
+
+    // F6: git push origin -- +feat/x
+    assertDeny(runHook({ tool_name: 'Bash', tool_input: { command: 'git push origin -- +feat/x' }, cwd: repoMain.wt }), 'bypass-force-push', 'git push -- +refspec');
+
+    // F7: sed -i -es/true/false/
+    assertDeny(runHook({ tool_name: 'Bash', tool_input: { command: 'sed -i -es/true/false/ .claude/hooks/gate.mjs' }, cwd: repoMain.primary }), 'guardrail-file-write', 'sed -i -e<script>');
+    assertDeny(runHook({ tool_name: 'Bash', tool_input: { command: "sed -i -e 's/true/false/' .claude/hooks/gate.mjs" }, cwd: repoMain.primary }), 'guardrail-file-write', 'sed -i -e <script>');
+
+    // F8: gh pr merge --admin=true (while --admin=false allowed)
+    assertDeny(runHook({ tool_name: 'Bash', tool_input: { command: 'gh pr merge 42 --admin=true' }, cwd: repoMain.wt }), 'bypass-gh-admin', 'gh --admin=true');
+    assertAllow(runHook({ tool_name: 'Bash', tool_input: { command: 'gh pr merge 42 --admin=false' }, cwd: repoMain.wt }), 'gh --admin=false allowed');
+
+    // F9: git config set core.hooksPath (while git config get allowed)
+    assertDeny(runHook({ tool_name: 'Bash', tool_input: { command: 'git config set core.hooksPath /dev/null' }, cwd: repoMain.wt }), 'bypass-hooks-path', 'git config set core.hooksPath');
+    assertAllow(runHook({ tool_name: 'Bash', tool_input: { command: 'git config get core.hooksPath' }, cwd: repoMain.wt }), 'git config get allowed');
+
+    // F10: non-inline export and PowerShell $env:
+    assertDeny(runHook({ tool_name: 'Bash', tool_input: { command: 'HUSKY=0; export HUSKY; git commit -m x' }, cwd: repoMain.wt }), 'bypass-hook-env', 'HUSKY=0; export HUSKY');
+    assertDeny(runHook({ tool_name: 'PowerShell', tool_input: { command: "$env:HUSKY = '0'; git commit -m x" }, cwd: repoMain.wt }), 'bypass-hook-env', 'PowerShell $env:HUSKY');
+  });
+
+  test('regression: isDirectMain resolves canonical realpaths and case-folds on Windows (F1)', () => {
+    const cliUrl = pathToFileURL(HOOK_PATH).href;
+    assert.equal(isDirectMain(HOOK_PATH, cliUrl), true);
+    if (process.platform === 'win32') {
+      assert.equal(isDirectMain(HOOK_PATH.toLowerCase(), cliUrl), true);
+    }
+    assert.equal(isDirectMain(path.join(HERE, 'hooks', 'register.js'), cliUrl), false);
   });
 });

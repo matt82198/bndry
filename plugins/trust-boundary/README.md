@@ -41,7 +41,7 @@ Invalid or unreadable config files fail closed.
 ## Verify the denial log
 
 ```bash
-node plugins/trust-boundary/hooks/register.js verify .bndry/trust-boundary-denials.jsonl
+node plugins/trust-boundary/cli/trust-boundary.mjs verify .bndry/trust-boundary-denials.jsonl
 # or via bin:
 npx bndry-trust-boundary verify .bndry/trust-boundary-denials.jsonl
 ```
