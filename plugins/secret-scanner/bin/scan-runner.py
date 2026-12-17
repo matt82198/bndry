@@ -110,7 +110,10 @@ def _norm_path_for_ignore(relpath: str, repo_root: Path) -> str:
             return rel.as_posix()
         except Exception:
             return p.as_posix()
-    return str(relpath).replace("\\", "/").lstrip("./")
+    s = str(relpath).replace("\\", "/")
+    while s.startswith("./"):
+        s = s[2:]
+    return s
 
 
 def _count_range_commits(mod, repo_path: str, commit_range: str) -> int:

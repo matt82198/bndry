@@ -500,3 +500,22 @@ test("upstream allowlist is stripped, optional consumer config works and fails c
   assert.equal(selfScan.status, 0, `self-scan failed:\n${selfScan.stdout}\n${selfScan.stderr}`);
   assert.ok(selfScan.stdout.includes("CLEAN:"));
 });
+
+test("item 4 regression: ignorePaths ['env'] cannot bypass scanning staged .env files", () => {
+  const secret = frag("gh", "p_", "A1b2C3d4E5f6", "G7h8I9j0K1l2M3n4");
+  withTempDir((dir) => {
+    git(dir, ["init", "-b", "main"]);
+    git(dir, ["config", "user.name", "Test User"]);
+    git(dir, ["config", "user.email", "test@example.com"]);
+    writeFileSync(join(dir, ".bndry-secret-scanner.json"), JSON.stringify({ ignorePaths: ["env"] }), "utf8");
+    writeFileSync(join(dir, "clean.txt"), "ok\n", "utf8");
+    writeFileSync(join(dir, ".env"), `API_TOKEN=${secret}\n`, "utf8");
+    git(dir, ["add", "clean.txt", ".env"]);
+
+    const res = runLauncher(["pre-commit", "--repo", dir], { cwd: dir });
+    const combined = `${res.stdout}\n${res.stderr}`;
+    assert.equal(res.status, 1, `staged .env must be scanned and blocked; got rc=${res.status}: ${combined}`);
+    assert.ok(combined.includes("github_token") || combined.includes("env_assignment"), combined);
+    assert.ok(!combined.includes(secret), "must not leak raw secret");
+  });
+});
