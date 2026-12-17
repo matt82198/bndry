@@ -73,6 +73,7 @@ function bypassFlag(verb, args) {
 // Split only at unquoted separators and preserve empty arguments. Never evaluate input.
 function shellCommands(command, powershell) {
   const commands = [];
+  let unresolved = false;
   let argv = [];
   let word = null;
   let quote = "";
@@ -95,12 +96,17 @@ function shellCommands(command, powershell) {
              (!quote || powershell || /["\\$`]/.test(command[i + 1]))) {
       word += command[++i];
     } else {
+      // Quoted literals and escaped characters need no shell evaluation.
+      if ((quote !== "'" && (ch === "$" || ch === "`")) ||
+          (!quote && (/[(){}*?\[]/.test(ch) || (powershell && ch === "@" && !word)))) {
+        unresolved = true;
+      }
       word += ch;
     }
   }
   if (word !== null) argv.push(word);
   if (argv.length) commands.push(argv);
-  return commands;
+  return { commands, unresolved: unresolved || Boolean(quote) };
 }
 
 // Unknown subcommands can be aliases. No config reads or subprocesses in tool.check.
@@ -115,6 +121,7 @@ const knownVerbs = new Set((
 ).split(" "));
 const changesIndex = /^(add|am|apply|checkout|checkout-index|cherry-pick|merge|mv|pull|read-tree|rebase|reset|restore|revert|rm|sparse-checkout|stage|stash|switch|update-index)$/;
 const hooksPathReason = "Blocked by @bndry.dev/secret-scanner: overriding core.hooksPath disables git secret-scanning hooks.";
+const plainCommandReason = "Cannot resolve shell syntax safely. Run the plain git commit or git push command.";
 
 function gitInvocation(argv, git) {
   const dirs = [];
@@ -145,7 +152,8 @@ export function inspectGitCommand(command, powershell = false) {
   if (typeof command !== "string" || !command.trim()) return { invocations, reason: null };
   let staged = false;
   let skipHooks = false;
-  for (const argv of shellCommands(command, powershell)) {
+  const { commands, unresolved } = shellCommands(command, powershell);
+  for (const argv of commands) {
     const git = argv.findIndex(arg => /(?:^|[/\\])git(?:\.exe)?$/i.test(arg));
     // Check environment assignments before the executable, never message text.
     const env = argv.slice(0, git < 0 ? argv.length : git).join(" ");
@@ -156,18 +164,23 @@ export function inspectGitCommand(command, powershell = false) {
     if (/\b(?:HUSKY\s*=\s*0|HUSKY_SKIP_HOOKS\s*=\s*\S+|SKIP_SIMPLE_GIT_HOOKS\s*=\s*\S+)/i.test(env)) {
       skipHooks = true;
     }
-    if (git < 0) {
-      // A shell wrapper can hide a complete command in one quoted argument.
-      if (argv.some(arg => /\bgit(?:\.exe)?\s/i.test(arg)) && argv.some(arg => /^-(?:[a-z]*c|command)$/i.test(arg))) {
-        return { reason: "Cannot determine nested git command targets (fail-closed)." };
-      }
-      continue;
+    // Look for nested commands even inside another invocation's expansion.
+    // A plain Git command's literal arguments (e.g. its message) are data.
+    if ((git < 0 || unresolved) &&
+        (/(?:^|[^\w.])git(?:\.exe)?\s/i.test(argv.slice(git + 1).join(" ")) ||
+         argv.some(arg => /^[-/]EncodedCommand$/i.test(arg)))) {
+      return { reason: plainCommandReason };
     }
+    if (git < 0) continue;
     const invocation = gitInvocation(argv, git);
     const { verb, args, hooksPath } = invocation;
     if (hooksPath) return { reason: hooksPathReason };
     if (skipHooks) {
       return { reason: "Blocked by @bndry.dev/secret-scanner: disabling git hook environment variables is not permitted." };
+    }
+    const wrapped = argv.slice(0, git).some(arg => !/^[A-Za-z_]\w*=/.test(arg));
+    if ((unresolved || wrapped) && (verb === "commit" || verb === "push" || !knownVerbs.has(verb))) {
+      return { reason: plainCommandReason };
     }
     if (!knownVerbs.has(verb)) return { reason: "Unknown git subcommand or alias (fail-closed)." };
     const reason = flagReason(verb, args);

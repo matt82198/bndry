@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { test } from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { detectGitHookBypass, register } from "../plugins/secret-scanner/hooks/register.js";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -179,11 +179,11 @@ function withTempDir(fn) {
   }
 }
 
-function initTempRepo(dir) {
+function initTempRepo(dir, content = "# temp repo\n") {
   git(dir, ["init", "-b", "main"]);
   git(dir, ["config", "user.name", "Test User"]);
   git(dir, ["config", "user.email", "test@example.com"]);
-  writeFileSync(join(dir, "README.md"), "# temp repo\n", "utf8");
+  writeFileSync(join(dir, "README.md"), content, "utf8");
   git(dir, ["add", "README.md"]);
   git(dir, ["commit", "-m", "initial commit"]);
   const head = git(dir, ["rev-parse", "HEAD"]);
@@ -192,6 +192,90 @@ function initTempRepo(dir) {
 }
 
 const historyDummy = ["gh", "p_", "A1b2C3d4E5f6", "G7h8I9j0K1l2M3n4"].join("");
+
+test("round 2 item 2: a linked launcher still scans", () => {
+  withTempDir(dir => {
+    const link = join(dir, "scanner");
+    let entry = [link];
+    if (process.platform === "win32") {
+      // Reproduce distinct argv and module paths without Windows symlink privileges.
+      entry = ["-e", `import(${JSON.stringify(pathToFileURL(LAUNCHER).href)})`, LAUNCHER.replace("scanner.mjs", "SCANNER.mjs")];
+    } else {
+      symlinkSync(LAUNCHER, link);
+    }
+    writeFileSync(join(dir, "sample.txt"), historyDummy);
+    const result = spawnSync(process.execPath, [...entry, "scan", "sample.txt"], {
+      cwd: dir, encoding: "utf8", env: cleanGitEnv(), windowsHide: true, timeout: 30000,
+    });
+    assert.equal(result.status, 1, `linked scan exit ${result.status}: ${result.stderr}`);
+    assert.match(result.stdout, /github_token/);
+  });
+});
+
+for (const [item, tool, commands] of [
+  [4, "Bash", ["f=--no-verify; git commit $f -m x", "git commit $'--no-verify' -m x",
+    "git commit $(echo --no-verify) -m x", "git push `echo --no-verify`", 'git push "$flag"']],
+  [4, "PowerShell", ["$a='--no-verify'; git commit $a", "git push @flags"]],
+  [5, "Bash", ["(git commit --no-verify -m x)", "$(git commit -n -m x)", "{ git push origin main; }",
+    "git status $(git commit -n -m x)"]],
+  [6, "Bash", ["eval 'git commit --no-verify -m x'", 'cmd /c "git commit --no-verify"', "wrapper git push"]],
+  [6, "PowerShell", ['Invoke-Expression "git commit -n -m x"', 'iex "git push --no-verify"',
+    "pwsh -EncodedCommand " + Buffer.from("git push --no-verify", "utf16le").toString("base64")]],
+]) {
+  test(`round 2 item ${item}: ${tool} requires a plain invocation`, async () => {
+    const handlers = {};
+    register((name, filter, fn) => { handlers[name] = fn; });
+    for (const command of commands) {
+      const out = await handlers["tool.check"]({}, { tool, input: { command } }, async () => ({ decision: "allow" }));
+      assert.equal(out.decision, "deny", command);
+      assert.match(out.reason, /run the plain/i, command);
+      assert.equal(JSON.parse(preflight(command, tool)).hookSpecificOutput.permissionDecisionReason, out.reason);
+    }
+  });
+}
+
+test("round 2 item 4: preserve literal message text and unrelated shell commands", () => {
+  for (const cmd of ["git commit -m 'fix (a) $f and `x`'", 'git commit -m "document git push (origin)"',
+    "git commit -m \\$f", "echo $(date)", "git status", "ls .git"]) {
+    assert.equal(detectGitHookBypass(cmd), null, cmd);
+  }
+});
+
+test("round 2 item 7: pre-push scans new branches against the target remote", () => {
+  withTempDir(repo => {
+    initTempRepo(repo, historyDummy);
+    const tip = git(repo, ["rev-parse", "HEAD"]);
+    const input = `refs/heads/main ${tip} refs/heads/main ${ZERO_SHA}\n`;
+    const result = runLauncher(["pre-push", "--repo", repo, "public", "local-mirror"], { cwd: repo, input });
+    assert.equal(result.status, 1, result.stdout + result.stderr);
+    assert.match(result.stdout, /github_token/);
+  });
+});
+
+test("round 2 item 8: an implicit refspec must respect the selected remote", () => {
+  withTempDir(repo => {
+    initTempRepo(repo, historyDummy);
+    git(repo, ["remote", "add", "origin", "local-origin"]);
+    git(repo, ["branch", "--set-upstream-to=origin/main"]);
+    assert.equal(preflight("git push origin", "Bash", repo), "");
+    assert.match(preflight("git push public", "Bash", repo), /github_token/);
+    git(repo, ["update-ref", "refs/remotes/public/main", "HEAD"]);
+    assert.equal(preflight("git push public", "Bash", repo), "");
+  });
+});
+
+test("round 2 item 9: empty amends and intentional empty commits still scan changes", () => {
+  withTempDir(repo => {
+    initTempRepo(repo);
+    const check = command => preflight(command, "Bash", repo);
+    for (const cmd of ['git commit --amend -a -m "new message"', "git commit -a --allow-empty"]) {
+      assert.equal(check(cmd), "", cmd);
+    }
+    assert.match(check("git commit -am --amend"), /0 staged or modified/);
+    writeFileSync(join(repo, "README.md"), historyDummy);
+    assert.match(check("git commit -a --amend"), /github_token/);
+  });
+});
 
 function checkHistory(repo, filename) {
   const result = runLauncher(["scan", "--history", "--repo", repo], { cwd: repo });

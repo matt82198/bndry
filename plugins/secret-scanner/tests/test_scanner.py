@@ -54,19 +54,30 @@ class ScannerTests(unittest.TestCase):
                 subprocess.run(["git", "init", "-q"], cwd=root, check=True, env=scanner._git_repo_env())
                 candidate = root / os.fsdecode(b"file-\xff")
                 candidate.touch()
+                self.assertIn(candidate, scanner._git_committable_set(root))
                 self.assertIn(candidate, scanner.scan_paths([root]))
                 return
-            # Windows cannot create this POSIX filename. Supply the same Git bytes
-            # and honor the caller's decoding options, including lossy replacement.
+            # Windows uses surrogatepass, so encode the surrogate with the native
+            # filesystem codec. A raw POSIX 0xff would fail before the assertion.
             def git_output(cmd, **kwargs):
-                data = str(root).encode() + b"\n" if cmd[1] == "rev-parse" else b"file-\xff\0"
+                data = os.fsencode(root) + b"\n" if cmd[1] == "rev-parse" else os.fsencode("file-\udcff\0")
                 if kwargs.get("encoding"):
                     data = data.decode(kwargs["encoding"], kwargs["errors"])
                 return subprocess.CompletedProcess(cmd, 0, stdout=data)
 
             with patch.object(subprocess, "run", git_output):
                 paths = scanner._git_committable_set(root)
-            self.assertTrue(paths is None or root / "file-\udcff" in paths, repr(paths))
+            self.assertIsNotNone(paths)
+            self.assertIn(root / "file-\udcff", paths)
+
+    def test_listing_failure_still_walks_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            candidate = root / "file.txt"
+            candidate.touch()
+            with patch.object(subprocess, "run", side_effect=OSError("git unavailable")):
+                self.assertIsNone(scanner._git_committable_set(root))
+                self.assertIn(candidate, scanner.scan_paths([root]))
 
 
 if __name__ == "__main__":

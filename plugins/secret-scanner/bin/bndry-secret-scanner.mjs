@@ -8,7 +8,7 @@
 //   bndry-secret-scanner install-hooks [--repo <dir>] [--force]
 
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { inspectGitCommand } from "../hooks/register.js";
@@ -85,7 +85,8 @@ function runGit(repoDir, args) {
   });
 }
 
-function resolveDefaultBaseSha(repoDir, localSha) {
+function resolveDefaultBaseSha(repoDir, localSha, remote) {
+  if (remote && remote !== "origin") return EMPTY_TREE_SHA;
   const headSym = runGit(repoDir, ["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"]);
   const candidates = [];
   if (!headSym.error && headSym.status === 0 && headSym.stdout.trim()) {
@@ -105,7 +106,7 @@ function resolveDefaultBaseSha(repoDir, localSha) {
   return EMPTY_TREE_SHA;
 }
 
-export function parsePrePushTuples(stdinText, repoDir) {
+export function parsePrePushTuples(stdinText, repoDir, remote) {
   const lines = String(stdinText ?? "").replace(/\r\n/g, "\n").split("\n");
   const ranges = [];
   let sawAnyTuple = false;
@@ -136,7 +137,7 @@ export function parsePrePushTuples(stdinText, repoDir) {
       continue;
     }
     if (remoteSha === ZERO_SHA) {
-      const baseSha = resolveDefaultBaseSha(repoDir, localSha);
+      const baseSha = resolveDefaultBaseSha(repoDir, localSha, remote);
       ranges.push(`${baseSha}..${localSha}`);
     } else {
       ranges.push(`${remoteSha}..${localSha}`);
@@ -176,6 +177,7 @@ function parseRepoAndConfigFlags(argv) {
 function commitTargets(args) {
   const paths = [];
   let all = false;
+  let allowEmpty = false;
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
     if (arg === "--") {
@@ -185,6 +187,8 @@ function commitTargets(args) {
     if (arg === "--dry-run" || arg === "--help") return null;
     if (/^--(message|file|author|date|reuse-message|reedit-message|fixup|squash|cleanup|trailer|template)$/.test(arg)) {
       i++;
+    } else if (arg === "--amend" || arg === "--allow-empty") {
+      allowEmpty = true;
     } else if (arg === "--all" || /^--pathspec-from-file(=|$)/.test(arg)) {
       all = true;
     } else if (/^-[^-]/.test(arg)) {
@@ -203,7 +207,7 @@ function commitTargets(args) {
   }
   // A path supplied by shell expansion cannot be matched literally before execution.
   if (paths.some((path) => /[$\x60{}]/.test(path))) all = true;
-  return { all, paths: all ? [] : paths };
+  return { all, allowEmpty, paths: all ? [] : paths };
 }
 
 function pushTargets(args) {
@@ -252,11 +256,15 @@ function pushRanges(repoDir, { remote, refs, prefixes }) {
     if (!source || source.includes("*")) return null;
     const tip = resolveCommit(repoDir, source);
     if (!tip) return null;
-    // The checked-out branch's upstream says nothing about a different source.
-    const branch = destination.replace(/^refs\/heads\//, "");
-    const tracking = implicit ? "@{u}" : "refs/remotes/" + remote + "/" + branch;
-    const base = resolveCommit(repoDir, tracking) ||
-      (remote && remote !== "origin" ? EMPTY_TREE_SHA : resolveDefaultBaseSha(repoDir, tip));
+    // An explicit remote need not be the checked-out branch's upstream.
+    let branch = destination.replace(/^refs\/heads\//, "");
+    if (implicit && remote) {
+      const head = runGit(repoDir, ["symbolic-ref", "--quiet", "HEAD"]);
+      if (head.status !== 0) return null;
+      branch = head.stdout.trim().replace(/^refs\/heads\//, "");
+    }
+    const tracking = implicit && !remote ? "@{u}" : "refs/remotes/" + remote + "/" + branch;
+    const base = resolveCommit(repoDir, tracking) || resolveDefaultBaseSha(repoDir, tip, remote);
     if (base !== tip) ranges.add(base + ".." + tip);
   }
   return ranges;
@@ -347,7 +355,7 @@ function handlePreToolUse() {
         }
         const stagedList = stagedFiles.stdout.split("\0").filter(Boolean);
         const modList = modFiles.stdout.split("\0").filter(Boolean);
-        if (stagedList.length === 0 && modList.length === 0) {
+        if (!action.allowEmpty && stagedList.length === 0 && modList.length === 0) {
           return emitPreToolUse(
             "deny",
             "Blocked by @bndry.dev/secret-scanner: 0 staged or modified files to scan (fail-closed).",
@@ -484,7 +492,7 @@ function main(argv) {
   }
 
   if (cmd === "pre-push") {
-    const { repo, config } = parseRepoAndConfigFlags(rest);
+    const { repo, config, rest: [remote] } = parseRepoAndConfigFlags(rest);
     if (process.stdin.isTTY) {
       process.stderr.write(
         "FATAL: pre-push hook requires git ref tuples on stdin (interactive TTY invocation blocked fail-closed).\n",
@@ -492,7 +500,7 @@ function main(argv) {
       return 1;
     }
     const stdinText = readAllStdin();
-    const parsed = parsePrePushTuples(stdinText, repo);
+    const parsed = parsePrePushTuples(stdinText, repo, remote);
     if (parsed.status === "delete_only") {
       process.stdout.write("SKIP: delete-only push (no commits to scan).\n");
       return 0;
@@ -524,7 +532,7 @@ function main(argv) {
 }
 
 const isEntry =
-  process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url));
+  process.argv[1] && realpathSync.native(process.argv[1]) === realpathSync.native(LAUNCHER_JS);
 if (isEntry) {
   process.exit(main(process.argv.slice(2)));
 }
