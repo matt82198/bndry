@@ -34,21 +34,13 @@ _TEST_COUNT_RES = (
     re.compile(r"^# pass (\d+)\b", re.MULTILINE),
 )
 
-SCRUBBED_ENV_VARS = (
-    "GIT_DIR",
-    "GIT_WORK_TREE",
-    "GIT_INDEX_FILE",
-    "GIT_PREFIX",
-    "GIT_COMMON_DIR",
-    "GIT_OBJECT_DIRECTORY",
-    rc.KEY_ENV,
-    rc.HMAC_ENV,
-)
+SCRUBBED_ENV_VARS = rc.GIT_ENV_VARS + (rc.KEY_ENV, rc.HMAC_ENV)
 
 
 def _git(repo: Path, *args: str) -> str:
     res = subprocess.run(
         ["git", "-C", str(repo)] + list(args),
+        env=rc.scrub_git_env(),
         capture_output=True,
         encoding="utf-8",
         errors="replace",
@@ -69,12 +61,14 @@ def parse_test_count(text: str):
 
 def scrub_child_env(environ):
     """Return (child_env, removed_names) with git hook vars and signing secrets stripped."""
-    env = dict(environ)
+    scrub_upper = {v.upper() for v in SCRUBBED_ENV_VARS}
+    env = {}
     removed = []
-    for var in SCRUBBED_ENV_VARS:
-        if var in env:
-            del env[var]
-            removed.append(var)
+    for k, v in environ.items():
+        if k.upper() in scrub_upper:
+            removed.append(k)
+        else:
+            env[k] = v
     return env, sorted(removed)
 
 
@@ -84,6 +78,7 @@ def _capture_caller_state(repo: Path):
         "tree": _git(repo, "write-tree"),
         "porcelain": subprocess.run(
             ["git", "-C", str(repo), "status", "--porcelain"],
+            env=rc.scrub_git_env(),
             capture_output=True,
             encoding="utf-8",
             errors="replace",
@@ -106,6 +101,7 @@ def _remove_throwaway_worktree(repo: Path, wt: Path):
     try:
         subprocess.run(
             ["git", "-C", str(repo), "worktree", "remove", "--force", str(wt)],
+            env=rc.scrub_git_env(),
             capture_output=True,
             encoding="utf-8",
             errors="replace",
@@ -113,6 +109,7 @@ def _remove_throwaway_worktree(repo: Path, wt: Path):
         )
         subprocess.run(
             ["git", "-C", str(repo), "worktree", "prune"],
+            env=rc.scrub_git_env(),
             capture_output=True,
             encoding="utf-8",
             errors="replace",
@@ -256,6 +253,7 @@ def run_parts(repo: Path, specs, environ):
     wt = tmp_root / "wt"
     res = subprocess.run(
         ["git", "-C", str(repo), "worktree", "add", "--detach", "-q", str(wt), head_sha],
+        env=rc.scrub_git_env(),
         capture_output=True,
         encoding="utf-8",
         errors="replace",

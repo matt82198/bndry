@@ -664,3 +664,40 @@ test("verify-receipt.yml keeps persist-credentials: false and authenticates base
     "Fetch base branch ref step must pass transient http.https://github.com/.extraheader to git -c ... fetch",
   );
 });
+
+test("emit scrubs GIT_DIR and GIT_WORK_TREE so emit --repo B binds to repo B's tree, not repo A's", () => {
+  withTempDir((dir) => {
+    const repoA = makeTempRepo(dir, "repo-a");
+    const repoB = makeTempRepo(dir, "repo-b");
+    writeFileSync(join(repoB, "app.txt"), "repo-b-different\n", "utf8");
+    runGit(repoB, ["add", "app.txt"]);
+    runGit(repoB, ["commit", "-m", "diverge repo B tree"]);
+
+    const treeA = runGit(repoA, ["rev-parse", "HEAD^{tree}"]);
+    const treeB = runGit(repoB, ["rev-parse", "HEAD^{tree}"]);
+    assert.notEqual(treeA, treeB, "repo A and repo B must have distinct trees");
+
+    const secret = randomBytes(24).toString("hex");
+    const receiptB = join(dir, "receipt-b.json");
+    const emitRes = runCli(
+      ["emit", "--repo", repoB, "--out", receiptB, "--scheme", "hmac-sha256", "--base-ref", "main", "--", PY, "-B", "-c", "print('Ran 1 test')"],
+      {
+        RECEIPT_GATE_HMAC_SECRET: secret,
+        GIT_DIR: join(repoA, ".git"),
+        GIT_WORK_TREE: repoA,
+      },
+    );
+    assert.equal(emitRes.status, 0, `emit --repo B failed:\n${emitRes.stdout}\n${emitRes.stderr}`);
+    assert.equal(existsSync(receiptB), true, "emit --repo B must write receipt");
+
+    const envJson = JSON.parse(readFileSync(receiptB, "utf8"));
+    assert.equal(envJson.receipt.tree_hash, treeB, "receipt must bind to repo B's tree");
+    assert.notEqual(envJson.receipt.tree_hash, treeA, "receipt must NOT bind to repo A's tree");
+
+    const verB = runCli(
+      ["verify", "--receipt", receiptB, "--repo", repoB, "--head", "HEAD", "--base-ref", "main", "--required", "test"],
+      { RECEIPT_GATE_HMAC_SECRET: secret },
+    );
+    assert.equal(verB.status, 0, `verify --repo B failed:\n${verB.stdout}\n${verB.stderr}`);
+  });
+});
