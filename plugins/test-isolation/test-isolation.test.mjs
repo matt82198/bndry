@@ -286,6 +286,12 @@ test("T5: fails closed when a tripwire cannot read its own baseline or CLI args 
 
     // 5b: deterministic unit check for unreadable home baseline (works even under root on Linux CI)
     const badSnap = snapshotHomePaths(fakeHome, [".gitconfig"], {
+      statSync(p) {
+        if (path.resolve(p) === path.resolve(fakeHome)) return { isDirectory: () => true };
+        const err = new Error("EACCES: permission denied");
+        err.code = "EACCES";
+        throw err;
+      },
       lstatSync() {
         const err = new Error("EACCES: permission denied");
         err.code = "EACCES";
@@ -475,6 +481,39 @@ test("T8: fails closed when --repo does not exist or is not a directory (never S
     ]);
     assert.notEqual(resFile.status, 0, "file --repo MUST fail closed");
     assert.equal(fs.existsSync(marker), false, "child must not run when --repo is a file");
+  } finally {
+    rmDir(tmp);
+  }
+});
+
+test("T9: fails closed when --home-root does not exist or is not a directory", () => {
+  const tmp = makeTempDir("bndry-iso-t9-");
+  const missingHome = path.join(tmp, "does-not-exist-home");
+  const fileHome = path.join(tmp, "home-file.txt");
+  const nonGitDir = path.join(tmp, "not-a-repo");
+  const marker = path.join(tmp, "child-ran.marker");
+  fs.mkdirSync(nonGitDir, { recursive: true });
+  fs.writeFileSync(fileHome, "not-a-dir", "utf8");
+
+  try {
+    const resMissing = runCli([
+      "--home-root", missingHome,
+      "--repo", nonGitDir,
+      "--",
+      process.execPath, "-e", `require('node:fs').writeFileSync(${JSON.stringify(marker)}, 'ran');`,
+    ]);
+    assert.notEqual(resMissing.status, 0, "nonexistent --home-root MUST fail closed");
+    assert.match(resMissing.stderr, /--home-root/, "stderr must name --home-root");
+    assert.equal(fs.existsSync(marker), false, "child must not run when --home-root is missing");
+
+    const resFile = runCli([
+      "--home-root", fileHome,
+      "--repo", nonGitDir,
+      "--",
+      process.execPath, "-e", `require('node:fs').writeFileSync(${JSON.stringify(marker)}, 'ran');`,
+    ]);
+    assert.notEqual(resFile.status, 0, "file --home-root MUST fail closed");
+    assert.equal(fs.existsSync(marker), false, "child must not run when --home-root is a file");
   } finally {
     rmDir(tmp);
   }

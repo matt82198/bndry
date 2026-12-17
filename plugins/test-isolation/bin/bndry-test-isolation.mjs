@@ -165,6 +165,23 @@ function walkTreeEntries(rootDir, curDir, entries, fsOps) {
 }
 
 export function snapshotHomePaths(homeRoot, watchPaths, fsOps = fs) {
+  let rootSt;
+  try {
+    const statFn = fsOps.statSync || fsOps.lstatSync;
+    rootSt = statFn.call(fsOps, homeRoot);
+  } catch (err) {
+    return {
+      ok: false,
+      error: `home-tripwire baseline error: --home-root is not accessible (${homeRoot}): ${err?.code || err?.message || String(err)}`,
+    };
+  }
+  if (!rootSt || !rootSt.isDirectory()) {
+    return {
+      ok: false,
+      error: `home-tripwire baseline error: --home-root is not a directory (${homeRoot})`,
+    };
+  }
+
   const targets = {};
   for (const rawWatch of watchPaths) {
     const absPath = resolveWatchTarget(homeRoot, rawWatch);
