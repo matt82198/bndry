@@ -23,6 +23,11 @@
       "name": "review-workflow",
       "source": "./plugins/review-workflow",
       "description": "Opt-in workflow hints for Claude Code: independent in-context and blind PR review, and subagent dispatch conventions."
+    },
+    {
+      "name": "secret-scanner",
+      "source": "./plugins/secret-scanner",
+      "description": "Fail-closed secret and credential scanner for Claude Code and git hooks: scans staged and committed git objects with masked-only output and blocks hook bypasses."
     }
   ],
   "metadata": {

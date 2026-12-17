@@ -1,0 +1,46 @@
+{
+  "name": "@bndry.dev/secret-scanner",
+  "version": "0.1.0",
+  "description": "Fail-closed secret and credential scanner for Claude Code and git hooks: scans staged and committed git objects with masked-only output. Zero dependencies, no network.",
+  "license": "MIT",
+  "type": "module",
+  "bin": {
+    "bndry-secret-scanner": "./bin/bndry-secret-scanner.mjs"
+  },
+  "exports": {
+    ".": "./hooks/register.js",
+    "./hooks/register.js": "./hooks/register.js"
+  },
+  "author": "Matt Culliton",
+  "homepage": "https://bndry.dev/registry",
+  "bugs": {
+    "url": "https://github.com/matt82198/bndry/issues"
+  },
+  "keywords": [
+    "bndry",
+    "claude-code",
+    "claude-code-plugin",
+    "ai-agents",
+    "guardrails",
+    "secret-scanner",
+    "git-hooks",
+    "fail-closed"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/matt82198/bndry.git",
+    "directory": "plugins/secret-scanner"
+  },
+  "files": [
+    ".claude-plugin/plugin.json",
+    "bin/bndry-secret-scanner.mjs",
+    "bin/scan-runner.py",
+    "hooks/hooks.json",
+    "hooks/register.js",
+    "vendor/secret_scan.py"
+  ],
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
+  }
+}

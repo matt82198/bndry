@@ -24,7 +24,7 @@ jobs:
           package-manager-cache: false
       - run: npm install -g @anthropic-ai/claude-code@2.1.346
       - name: Marketplace and manifest contract
-        run: node --test tests/marketplace-packs.test.mjs tests/publish-workflow.test.mjs
+        run: node --test tests/marketplace-packs.test.mjs tests/publish-workflow.test.mjs tests/secret-scanner.test.mjs
       - id: pack
         name: Validate, test, pack, install each tarball alone, test the installed copy
         run: |

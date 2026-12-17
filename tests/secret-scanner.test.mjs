@@ -1,0 +1,502 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+
+const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const PLUGIN_DIR = join(ROOT, "plugins", "secret-scanner");
+const LAUNCHER = join(PLUGIN_DIR, "bin", "bndry-secret-scanner.mjs");
+const VENDOR_PY = join(PLUGIN_DIR, "vendor", "secret_scan.py");
+const README_MD = join(PLUGIN_DIR, "README.md");
+const EXPECTED_VENDOR_SHA256 = "541f65bf4162a5b3f7774ae39e8978ebe6afe51eb540504ebafce88c483589ea";
+const EXPECTED_AESOP_COMMIT = "ab5526afb23f94c89d92d0ef740eb76d75c68954";
+const ZERO_SHA = "0000000000000000000000000000000000000000";
+
+function cleanGitEnv(extra = {}) {
+  const env = {};
+  for (const [k, v] of Object.entries(process.env)) {
+    if (v === undefined) continue;
+    if (k.startsWith("GIT_") || k === "BNDRY_SECRET_SCANNER_PYTHON") continue;
+    env[k] = v;
+  }
+  for (const [k, v] of Object.entries(extra)) {
+    if (v === undefined) delete env[k];
+    else env[k] = v;
+  }
+  return env;
+}
+
+function runLauncher(args, opts = {}) {
+  return spawnSync(process.execPath, [LAUNCHER, ...args], {
+    cwd: opts.cwd ?? PLUGIN_DIR,
+    input: opts.input,
+    env: cleanGitEnv(opts.env),
+    encoding: "utf8",
+    shell: false,
+    timeout: 30000,
+    windowsHide: true,
+  });
+}
+
+function git(cwd, args) {
+  const res = spawnSync("git", ["-c", "commit.gpgsign=false", "-c", "core.autocrlf=false", ...args], {
+    cwd,
+    env: cleanGitEnv(),
+    encoding: "utf8",
+    shell: false,
+    timeout: 30000,
+    windowsHide: true,
+  });
+  if (res.status !== 0) {
+    throw new Error(`git ${args.join(" ")} failed (rc=${res.status}): ${res.stderr || res.stdout}`);
+  }
+  return (res.stdout || "").trim();
+}
+
+function withTempDir(fn) {
+  const dir = mkdtempSync(join(tmpdir(), "bndry-secscan-"));
+  try {
+    return fn(dir);
+  } finally {
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
+  }
+}
+
+function initTempRepo(dir) {
+  git(dir, ["init", "-b", "main"]);
+  git(dir, ["config", "user.name", "Test User"]);
+  git(dir, ["config", "user.email", "test@example.com"]);
+  writeFileSync(join(dir, "README.md"), "# temp repo\n", "utf8");
+  git(dir, ["add", "README.md"]);
+  git(dir, ["commit", "-m", "initial commit"]);
+  const head = git(dir, ["rev-parse", "HEAD"]);
+  git(dir, ["update-ref", "refs/remotes/origin/main", head]);
+  git(dir, ["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main"]);
+}
+
+function findPythonForTest() {
+  for (const cand of ["python3", "python"]) {
+    const p = spawnSync(cand, ["-c", "import sys; sys.exit(0 if sys.version_info >= (3, 8) else 1)"], {
+      encoding: "utf8",
+      shell: false,
+      windowsHide: true,
+    });
+    if (!p.error && p.status === 0) return cand;
+  }
+  throw new Error("Python 3 is required to run secret-scanner tests");
+}
+
+// Runtime-assembled dummy secrets: never written whole in any committed file.
+const frag = (...parts) => parts.join("");
+
+test("vendored secret_scan.py matches recorded SHA-256 and commit SHA in README", () => {
+  const actualSha = createHash("sha256").update(readFileSync(VENDOR_PY)).digest("hex");
+  assert.equal(actualSha, EXPECTED_VENDOR_SHA256);
+  const readme = readFileSync(README_MD, "utf8");
+  assert.ok(readme.includes(EXPECTED_AESOP_COMMIT));
+  assert.ok(readme.includes(EXPECTED_VENDOR_SHA256));
+  assert.ok(readme.includes("claude plugin install secret-scanner@bndry"));
+});
+
+test("every rule class detects runtime-assembled secrets (masked only) and fails if that rule is removed", () => {
+  const pyBin = findPythonForTest();
+
+  const ruleCases = [
+    {
+      rule: "pem_private_key",
+      filename: "cert.txt",
+      rawSecret: frag("-----BEGIN ", "RSA ", "PRIVATE", " KEY-----"),
+      content: frag("-----BEGIN ", "RSA ", "PRIVATE", " KEY-----\nMIIEowIBAAKCAQEA\n"),
+    },
+    {
+      rule: "aws_access_key",
+      filename: "cloud.txt",
+      rawSecret: frag("AK", "IA", "IOSFODNN7", "REALKEY1"),
+      content: frag("id ", "AK", "IA", "IOSFODNN7", "REALKEY1", "\n"),
+    },
+    {
+      rule: "aws_secret_pattern",
+      filename: "cloud2.txt",
+      rawSecret: frag("ab12", "cd3"),
+      content: frag("aws_", "secret_", "access_", "key = ", "ab12", "cd3", "\n"),
+    },
+    {
+      rule: "github_token",
+      filename: "gh.txt",
+      rawSecret: frag("gh", "p_", "A1b2C3d4E5f6", "G7h8I9j0K1l2M3n4"),
+      content: frag("hdr ", "gh", "p_", "A1b2C3d4E5f6", "G7h8I9j0K1l2M3n4", "\n"),
+    },
+    {
+      rule: "slack_token",
+      filename: "sl.txt",
+      rawSecret: frag("xo", "xb-", "1234567890", "-abcdef123456"),
+      content: frag("bot ", "xo", "xb-", "1234567890", "-abcdef123456", "\n"),
+    },
+    {
+      rule: "openai_anthropic_key",
+      filename: "ai.txt",
+      rawSecret: frag("s", "k-", "projAbCdEfGhIjKl", "MnOpQrStUvWxYz012345"),
+      content: frag("hdr ", "s", "k-", "projAbCdEfGhIjKl", "MnOpQrStUvWxYz012345", "\n"),
+    },
+    {
+      rule: "generic_secret_assignment",
+      filename: "auth.py",
+      rawSecret: frag("q9Z8y7X6", "w5V4u3T2s1"),
+      content: frag('authorization = "', "q9Z8y7X6", "w5V4u3T2s1", '"\n'),
+    },
+    {
+      rule: "generic_credential_assignment",
+      filename: "svc.py",
+      rawSecret: frag("m4N5b6V7", "c8X9z0Q1w2"),
+      content: frag('MY_SERVICE_BEARER = "', "m4N5b6V7", "c8X9z0Q1w2", '"\n'),
+    },
+    {
+      rule: "connection_string",
+      filename: "db.txt",
+      rawSecret: frag("pgSecr3t", "P4ssW0rd99"),
+      content: frag("postgres://dbuser:", "pgSecr3t", "P4ssW0rd99", "@db.prod.internal:5432/app\n"),
+    },
+    {
+      rule: "dsn_query_password",
+      filename: "dsn.txt",
+      rawSecret: frag("qStrP4ss", "W0rd8877"),
+      content: frag('"postgres://db.prod.internal/app?user=app&', "password=", "qStrP4ss", "W0rd8877", '"\n'),
+    },
+    {
+      rule: "env_access",
+      filename: "cfg.js",
+      rawSecret: frag("MY_API_", "TOKEN"),
+      content: frag("const v = process.env['", "MY_API_", "TOKEN", "'];\n"),
+    },
+    {
+      rule: "env_assignment",
+      filename: ".env",
+      rawSecret: frag("envAuthVal", "9876543210"),
+      content: frag("APP_AUTH=", "envAuthVal", "9876543210", "\n"),
+    },
+    {
+      rule: "credential_filename",
+      filename: frag("deploy", ".pem"),
+      rawSecret: "",
+      content: "empty placeholder\n",
+    },
+  ];
+
+  withTempDir((dir) => {
+    for (const tc of ruleCases) {
+      const target = join(dir, tc.filename);
+      writeFileSync(target, tc.content, "utf8");
+
+      const res = runLauncher(["scan", "--repo", dir, target], { cwd: dir });
+      const combined = `${res.stdout}\n${res.stderr}`;
+      assert.equal(res.status, 1, `${tc.rule} must block; got rc=${res.status}: ${combined}`);
+      assert.ok(combined.includes(tc.rule), `${tc.rule} must report rule name: ${combined}`);
+      if (tc.rawSecret) {
+        assert.ok(!combined.includes(tc.rawSecret), `${tc.rule} must never leak raw secret: ${combined}`);
+        assert.ok(combined.includes("***"), `${tc.rule} must print masked output: ${combined}`);
+      }
+
+      // Rule-removal mutation proof: removing ONLY this single rule drops findings to 0.
+      const pyCheck = [
+        "import importlib.util, pathlib, sys",
+        "spec = importlib.util.spec_from_file_location('ss', sys.argv[1])",
+        "mod = importlib.util.module_from_spec(spec)",
+        "spec.loader.exec_module(mod)",
+        "rule = sys.argv[2]",
+        "if rule == 'credential_filename':",
+        "    mod.CREDENTIAL_FILENAMES.clear()",
+        "else:",
+        "    mod.PATTERNS.pop(rule, None)",
+        "    mod._COMPILED_PATTERNS.pop(rule, None)",
+        "findings = mod.scan_file(pathlib.Path(sys.argv[3]))",
+        "print(len(findings))",
+      ].join("\n");
+      const mut = spawnSync(pyBin, ["-c", pyCheck, VENDOR_PY, tc.rule, target], {
+        encoding: "utf8",
+        shell: false,
+        windowsHide: true,
+      });
+      assert.equal(mut.status, 0, `${tc.rule} mutation probe rc: ${mut.stderr}`);
+      assert.equal(mut.stdout.trim(), "0", `removing ${tc.rule} must drop findings to 0`);
+    }
+  });
+});
+
+test("edit-after-stage (pre-commit) and edit-after-commit + add-then-remove (pre-push) cannot bypass object scan", () => {
+  const secret = frag("gh", "p_", "Z9y8X7w6V5u4", "T3s2R1q0P9o8N7m6");
+
+  withTempDir((root) => {
+    const repo = join(root, "repo");
+    mkdirSync(repo, { recursive: true });
+    initTempRepo(repo);
+
+    // 1. Edit-after-stage: stage secret, overwrite worktree clean without re-staging.
+    const stagedFile = join(repo, "app.txt");
+    writeFileSync(stagedFile, `value ${secret}\n`, "utf8");
+    git(repo, ["add", "app.txt"]);
+    writeFileSync(stagedFile, "clean working tree text\n", "utf8");
+
+    const preCommit = runLauncher(["pre-commit", "--repo", repo], { cwd: repo });
+    assert.equal(preCommit.status, 1);
+    assert.ok(`${preCommit.stdout}\n${preCommit.stderr}`.includes("github_token"));
+    assert.ok(!`${preCommit.stdout}\n${preCommit.stderr}`.includes(secret));
+
+    // 2. Edit-after-commit: commit the staged secret, keep worktree clean, test pre-push.
+    git(repo, ["checkout", "-b", "feat/secret"]);
+    const baseSha = git(repo, ["rev-parse", "origin/main"]);
+    git(repo, ["commit", "-m", "commit dirty blob"]);
+    const dirtySha = git(repo, ["rev-parse", "HEAD"]);
+    writeFileSync(stagedFile, "clean again\n", "utf8");
+
+    const pushTuple = `refs/heads/feat/secret ${dirtySha} refs/heads/feat/secret ${ZERO_SHA}\n`;
+    const prePush1 = runLauncher(["pre-push", "--repo", repo], { cwd: repo, input: pushTuple });
+    assert.equal(prePush1.status, 1);
+    assert.ok(`${prePush1.stdout}\n${prePush1.stderr}`.includes("github_token"));
+    assert.ok(!`${prePush1.stdout}\n${prePush1.stderr}`.includes(secret));
+
+    // 3. Multi-commit add-then-remove inside one push: commit 2 removes secret, pre-push still catches commit 1.
+    git(repo, ["add", "app.txt"]);
+    git(repo, ["commit", "-m", "remove secret in follow-up commit"]);
+    const tipSha = git(repo, ["rev-parse", "HEAD"]);
+    const pushTuple2 = `refs/heads/feat/secret ${tipSha} refs/heads/feat/secret ${baseSha}\n`;
+    const prePush2 = runLauncher(["pre-push", "--repo", repo], { cwd: repo, input: pushTuple2 });
+    assert.equal(prePush2.status, 1);
+    assert.ok(`${prePush2.stdout}\n${prePush2.stderr}`.includes("github_token"));
+  });
+});
+
+test("known defects not inherited: 0-file staged, 0-file pre-push with commits, missing Python, over-cap, stale local main", () => {
+  // Missing Python must exit non-zero with one clear line, never 0.
+  const noPy = runLauncher(["scan", "--repo", PLUGIN_DIR, README_MD], {
+    env: { BNDRY_SECRET_SCANNER_PYTHON: "nonexistent-bndry-python-binary-xyz" },
+  });
+  assert.notEqual(noPy.status, 0);
+  assert.ok(noPy.stderr.includes("Python 3 is required"));
+  assert.equal(noPy.stderr.trim().split(/\r?\n/).length, 1);
+
+  withTempDir((root) => {
+    const repo = join(root, "repo");
+    mkdirSync(repo, { recursive: true });
+    initTempRepo(repo);
+
+    // 0 staged files -> pre-commit must fail closed (EMPTY-INDEX, never CLEAN).
+    const emptyStaged = runLauncher(["pre-commit", "--repo", repo], { cwd: repo });
+    assert.equal(emptyStaged.status, 1);
+    assert.ok(`${emptyStaged.stdout}\n${emptyStaged.stderr}`.includes("EMPTY-INDEX"));
+    assert.ok(!emptyStaged.stdout.includes("CLEAN"));
+
+    // Clean staged file -> prints scanned-file count.
+    writeFileSync(join(repo, "clean.txt"), "hello world\n", "utf8");
+    git(repo, ["add", "clean.txt"]);
+    const cleanStaged = runLauncher(["pre-commit", "--repo", repo], { cwd: repo });
+    assert.equal(cleanStaged.status, 0);
+    assert.ok(cleanStaged.stdout.includes("CLEAN: 1 files scanned"));
+    git(repo, ["commit", "-m", "clean file"]);
+    git(repo, ["update-ref", "refs/remotes/origin/main", git(repo, ["rev-parse", "HEAD"])]);
+
+    // Clean pragma file (ALLOWED-DOC) -> still prints scanned-file count!
+    writeFileSync(
+      join(repo, "doc-example.js"),
+      frag("// secretscan: allow-pattern-docs\nconst k = process.env['", "MY_API_", "TOKEN", "'];\n"),
+      "utf8",
+    );
+    git(repo, ["add", "doc-example.js"]);
+    const docStaged = runLauncher(["pre-commit", "--repo", repo], { cwd: repo });
+    assert.equal(docStaged.status, 0);
+    assert.ok(docStaged.stdout.includes("CLEAN: 1 files scanned"));
+    git(repo, ["commit", "-m", "doc example"]);
+    git(repo, ["update-ref", "refs/remotes/origin/main", git(repo, ["rev-parse", "HEAD"])]);
+
+    // Pre-push with commits in range but 0 files scanned (empty commit) -> fail closed!
+    const mainSha = git(repo, ["rev-parse", "HEAD"]);
+    git(repo, ["checkout", "-b", "feat/empty-commit"]);
+    git(repo, ["commit", "--allow-empty", "-m", "empty commit"]);
+    const emptyCommitSha = git(repo, ["rev-parse", "HEAD"]);
+    const emptyRangePush = runLauncher(["pre-push", "--repo", repo], {
+      cwd: repo,
+      input: `refs/heads/feat/empty-commit ${emptyCommitSha} refs/heads/feat/empty-commit ${mainSha}\n`,
+    });
+    assert.equal(emptyRangePush.status, 1);
+    assert.ok(`${emptyRangePush.stdout}\n${emptyRangePush.stderr}`.includes("FAIL-CLOSED"));
+
+    // New branch with stale local main: uses origin/main merge-base, scanning only the new branch commit.
+    git(repo, ["checkout", "-b", "feat/new-branch", "origin/main"]);
+    git(repo, ["branch", "-f", "main", "HEAD~2"]);
+    writeFileSync(join(repo, "feature.txt"), "feature ok\n", "utf8");
+    git(repo, ["add", "feature.txt"]);
+    git(repo, ["commit", "-m", "feature file"]);
+    const featSha = git(repo, ["rev-parse", "HEAD"]);
+    const newBranchPush = runLauncher(["pre-push", "--repo", repo], {
+      cwd: repo,
+      input: `refs/heads/feat/new-branch ${featSha} refs/heads/feat/new-branch ${ZERO_SHA}\n`,
+    });
+    assert.equal(newBranchPush.status, 0);
+    assert.ok(newBranchPush.stdout.includes("CLEAN: 1 files scanned"));
+
+    // Delete-only refspec and empty stdin -> exit 0; malformed tuple -> exit 1.
+    const delPush = runLauncher(["pre-push", "--repo", repo], {
+      cwd: repo,
+      input: `(delete) ${ZERO_SHA} refs/heads/old ${mainSha}\n`,
+    });
+    assert.equal(delPush.status, 0);
+    const upToDatePush = runLauncher(["pre-push", "--repo", repo], { cwd: repo, input: "" });
+    assert.equal(upToDatePush.status, 0);
+    const malformedPush = runLauncher(["pre-push", "--repo", repo], { cwd: repo, input: "bad tuple\n" });
+    assert.equal(malformedPush.status, 1);
+
+    // Unresolvable git range -> fail closed.
+    const badRange = runLauncher(["scan", "--range", "nonexistent-ref..HEAD", "--repo", repo], { cwd: repo });
+    assert.equal(badRange.status, 1);
+
+    // Over-cap file via consumer config maxScanBytes -> fail closed.
+    writeFileSync(join(repo, ".bndry-secret-scanner.json"), JSON.stringify({ maxScanBytes: 16 }), "utf8");
+    const bigFile = join(repo, "overcap.txt");
+    writeFileSync(bigFile, "0123456789abcdef0123456789abcdef\n", "utf8");
+    const overCap = runLauncher(["scan", "--repo", repo, bigFile], { cwd: repo });
+    assert.equal(overCap.status, 2);
+    assert.ok(overCap.stderr.includes("scan cap"));
+  });
+});
+
+test("Claude Code PreToolUse entry point gates git commit and git push fail-closed", () => {
+  const secret = frag("xo", "xb-", "9988776655", "-zxywvutsrq");
+
+  withTempDir((root) => {
+    const repo = join(root, "repo");
+    mkdirSync(repo, { recursive: true });
+    initTempRepo(repo);
+
+    const callHook = (payload) => {
+      const res = runLauncher(["pretooluse"], {
+        cwd: repo,
+        input: typeof payload === "string" ? payload : JSON.stringify(payload),
+      });
+      assert.equal(res.status, 0);
+      return JSON.parse(res.stdout).hookSpecificOutput;
+    };
+
+    assert.equal(callHook("{not-json").permissionDecision, "deny");
+    assert.equal(
+      callHook({ tool_name: "Bash", tool_input: { command: "git status" }, cwd: repo }).permissionDecision,
+      "allow",
+    );
+    assert.equal(
+      callHook({ tool_name: "Bash", tool_input: { command: "git commit --no-verify -m x" }, cwd: repo }).permissionDecision,
+      "deny",
+    );
+    assert.equal(
+      callHook({ tool_name: "Bash", tool_input: { command: "git add a.txt && git commit -m x" }, cwd: repo })
+        .permissionDecision,
+      "deny",
+    );
+
+    // Dirty staged commit -> deny (masked only).
+    writeFileSync(join(repo, "leak.txt"), `bot ${secret}\n`, "utf8");
+    git(repo, ["add", "leak.txt"]);
+    const dirtyCommit = callHook({ tool_name: "Bash", tool_input: { command: 'git commit -m "add"' }, cwd: repo });
+    assert.equal(dirtyCommit.permissionDecision, "deny");
+    assert.ok(dirtyCommit.permissionDecisionReason.includes("slack_token"));
+    assert.ok(!dirtyCommit.permissionDecisionReason.includes(secret));
+
+    // Clean staged commit -> allow.
+    writeFileSync(join(repo, "leak.txt"), "safe content\n", "utf8");
+    git(repo, ["add", "leak.txt"]);
+    assert.equal(
+      callHook({ tool_name: "Bash", tool_input: { command: 'git commit -m "clean"' }, cwd: repo }).permissionDecision,
+      "allow",
+    );
+    git(repo, ["commit", "-m", "clean"]);
+
+    // git commit -am with dirty modified tracked file -> deny.
+    writeFileSync(join(repo, "leak.txt"), `bot ${secret}\n`, "utf8");
+    assert.equal(
+      callHook({ tool_name: "Bash", tool_input: { command: 'git commit -am "dirty"' }, cwd: repo }).permissionDecision,
+      "deny",
+    );
+
+    // Clean git push -> allow; dirty unpushed commit -> deny.
+    writeFileSync(join(repo, "leak.txt"), "safe content\n", "utf8");
+    git(repo, ["checkout", "-b", "feat/hook-push"]);
+    writeFileSync(join(repo, "ok.txt"), "all good\n", "utf8");
+    git(repo, ["add", "ok.txt"]);
+    git(repo, ["commit", "-m", "clean push commit"]);
+    assert.equal(
+      callHook({ tool_name: "Bash", tool_input: { command: "git push -u origin feat/hook-push" }, cwd: repo })
+        .permissionDecision,
+      "allow",
+    );
+
+    writeFileSync(join(repo, "ok.txt"), `bot ${secret}\n`, "utf8");
+    git(repo, ["add", "ok.txt"]);
+    git(repo, ["commit", "-m", "dirty push commit"]);
+    const dirtyPush = callHook({
+      tool_name: "Bash",
+      tool_input: { command: "git push -u origin feat/hook-push" },
+      cwd: repo,
+    });
+    assert.equal(dirtyPush.permissionDecision, "deny");
+    assert.ok(dirtyPush.permissionDecisionReason.includes("slack_token"));
+    assert.ok(!dirtyPush.permissionDecisionReason.includes(secret));
+  });
+});
+
+test("install-hooks installs pre-commit and pre-push safely and refuses foreign hook overwrite without --force", () => {
+  withTempDir((repo) => {
+    initTempRepo(repo);
+    const res1 = runLauncher(["install-hooks", "--repo", repo], { cwd: repo });
+    assert.equal(res1.status, 0);
+    const hooksDir = join(repo, ".git", "hooks");
+    assert.ok(existsSync(join(hooksDir, "pre-commit")));
+    assert.ok(existsSync(join(hooksDir, "pre-push")));
+    assert.ok(readFileSync(join(hooksDir, "pre-commit"), "utf8").includes("pre-commit"));
+    assert.ok(readFileSync(join(hooksDir, "pre-push"), "utf8").includes("pre-push"));
+
+    // Foreign hook must not be overwritten without --force.
+    writeFileSync(join(hooksDir, "pre-commit"), "#!/usr/bin/env sh\necho custom\n", "utf8");
+    const refused = runLauncher(["install-hooks", "--repo", repo], { cwd: repo });
+    assert.equal(refused.status, 1);
+    assert.ok(refused.stderr.includes("REFUSED"));
+
+    const forced = runLauncher(["install-hooks", "--repo", repo, "--force"], { cwd: repo });
+    assert.equal(forced.status, 0);
+  });
+});
+
+test("upstream allowlist is stripped, optional consumer config works and fails closed, and package self-scans CLEAN", () => {
+  const dsnPw = frag("R3alConn", "P4ss9988");
+
+  withTempDir((dir) => {
+    const benchDir = join(dir, "bench");
+    mkdirSync(benchDir, { recursive: true });
+    const formerExempt = join(benchDir, "sample_transcripts_judgment.py");
+    const connUrl = frag("postgres", "://", "admin:", dsnPw, "@db.prod.example.org/app");
+    writeFileSync(formerExempt, `url = "${connUrl}"\n`, "utf8");
+
+    const blocked = runLauncher(["scan", "--repo", dir, formerExempt], { cwd: dir });
+    assert.equal(blocked.status, 1);
+    assert.ok(blocked.stdout.includes("connection_string"));
+
+    writeFileSync(
+      join(dir, ".bndry-secret-scanner.json"),
+      JSON.stringify({ redactionSourceFiles: ["bench/sample_transcripts_judgment.py"] }),
+      "utf8",
+    );
+    const allowed = runLauncher(["scan", "--repo", dir, formerExempt], { cwd: dir });
+    assert.equal(allowed.status, 0);
+    assert.ok(allowed.stdout.includes("ALLOWED-REDACTION-SOURCE"));
+    assert.ok(allowed.stdout.includes("CLEAN: 1 files scanned"));
+
+    writeFileSync(join(dir, ".bndry-secret-scanner.json"), JSON.stringify({ unknownKey: true }), "utf8");
+    const badCfg = runLauncher(["scan", "--repo", dir, formerExempt], { cwd: dir });
+    assert.equal(badCfg.status, 2);
+    assert.ok(badCfg.stderr.includes("Unknown config key"));
+  });
+
+  const selfScan = runLauncher(["scan", "--repo", PLUGIN_DIR, PLUGIN_DIR], { cwd: PLUGIN_DIR });
+  assert.equal(selfScan.status, 0, `self-scan failed:\n${selfScan.stdout}\n${selfScan.stderr}`);
+  assert.ok(selfScan.stdout.includes("CLEAN:"));
+});
