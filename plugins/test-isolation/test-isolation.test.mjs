@@ -390,3 +390,59 @@ test("T6: hooks/register.js plugin contract holds and package has zero internal/
     }
   }
 });
+
+test("T7: Windows .cmd/.bat shim execution preserves spaced args, blocks cmd.exe injection, uses env.PATH, no DEP0190", async () => {
+  const mod = await import("./bin/bndry-test-isolation.mjs");
+  assert.equal(typeof mod.quoteWindowsCmdArg, "function");
+  assert.equal(typeof mod.buildWindowsCmdLine, "function");
+  assert.equal(typeof mod.resolveWindowsShim, "function");
+
+  assert.throws(() => mod.quoteWindowsCmdArg("bad\narg"), /control|newline|invalid/i);
+  assert.throws(() => mod.quoteWindowsCmdArg("bad\rarg"), /control|newline|invalid/i);
+  assert.throws(() => mod.quoteWindowsCmdArg("bad\0arg"), /control|newline|invalid/i);
+
+  const quotedMeta = mod.quoteWindowsCmdArg("foo & echo INJECTED_PWN");
+  assert.ok(quotedMeta.startsWith('"') && quotedMeta.endsWith('"'));
+
+  const tmp = makeTempDir("bndry-iso-t7-");
+  const fakeHome = path.join(tmp, "real-home");
+  const nonGitDir = path.join(tmp, "not-a-repo");
+  const binDir = path.join(tmp, "custom-bin");
+  fs.mkdirSync(fakeHome, { recursive: true });
+  fs.mkdirSync(nonGitDir, { recursive: true });
+  fs.mkdirSync(binDir, { recursive: true });
+
+  try {
+    const shimPath = path.join(binDir, "echo-args.cmd");
+    fs.writeFileSync(
+      shimPath,
+      `@echo off\r\n"${process.execPath}" -e "console.log(JSON.stringify(process.argv.slice(1)))" %*\r\n`,
+      "utf8",
+    );
+
+    const customEnv = { ...process.env, PATH: `${binDir}${path.delimiter}${process.env.PATH || ""}` };
+    if (process.platform === "win32") {
+      assert.equal(
+        path.resolve(mod.resolveWindowsShim("echo-args", customEnv)),
+        path.resolve(shimPath),
+        "must resolve .cmd shim via passed env.PATH",
+      );
+
+      const res = runCli([
+        "--home-root", fakeHome,
+        "--repo", nonGitDir,
+        "--",
+        "echo-args",
+        "hello world",
+        "foo & echo INJECTED_PWN",
+      ], { env: customEnv });
+      assert.equal(res.status, 0, `expected exit 0, stderr:\n${res.stderr}`);
+      assert.doesNotMatch(res.stderr, /DEP0190/, "must not emit Node DEP0190 warning");
+      assert.doesNotMatch(res.stdout, /^INJECTED_PWN$/m, "cmd.exe metacharacters must not execute");
+      const received = JSON.parse(res.stdout.trim());
+      assert.deepEqual(received, ["hello world", "foo & echo INJECTED_PWN"]);
+    }
+  } finally {
+    rmDir(tmp);
+  }
+});

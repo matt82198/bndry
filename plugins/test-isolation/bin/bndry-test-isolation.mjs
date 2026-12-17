@@ -332,28 +332,96 @@ export function diffRemoteHeads(beforeRefs, afterRefs, remoteName = "origin") {
   return findings;
 }
 
-function shouldUseWindowsShell(cmd) {
-  if (process.platform !== "win32") return false;
+export function resolveWindowsShim(cmd, env = process.env) {
+  if (process.platform !== "win32") return null;
   const lower = cmd.toLowerCase();
-  if (lower.endsWith(".cmd") || lower.endsWith(".bat")) return true;
-  if (path.isAbsolute(cmd) || cmd.includes("\\") || cmd.includes("/")) return false;
-  const pathEnv = process.env.PATH || process.env.Path || "";
+  if (lower.endsWith(".cmd") || lower.endsWith(".bat")) return cmd;
+  if (path.isAbsolute(cmd) || cmd.includes("\\") || cmd.includes("/")) return null;
+  const pathEnv = env.PATH || env.Path || "";
   for (const dir of pathEnv.split(path.delimiter)) {
     if (!dir) continue;
-    if (fs.existsSync(path.join(dir, `${cmd}.exe`))) return false;
-    if (fs.existsSync(path.join(dir, `${cmd}.cmd`)) || fs.existsSync(path.join(dir, `${cmd}.bat`))) return true;
+    if (fs.existsSync(path.join(dir, `${cmd}.exe`))) return null;
+    const cmdPath = path.join(dir, `${cmd}.cmd`);
+    if (fs.existsSync(cmdPath)) return cmdPath;
+    const batPath = path.join(dir, `${cmd}.bat`);
+    if (fs.existsSync(batPath)) return batPath;
   }
-  return false;
+  return null;
+}
+
+export function quoteWindowsCmdArg(arg) {
+  const s = String(arg);
+  if (/[\0\r\n]/.test(s)) {
+    throw new Error("Invalid control or newline character in Windows .cmd/.bat argument");
+  }
+  // Escape backslashes preceding quotes, neutralize %/!, escape internal quotes, and wrap in "..."
+  // so cmd.exe /d /s /c preserves spaces and never executes &, |, <, >, ^, (, ).
+  let out = '"';
+  let backslashes = 0;
+  for (let i = 0; i < s.length; i += 1) {
+    const ch = s[i];
+    if (ch === "\\") {
+      backslashes += 1;
+      continue;
+    }
+    if (ch === '"') {
+      out += "\\".repeat(backslashes * 2 + 1) + '"';
+      backslashes = 0;
+      continue;
+    }
+    if (backslashes > 0) {
+      out += "\\".repeat(backslashes);
+      backslashes = 0;
+    }
+    if (ch === "%" || ch === "!") {
+      out += `"^${ch}"`;
+    } else {
+      out += ch;
+    }
+  }
+  if (backslashes > 0) {
+    out += "\\".repeat(backslashes * 2);
+  }
+  out += '"';
+  return out;
+}
+
+export function buildWindowsCmdLine(cmdPath, commandArgs) {
+  if (/[\0\r\n"]/.test(cmdPath)) {
+    throw new Error("Invalid character in Windows .cmd/.bat executable path");
+  }
+  const quotedParts = [`"${cmdPath}"`, ...commandArgs.map(quoteWindowsCmdArg)];
+  // Outer quotes for `cmd.exe /d /s /c "..."` which strips the first and last quote.
+  return `"${quotedParts.join(" ")}"`;
 }
 
 function spawnWrappedCommand(command, commandArgs, env, cwd) {
-  const useShell = shouldUseWindowsShell(command);
-  const res = spawnSync(command, commandArgs, {
-    cwd,
-    env,
-    stdio: "inherit",
-    shell: useShell,
-  });
+  const shimPath = resolveWindowsShim(command, env);
+  let res;
+  if (shimPath) {
+    let cmdLine;
+    try {
+      cmdLine = buildWindowsCmdLine(shimPath, commandArgs);
+    } catch (err) {
+      process.stderr.write(`[bndry-test-isolation] FAIL-CLOSED: ${err.message}\n`);
+      return 1;
+    }
+    const comSpec = env.ComSpec || process.env.ComSpec || "cmd.exe";
+    res = spawnSync(comSpec, ["/d", "/s", "/c", cmdLine], {
+      cwd,
+      env,
+      stdio: "inherit",
+      shell: false,
+      windowsVerbatimArguments: true,
+    });
+  } else {
+    res = spawnSync(command, commandArgs, {
+      cwd,
+      env,
+      stdio: "inherit",
+      shell: false,
+    });
+  }
   if (res.error) {
     process.stderr.write(`[bndry-test-isolation] failed to spawn '${command}': ${res.error.message}\n`);
     return res.error.code === "ENOENT" ? 127 : 1;
