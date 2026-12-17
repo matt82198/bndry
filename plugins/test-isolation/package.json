@@ -8,12 +8,12 @@
     "node": ">=18"
   },
   "bin": {
-    "bndry-test-isolation": "./bin/bndry-test-isolation.mjs"
+    "bndry-test-isolation": "./cli/bndry-test-isolation.mjs"
   },
   "exports": {
     ".": "./hooks/register.js",
     "./hooks/register.js": "./hooks/register.js",
-    "./cli": "./bin/bndry-test-isolation.mjs"
+    "./cli": "./cli/bndry-test-isolation.mjs"
   },
   "scripts": {
     "test": "node --test test-isolation.test.mjs"
@@ -40,7 +40,7 @@
   },
   "files": [
     ".claude-plugin/plugin.json",
-    "bin/bndry-test-isolation.mjs",
+    "cli/bndry-test-isolation.mjs",
     "hooks/hooks.json",
     "hooks/register.js"
   ],

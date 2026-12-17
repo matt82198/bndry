@@ -7,7 +7,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
 const PKG_DIR = path.dirname(fileURLToPath(import.meta.url));
-const CLI_PATH = path.join(PKG_DIR, "bin", "bndry-test-isolation.mjs");
+const CLI_PATH = path.join(PKG_DIR, "cli", "bndry-test-isolation.mjs");
 
 function makeTempDir(prefix) {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -262,7 +262,7 @@ test("T4: no remote configured reports SKIPPED explicitly, never a silent pass",
 });
 
 test("T5: fails closed when a tripwire cannot read its own baseline or CLI args are invalid", async () => {
-  const { snapshotHomePaths } = await import("./bin/bndry-test-isolation.mjs");
+  const { snapshotHomePaths } = await import("./cli/bndry-test-isolation.mjs");
   const tmp = makeTempDir("bndry-iso-t5-");
   const fakeHome = path.join(tmp, "real-home");
   const brokenRepo = path.join(tmp, "broken-remote-repo");
@@ -398,7 +398,7 @@ test("T6: hooks/register.js plugin contract holds and package has zero internal/
 });
 
 test("T7: Windows .cmd/.bat shim execution preserves spaced args, blocks cmd.exe injection, uses env.PATH, no DEP0190", async () => {
-  const mod = await import("./bin/bndry-test-isolation.mjs");
+  const mod = await import("./cli/bndry-test-isolation.mjs");
   assert.equal(typeof mod.quoteWindowsCmdArg, "function");
   assert.equal(typeof mod.buildWindowsCmdLine, "function");
   assert.equal(typeof mod.resolveWindowsShim, "function");
@@ -565,7 +565,7 @@ test("T10: isolates CLAUDE_CONFIG_DIR, HOMEDRIVE/HOMEPATH, and sets GIT_CONFIG_N
 });
 
 test("T11: remote tripwire passes -- before remoteName and detects leaked refs/tags/*", async () => {
-  const { snapshotRemoteHeads } = await import("./bin/bndry-test-isolation.mjs");
+  const { snapshotRemoteHeads } = await import("./cli/bndry-test-isolation.mjs");
   const tmp = makeTempDir("bndry-iso-t11-");
   const fakeHome = path.join(tmp, "real-home");
   fs.mkdirSync(fakeHome, { recursive: true });
