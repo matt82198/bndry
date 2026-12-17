@@ -29,6 +29,46 @@ function formatIso(epochMs) {
   return new Date(epochMs).toISOString();
 }
 
+function isAbsoluteAnyPlatform(p) {
+  return p.startsWith('/') || p.startsWith('\\') || /^[A-Za-z]:[\\/]/.test(p);
+}
+
+function isNativeAbsolutePath(p) {
+  if (process.platform === 'win32') {
+    return /^[A-Za-z]:[\\/]/.test(p) || p.startsWith('\\\\') || p.startsWith('//');
+  }
+  return p.startsWith('/');
+}
+
+function joinWithBase(base, rel) {
+  const b = String(base).replace(/\\/g, '/').replace(/\/+$/, '');
+  const r = String(rel).replace(/\\/g, '/');
+  return b ? `${b}/${r}` : r;
+}
+
+function resolveRealPathBestEffort(inputPath) {
+  if (typeof inputPath !== 'string' || inputPath.length === 0 || !isNativeAbsolutePath(inputPath)) {
+    return inputPath;
+  }
+  const normalized = path.normalize(inputPath);
+  const tail = [];
+  let cur = normalized;
+  for (let i = 0; i < 128; i += 1) {
+    try {
+      const real = fs.realpathSync(cur);
+      return tail.length > 0 ? path.join(real, ...tail.reverse()) : real;
+    } catch {
+      const parent = path.dirname(cur);
+      if (!parent || parent === cur) {
+        return inputPath;
+      }
+      tail.push(path.basename(cur));
+      cur = parent;
+    }
+  }
+  return inputPath;
+}
+
 export class ClaimConflict extends Error {
   constructor({ holder, expiresAtMs, leaseId, conflictingPaths }) {
     const expiresAt = formatIso(expiresAtMs);
@@ -267,9 +307,26 @@ export class FsClaimStore {
   }
 
   canon(filePath) {
-    return canonicalClaimPath(filePath, {
-      repoRoot: this.repoRoot,
-      cwd: this.cwd,
+    if (filePath === null || filePath === undefined || String(filePath).length === 0) {
+      return canonicalClaimPath(filePath, {
+        repoRoot: this.repoRoot,
+        cwd: this.cwd,
+        casePolicy: this.casePolicy,
+      });
+    }
+    const rawInput = String(filePath);
+    const resolvedInput = this.cwd && !isAbsoluteAnyPlatform(rawInput) ? joinWithBase(this.cwd, rawInput) : rawInput;
+    const realInput = resolveRealPathBestEffort(resolvedInput);
+
+    let realRepoRoot = this.repoRoot;
+    if (realRepoRoot) {
+      const rawRoot = String(realRepoRoot);
+      const resolvedRoot = this.cwd && !isAbsoluteAnyPlatform(rawRoot) ? joinWithBase(this.cwd, rawRoot) : rawRoot;
+      realRepoRoot = resolveRealPathBestEffort(resolvedRoot);
+    }
+
+    return canonicalClaimPath(realInput, {
+      repoRoot: realRepoRoot,
       casePolicy: this.casePolicy,
     });
   }

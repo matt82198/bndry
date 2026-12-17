@@ -687,3 +687,37 @@ test('F2: extreme TTL is rejected before writing and never poisons the lease sto
     assert.equal(ownerAllow.decision, 'allow');
   });
 });
+
+test('F3: symlink or Windows directory junction aliases collide in store and PreToolUse guard', () => {
+  withTempDir((dir) => {
+    const realDir = path.join(dir, 'real');
+    const linkDir = path.join(dir, 'link');
+    fs.mkdirSync(realDir, { recursive: true });
+    const realFile = path.join(realDir, 'target.ts');
+    fs.writeFileSync(realFile, 'export const v = 1;\n', 'utf8');
+    fs.symlinkSync(realDir, linkDir, process.platform === 'win32' ? 'junction' : 'dir');
+    const linkFile = path.join(linkDir, 'target.ts');
+
+    const storeDir = path.join(dir, 'store');
+    const now = 1_700_000_000_000;
+    const store = new FsClaimStore(storeDir, { clock: () => now });
+
+    // Claiming realFile must block claiming linkFile by another session.
+    store.claim([realFile], 'sess-1', 300);
+    assert.throws(() => store.claim([linkFile], 'sess-2', 300), ClaimConflict);
+    assert.equal(store.list().length, 1);
+
+    // PreToolUse guard must deny sess-2 editing linkFile while sess-1 holds realFile.
+    const denied = evaluatePreToolUse(
+      { session_id: 'sess-2', tool_name: 'Edit', tool_input: { file_path: linkFile }, cwd: linkDir },
+      { storeDir, clock: () => now },
+    );
+    assert.equal(denied.decision, 'deny');
+
+    // Non-existent new file under linkDir must also collide with same path under realDir.
+    const realNew = path.join(realDir, 'brand-new.ts');
+    const linkNew = path.join(linkDir, 'brand-new.ts');
+    store.claim([realNew], 'sess-1', 300);
+    assert.throws(() => store.claim([linkNew], 'sess-2', 300), ClaimConflict);
+  });
+});
