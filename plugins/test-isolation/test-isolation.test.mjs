@@ -563,3 +563,34 @@ test("T10: isolates CLAUDE_CONFIG_DIR, HOMEDRIVE/HOMEPATH, and sets GIT_CONFIG_N
     rmDir(tmp);
   }
 });
+
+test("T11: remote tripwire passes -- before remoteName and detects leaked refs/tags/*", async () => {
+  const { snapshotRemoteHeads } = await import("./bin/bndry-test-isolation.mjs");
+  const tmp = makeTempDir("bndry-iso-t11-");
+  const fakeHome = path.join(tmp, "real-home");
+  fs.mkdirSync(fakeHome, { recursive: true });
+  const { workDir } = setupBareAndClone(tmp);
+
+  try {
+    // 11a: unconfigured dash-prefixed remote name is safely SKIPPED (never parsed as git flag)
+    const dashRes = snapshotRemoteHeads(workDir, "--help");
+    assert.equal(dashRes.status, "skipped");
+
+    // 11b: pushing a tag to the local bare remote fails closed and names refs/tags/leaked-tag
+    const tagPushScript = [
+      "const { execFileSync } = require('node:child_process');",
+      "execFileSync('git', ['tag', 'leaked-tag'], { stdio: 'inherit' });",
+      "execFileSync('git', ['push', 'origin', 'refs/tags/leaked-tag'], { stdio: 'inherit' });",
+    ].join(" ");
+    const tagRes = runCli([
+      "--home-root", fakeHome,
+      "--repo", workDir,
+      "--",
+      process.execPath, "-e", tagPushScript,
+    ], { cwd: workDir });
+    assert.notEqual(tagRes.status, 0, "pushing a tag to remote MUST fail closed");
+    assert.match(tagRes.stderr, /refs\/tags\/leaked-tag/, "stderr must name the leaked tag ref");
+  } finally {
+    rmDir(tmp);
+  }
+});

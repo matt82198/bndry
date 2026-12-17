@@ -16,7 +16,7 @@ import { fileURLToPath } from "node:url";
 export const VERSION = "0.1.0";
 export const DEFAULT_WATCH_PATHS = Object.freeze([".claude", ".gitconfig", ".config/git"]);
 const REMOTE_PROBE_TIMEOUT_MS = 20_000;
-const GIT_REF_LINE_RE = /^[0-9a-f]{40,64}\trefs\/heads\/.+$/;
+const GIT_REF_LINE_RE = /^[0-9a-f]{40,64}\trefs\/.+$/;
 
 const USAGE = `Usage: bndry-test-isolation [options] -- <command> [args...]
 
@@ -344,7 +344,7 @@ export function snapshotRemoteHeads(repoDir, remoteName = "origin", baseEnv = pr
     return { status: "skipped", reason: `no remote '${remoteName}' configured` };
   }
 
-  const lsRes = runGit(repoDir, ["ls-remote", "--heads", remoteName], baseEnv);
+  const lsRes = runGit(repoDir, ["ls-remote", "--refs", "--", remoteName], baseEnv);
   if (lsRes.error || lsRes.status !== 0) {
     const detail = lsRes.error ? lsRes.error.message : (lsRes.stderr || "").trim();
     return {
