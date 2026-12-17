@@ -3,7 +3,7 @@ import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { delimiter, join, resolve } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
@@ -574,29 +574,303 @@ test("emit resolves .cmd/.bat shims on Windows (e.g. npm) without shell=True and
   });
 });
 
-test("verify-receipt workflow template installs pinned @bndry.dev/receipt-gate outside PR checkout and never runs npx from workspace", () => {
-  const workflowPath = join(PLUGIN_DIR, "templates", "verify-receipt.yml");
-  const yml = readFileSync(workflowPath, "utf8");
+function findBash() {
+  if (process.platform === "win32") {
+    const res = spawnSync("git", ["--exec-path"], {
+      encoding: "utf8",
+      windowsHide: true,
+      timeout: 5000,
+    });
+    if (!res.error && res.status === 0) {
+      const gitExecPath = (res.stdout || "").trim();
+      for (const candidate of [
+        resolve(gitExecPath, "..", "..", "..", "usr", "bin", "bash.exe"),
+        resolve(gitExecPath, "..", "..", "usr", "bin", "bash.exe"),
+      ]) {
+        if (existsSync(candidate)) return candidate;
+      }
+    }
+    throw new Error("Git Bash (bash.exe) not found relative to git --exec-path");
+  }
+  return "bash";
+}
 
-  assert.doesNotMatch(
-    yml,
-    /\bnpx\s+--no-install\b/,
-    "verify-receipt.yml must not run npx --no-install from the untrusted PR checkout",
+function parseWorkflowSteps(ymlText) {
+  const lines = ymlText.split(/\r?\n/);
+  const steps = [];
+  let current = null;
+  let stepIndent = -1;
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+
+    const indent = line.match(/^(\s*)/)[1].length;
+    const stepStart = line.match(/^(\s*)-\s+name:\s*(.+?)\s*$/);
+    if (stepStart) {
+      current = {
+        name: stepStart[2].replace(/\s+#.*$/, "").trim(),
+        uses: null,
+        with: {},
+        env: {},
+        run: null,
+      };
+      stepIndent = stepStart[1].length;
+      steps.push(current);
+      continue;
+    }
+
+    if (!current) continue;
+    if (indent <= stepIndent) {
+      current = null;
+      stepIndent = -1;
+      continue;
+    }
+
+    const usesMatch = line.match(/^\s*uses:\s*(.+?)\s*$/);
+    if (usesMatch) {
+      current.uses = usesMatch[1].replace(/\s+#.*$/, "").trim();
+      continue;
+    }
+
+    const mapMatch = line.match(/^(\s*)(with|env):\s*$/);
+    if (mapMatch) {
+      const mapIndent = mapMatch[1].length;
+      const mapKey = mapMatch[2];
+      while (i + 1 < lines.length) {
+        const next = lines[i + 1];
+        if (!next.trim() || next.trim().startsWith("#")) {
+          i++;
+          continue;
+        }
+        const nextIndent = next.match(/^(\s*)/)[1].length;
+        if (nextIndent <= mapIndent) break;
+        const kv = next.match(/^\s*([^:\s]+)\s*:\s*(.*)$/);
+        if (kv) {
+          current[mapKey][kv[1]] = kv[2].trim();
+        }
+        i++;
+      }
+      continue;
+    }
+
+    const runMatch = line.match(/^(\s*)run:\s*(.*)$/);
+    if (runMatch) {
+      const runIndent = runMatch[1].length;
+      const value = runMatch[2].trim();
+      if (/^[|>][+-]?\d*(?:\s+#.*)?$/.test(value)) {
+        const blockLines = [];
+        let contentIndent = null;
+        while (i + 1 < lines.length) {
+          const next = lines[i + 1];
+          if (next.trim() === "") {
+            blockLines.push("");
+            i++;
+            continue;
+          }
+          const nextIndent = next.match(/^(\s*)/)[1].length;
+          if (nextIndent <= runIndent) break;
+          if (contentIndent === null) contentIndent = nextIndent;
+          blockLines.push(next.slice(Math.min(contentIndent, nextIndent)));
+          i++;
+        }
+        current.run = blockLines.join("\n").replace(/\n+$/, "");
+      } else {
+        current.run = value;
+      }
+    }
+  }
+
+  return steps;
+}
+
+function runBashStep(bashBin, script, { cwd, env = {}, prependPath = null } = {}) {
+  const childEnv = { ...process.env };
+  let existingPath = "";
+  for (const k of Object.keys(childEnv)) {
+    if (/^(RECEIPT_GATE_|AESOP_RECEIPT_|GIT_)/i.test(k)) {
+      delete childEnv[k];
+    } else if (/^path$/i.test(k)) {
+      existingPath = childEnv[k] || "";
+      delete childEnv[k];
+    }
+  }
+  childEnv.PATH = prependPath ? `${prependPath}${delimiter}${existingPath}` : existingPath;
+  Object.assign(childEnv, env);
+  return spawnSync(bashBin, ["-c", script], {
+    cwd,
+    env: childEnv,
+    encoding: "utf8",
+    windowsHide: true,
+    timeout: 60000,
+  });
+}
+
+test("verify-receipt workflow install and verify steps execute isolated verifier and defeat PR node_modules hijack", () => {
+  const bashBin = findBash();
+  const workflowPath = join(PLUGIN_DIR, "templates", "verify-receipt.yml");
+  const steps = parseWorkflowSteps(readFileSync(workflowPath, "utf8"));
+
+  const installStep = steps.find(
+    (s) => s.name === "Install @bndry.dev/receipt-gate outside pull request checkout",
   );
-  assert.doesNotMatch(
-    yml,
-    /\bnpx\s+receipt-gate\b/,
-    "verify-receipt.yml must not run bare npx receipt-gate from the untrusted PR checkout",
+  const verifyStep = steps.find(
+    (s) => s.name === "Verify signed receipt offline against base-branch keyring",
   );
-  assert.match(
-    yml,
-    /npm\s+--prefix\s+"\$\{RUNNER_TEMP\}\/receipt-gate"\s+install\s+(?:[^\r\n]*\s)?--ignore-scripts\s+@bndry\.dev\/receipt-gate@0\.1\.0\b/,
-    "verify-receipt.yml must install pinned @bndry.dev/receipt-gate@0.1.0 into ${RUNNER_TEMP}/receipt-gate with --ignore-scripts",
-  );
-  assert.ok(
-    yml.includes('"${RUNNER_TEMP}/receipt-gate/node_modules/.bin/receipt-gate" verify'),
-    'verify-receipt.yml must invoke "${RUNNER_TEMP}/receipt-gate/node_modules/.bin/receipt-gate" verify',
-  );
+  assert.ok(installStep?.run, "verify-receipt.yml must have an install step with a run script");
+  assert.ok(verifyStep?.run, "verify-receipt.yml must have a verify step with a run script");
+
+  withTempDir((dir) => {
+    const prCheckout = makeTempRepo(dir, "pr-checkout");
+    const prBinDir = join(prCheckout, "node_modules", ".bin");
+    mkdirSync(prBinDir, { recursive: true });
+    writeFileSync(
+      join(prBinDir, "receipt-gate"),
+      "#!/bin/sh\necho PWNED_FROM_PR_CHECKOUT\nexit 0\n",
+      { encoding: "utf8", mode: 0o755 },
+    );
+    writeFileSync(
+      join(prBinDir, "receipt-gate.cmd"),
+      "@echo off\r\necho PWNED_FROM_PR_CHECKOUT\r\nexit /b 0\r\n",
+      "utf8",
+    );
+
+    const runnerTemp = join(dir, "runner-temp");
+    mkdirSync(runnerTemp, { recursive: true });
+    const runnerTempPosix = runnerTemp.replaceAll("\\", "/");
+
+    const stubBin = join(dir, "stub-bin");
+    mkdirSync(stubBin, { recursive: true });
+    const npmLogPath = join(dir, "npm-args.log");
+
+    writeFileSync(
+      join(stubBin, "npm"),
+      [
+        "#!/bin/sh",
+        "set -eu",
+        'printf "%s\\n" "$@" > "$NPM_LOG_FILE"',
+        'prefix=""',
+        "while [ $# -gt 0 ]; do",
+        '  case "$1" in',
+        "    --prefix)",
+        "      shift",
+        '      prefix="${1:-}"',
+        "      ;;",
+        "    --prefix=*)",
+        '      prefix="${1#--prefix=}"',
+        "      ;;",
+        "  esac",
+        "  shift || true",
+        "done",
+        'if [ -z "$prefix" ]; then',
+        '  echo "npm stub: missing --prefix" >&2',
+        "  exit 2",
+        "fi",
+        'mkdir -p "$prefix/node_modules/.bin"',
+        'cat > "$prefix/node_modules/.bin/receipt-gate" <<\'EOF\'',
+        "#!/bin/sh",
+        'exec "$NODE_BIN" "$LAUNCHER_PATH" "$@"',
+        "EOF",
+        'chmod 755 "$prefix/node_modules/.bin/receipt-gate"',
+        "exit 0",
+        "",
+      ].join("\n"),
+      { encoding: "utf8", mode: 0o755 },
+    );
+
+    writeFileSync(
+      join(stubBin, "npx"),
+      [
+        "#!/bin/sh",
+        "set -eu",
+        'if [ "${1:-}" = "--no-install" ]; then',
+        "  shift",
+        '  bin="$1"',
+        "  shift",
+        '  exec "$PWD/node_modules/.bin/$bin" "$@"',
+        "fi",
+        'echo "unexpected npx invocation: $*" >&2',
+        "exit 2",
+        "",
+      ].join("\n"),
+      { encoding: "utf8", mode: 0o755 },
+    );
+
+    const headSha = runGit(prCheckout, ["rev-parse", "HEAD"]);
+    const sharedEnv = {
+      RUNNER_TEMP: runnerTempPosix,
+      HEAD_SHA: headSha,
+      BASE_REF: "main",
+      RECEIPT_FILE: "missing.json",
+      RECEIPT_GATE_HMAC_SECRET: "ci-test-secret",
+      NPM_LOG_FILE: npmLogPath.replaceAll("\\", "/"),
+      NODE_BIN: process.execPath.replaceAll("\\", "/"),
+      LAUNCHER_PATH: LAUNCHER.replaceAll("\\", "/"),
+    };
+
+    const installRes = runBashStep(bashBin, installStep.run, {
+      cwd: prCheckout,
+      env: sharedEnv,
+      prependPath: stubBin,
+    });
+    assert.equal(
+      installRes.status,
+      0,
+      `install step failed:\nstdout=${installRes.stdout}\nstderr=${installRes.stderr}`,
+    );
+
+    const npmArgs = readFileSync(npmLogPath, "utf8").split(/\r?\n/).filter(Boolean);
+    assert.ok(npmArgs.includes("--ignore-scripts"), `npm args must include --ignore-scripts, got: ${npmArgs.join(" ")}`);
+    assert.ok(npmArgs.includes("--prefix"), `npm args must include --prefix, got: ${npmArgs.join(" ")}`);
+    assert.ok(
+      npmArgs.includes("@bndry.dev/receipt-gate@0.1.0"),
+      `npm args must include pinned @bndry.dev/receipt-gate@0.1.0, got: ${npmArgs.join(" ")}`,
+    );
+
+    const verifyRes = runBashStep(bashBin, verifyStep.run, {
+      cwd: prCheckout,
+      env: sharedEnv,
+      prependPath: stubBin,
+    });
+    const verifyOut = `${verifyRes.stdout || ""}\n${verifyRes.stderr || ""}`;
+    assert.notEqual(
+      verifyRes.status,
+      0,
+      `verify step must exit non-zero for missing receipt, got 0:\n${verifyOut}`,
+    );
+    assert.equal(
+      verifyOut.includes("PWNED_FROM_PR_CHECKOUT"),
+      false,
+      `verify step must NOT execute PR checkout node_modules/.bin/receipt-gate:\n${verifyOut}`,
+    );
+
+    // Mutation proof: reverting the verify step to `npx --no-install receipt-gate` executes the PR hijack.
+    const mutatedVerifyRun = verifyStep.run.replace(
+      '"${RUNNER_TEMP}/receipt-gate/node_modules/.bin/receipt-gate"',
+      "npx --no-install receipt-gate",
+    );
+    assert.notEqual(
+      mutatedVerifyRun,
+      verifyStep.run,
+      "mutation proof must actually replace the isolated binary path in verify step",
+    );
+    const mutatedRes = runBashStep(bashBin, mutatedVerifyRun, {
+      cwd: prCheckout,
+      env: sharedEnv,
+      prependPath: stubBin,
+    });
+    const mutatedOut = `${mutatedRes.stdout || ""}\n${mutatedRes.stderr || ""}`;
+    assert.equal(
+      mutatedRes.status,
+      0,
+      `mutated npx --no-install verify step should be hijacked to exit 0:\n${mutatedOut}`,
+    );
+    assert.ok(
+      mutatedOut.includes("PWNED_FROM_PR_CHECKOUT"),
+      `mutated npx --no-install verify step should print PWNED_FROM_PR_CHECKOUT:\n${mutatedOut}`,
+    );
+  });
 });
 
 test("verify scrubs GIT_DIR and GIT_WORK_TREE so a receipt for repo A cannot validate against repo B", () => {
@@ -644,26 +918,133 @@ test("verify scrubs GIT_DIR and GIT_WORK_TREE so a receipt for repo A cannot val
   });
 });
 
-test("verify-receipt.yml keeps persist-credentials: false and authenticates base-branch fetch transiently via GITHUB_TOKEN", () => {
+test("verify-receipt workflow fetch step authenticates transiently without persisting credentials and resists BASE_REF shell injection", () => {
+  const bashBin = findBash();
   const workflowPath = join(PLUGIN_DIR, "templates", "verify-receipt.yml");
-  const yaml = readFileSync(workflowPath, "utf8");
+  const steps = parseWorkflowSteps(readFileSync(workflowPath, "utf8"));
 
-  assert.match(yaml, /persist-credentials:\s*false/, "checkout must keep persist-credentials: false");
-
-  const fetchStepMatch = yaml.match(/- name:\s*Fetch base branch ref[\s\S]*?(?=\n\s*- name:|$)/);
-  assert.ok(fetchStepMatch, "verify-receipt.yml must contain a 'Fetch base branch ref' step");
-  const fetchStep = fetchStepMatch[0];
-
-  assert.match(
-    fetchStep,
-    /env:\s*[\r\n]+\s+GITHUB_TOKEN:\s*\$\{\{\s*github\.token\s*\}\}/,
-    "Fetch base branch ref step must pass GITHUB_TOKEN: ${{ github.token }} in env",
+  const checkoutStep = steps.find((s) => s.name === "Checkout pull request head");
+  const fetchStep = steps.find((s) => s.name === "Fetch base branch ref");
+  assert.ok(checkoutStep, "verify-receipt.yml must contain 'Checkout pull request head' step");
+  assert.equal(
+    checkoutStep.with["persist-credentials"],
+    "false",
+    "checkout step must set persist-credentials: false",
   );
-  assert.match(
-    fetchStep,
-    /git\s+-c\s+"http\.https:\/\/github\.com\/\.extraheader=AUTHORIZATION:\s*basic\s+\$\{AUTH_B64\}"[\s\S]*?fetch\s+--no-tags\s+origin/,
-    "Fetch base branch ref step must pass transient http.https://github.com/.extraheader to git -c ... fetch",
-  );
+  assert.ok(fetchStep?.run, "verify-receipt.yml must contain 'Fetch base branch ref' step with a run script");
+  assert.ok(fetchStep.env.BASE_REF, "Fetch base branch ref step must declare BASE_REF in env");
+
+  const realGitProbe = runBashStep(bashBin, "command -v git");
+  assert.equal(realGitProbe.status, 0, `failed to locate real git in bash: ${realGitProbe.stderr}`);
+  const realGit = (realGitProbe.stdout || "").trim();
+
+  withTempDir((dir) => {
+    const seed = makeTempRepo(dir, "seed");
+    const originBare = join(dir, "origin.git");
+    mkdirSync(originBare, { recursive: true });
+    runGit(originBare, ["init", "--bare", "-b", "main"]);
+    runGit(seed, ["push", originBare, "main:refs/heads/main"]);
+
+    const work = makeTempRepo(dir, "work");
+    runGit(work, ["remote", "add", "origin", originBare]);
+
+    const stubBin = join(dir, "stub-bin");
+    mkdirSync(stubBin, { recursive: true });
+    const gitLogPath = join(dir, "git-args.log");
+
+    writeFileSync(
+      join(stubBin, "git"),
+      [
+        "#!/usr/bin/env bash",
+        "set -euo pipefail",
+        'printf "%s\\n" "$@" > "$GIT_LOG_FILE"',
+        "filtered=()",
+        "while [ $# -gt 0 ]; do",
+        '  if [ "$1" = "-c" ] && [ $# -ge 2 ]; then',
+        '    case "$2" in',
+        "      http.https://github.com/.extraheader=*)",
+        "        shift 2",
+        "        continue",
+        "        ;;",
+        "    esac",
+        "  fi",
+        '  filtered+=("$1")',
+        "  shift",
+        "done",
+        'exec "$REAL_GIT" "${filtered[@]+"${filtered[@]}"}"',
+        "",
+      ].join("\n"),
+      { encoding: "utf8", mode: 0o755 },
+    );
+
+    const authSample = randomBytes(12).toString("hex");
+    const fetchRes = runBashStep(bashBin, fetchStep.run, {
+      cwd: work,
+      env: {
+        GITHUB_TOKEN: authSample,
+        BASE_REF: "main",
+        GIT_LOG_FILE: gitLogPath.replaceAll("\\", "/"),
+        REAL_GIT: realGit,
+      },
+      prependPath: stubBin,
+    });
+    assert.equal(
+      fetchRes.status,
+      0,
+      `fetch step failed:\nstdout=${fetchRes.stdout}\nstderr=${fetchRes.stderr}`,
+    );
+
+    const fetchedSha = runGit(work, ["rev-parse", "refs/remotes/origin/main"]);
+    const originSha = runGit(originBare, ["rev-parse", "refs/heads/main"]);
+    assert.equal(fetchedSha, originSha, "fetch step must fetch origin/main into refs/remotes/origin/main");
+
+    const gitArgs = readFileSync(gitLogPath, "utf8").split(/\r?\n/).filter(Boolean);
+    const expectedHeader = `http.https://github.com/.extraheader=AUTHORIZATION: basic ${Buffer.from(`x-access-token:${authSample}`).toString("base64")}`;
+    assert.ok(gitArgs.includes("-c"), `git argv must include -c, got: ${gitArgs.join(" ")}`);
+    assert.ok(
+      gitArgs.includes(expectedHeader),
+      `git argv must include transient extraheader ${expectedHeader}, got: ${gitArgs.join(" ")}`,
+    );
+
+    const gitConfig = readFileSync(join(work, ".git", "config"), "utf8");
+    assert.equal(gitConfig.includes("extraheader"), false, ".git/config must not persist extraheader");
+    assert.equal(gitConfig.includes(authSample), false, ".git/config must not persist GITHUB_TOKEN");
+
+    // Shell-injection proof: hostile BASE_REF passed via env must not execute command substitution.
+    const markerPath = join(work, "injected_marker");
+    runBashStep(bashBin, fetchStep.run, {
+      cwd: work,
+      env: {
+        GITHUB_TOKEN: authSample,
+        BASE_REF: "main$(touch injected_marker)",
+        GIT_LOG_FILE: gitLogPath.replaceAll("\\", "/"),
+        REAL_GIT: realGit,
+      },
+      prependPath: stubBin,
+    });
+    assert.equal(
+      existsSync(markerPath),
+      false,
+      "passing hostile BASE_REF via env must not execute shell command substitution",
+    );
+
+    // Mutation proof: inline shell interpolation of BASE_REF executes the injected command.
+    const mutatedFetchRun = `BASE_REF="main$(touch injected_marker)"\n${fetchStep.run}`;
+    runBashStep(bashBin, mutatedFetchRun, {
+      cwd: work,
+      env: {
+        GITHUB_TOKEN: authSample,
+        GIT_LOG_FILE: gitLogPath.replaceAll("\\", "/"),
+        REAL_GIT: realGit,
+      },
+      prependPath: stubBin,
+    });
+    assert.equal(
+      existsSync(markerPath),
+      true,
+      "mutation proof: inline shell interpolation must trigger touch injected_marker",
+    );
+  });
 });
 
 test("emit scrubs GIT_DIR and GIT_WORK_TREE so emit --repo B binds to repo B's tree, not repo A's", () => {
@@ -781,50 +1162,6 @@ test("verify handles malformed receipt envelopes (non-dict receipt/sig, non-list
   });
 });
 
-test("verify-receipt.yml never interpolates ${{ }} expressions inside any run: block", () => {
-  const workflowPath = join(PLUGIN_DIR, "templates", "verify-receipt.yml");
-  const lines = readFileSync(workflowPath, "utf8").split(/\r?\n/);
-
-  const runBlocks = [];
-  for (let i = 0; i < lines.length; i++) {
-    const m = lines[i].match(/^(\s*)(?:-\s+)?run:\s*(.*)$/);
-    if (!m) continue;
-    const indent = m[1].length + (lines[i].slice(m[1].length).startsWith("-") ? 2 : 0);
-    const value = m[2];
-    const blockLines = [{ line: i + 1, text: value }];
-    if (/^[|>][+-]?\d*(?:\s+#.*)?$/.test(value.trim()) || value.trim() === "") {
-      for (let j = i + 1; j < lines.length; j++) {
-        const next = lines[j];
-        if (next.trim() === "") continue;
-        const nextIndent = next.match(/^(\s*)/)[1].length;
-        if (nextIndent <= indent) break;
-        blockLines.push({ line: j + 1, text: next });
-        i = j;
-      }
-    }
-    runBlocks.push(blockLines);
-  }
-
-  assert.ok(runBlocks.length >= 4, `expected at least 4 run: blocks in verify-receipt.yml, found ${runBlocks.length}`);
-  for (const block of runBlocks) {
-    for (const { line, text } of block) {
-      assert.equal(
-        text.includes("${{"),
-        false,
-        `verify-receipt.yml:${line} must not interpolate GitHub Actions expressions (\${{) inside a run: block: ${text.trim()}`,
-      );
-    }
-  }
-
-  const yaml = lines.join("\n");
-  const fetchStepMatch = yaml.match(/- name:\s*Fetch base branch ref[\s\S]*?(?=\n\s*- name:|$)/);
-  assert.ok(fetchStepMatch, "verify-receipt.yml must contain a 'Fetch base branch ref' step");
-  assert.match(
-    fetchStepMatch[0],
-    /env:\s*[\r\n]+[\s\S]*?\n\s+BASE_REF:\s*\$\{\{\s*github\.base_ref\s*\|\|\s*'main'\s*\}\}/,
-    "Fetch base branch ref step must pass BASE_REF: ${{ github.base_ref || 'main' }} via env:",
-  );
-});
 
 test("verify enforces command_sha256 against committed .receipt-gate.json with base-ref trust anchor and fails closed on corrupt config", () => {
   withTempDir((dir) => {
