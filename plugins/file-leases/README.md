@@ -40,8 +40,8 @@ bndry-lease list --json
 
 Environment variables:
 
-- `BNDRY_LEASE_DIR`: directory for the filesystem lease store (default: `<cwd>/.bndry/leases`).
-- `BNDRY_REPO_ROOT`: optional repository root used to normalize absolute paths to repo-relative keys.
+- `BNDRY_LEASE_DIR` selects a custom lease store. Without an explicit root, a custom store uses absolute keys.
+- `BNDRY_REPO_ROOT` sets the root for repo-relative keys and the default `.bndry/leases` directory. With neither setting, the CLI and guards search upward for the nearest `.git` file or directory. Outside Git, they fall back to `<cwd>/.bndry/leases` with absolute keys.
 - `BNDRY_LEASE_OWNER`: default `--owner` value if omitted on the command line.
 
 Exit codes:

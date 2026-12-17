@@ -4,7 +4,7 @@
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { canonicalClaimPath, DEFAULT_CASE_POLICY, leaseKeyForPath } from './paths.mjs';
+import { canonicalClaimPath, DEFAULT_CASE_POLICY, leaseKeyForPath, leaseLocations } from './paths.mjs';
 
 export const RECORD_VERSION = 1;
 export const DEFAULT_TTL_SECONDS = 300;
@@ -37,25 +37,39 @@ function isNativeAbsolutePath(p) {
   if (process.platform === 'win32') {
     return /^[A-Za-z]:[\\/]/.test(p) || p.startsWith('\\\\') || p.startsWith('//');
   }
-  return p.startsWith('/');
+  return p.startsWith('/') && !p.startsWith('//');
 }
 
 function joinWithBase(base, rel) {
   const b = String(base).replace(/\\/g, '/').replace(/\/+$/, '');
   const r = String(rel).replace(/\\/g, '/');
-  return b ? `${b}/${r}` : r;
+  return base ? `${b}/${r}` : r;
+}
+
+export function resolveLeaseLocation(cwd, options, env) {
+  const storeDir = options.storeDir ?? env.BNDRY_LEASE_DIR;
+  const repoRoot = options.repoRoot ?? env.BNDRY_REPO_ROOT;
+  for (const location of leaseLocations(cwd, storeDir, repoRoot)) {
+    if (!location.marker) return location;
+    try {
+      if (fs.statSync(location.marker, { throwIfNoEntry: false })) return location;
+    } catch (err) {
+      throw new LeaseStoreError(`Cannot inspect ${location.marker}: ${err.message}`, err);
+    }
+  }
 }
 
 function resolveRealPathBestEffort(inputPath) {
   if (typeof inputPath !== 'string' || inputPath.length === 0 || !isNativeAbsolutePath(inputPath)) {
     return inputPath;
   }
-  const normalized = path.normalize(inputPath);
   const tail = [];
-  let cur = normalized;
+  let cur = inputPath;
   for (let i = 0; i < 128; i += 1) {
     try {
-      const real = fs.realpathSync(cur);
+      // The JS realpath implementation folds ".." before following symlinks.
+      // Let the OS resolve the existing prefix in filesystem traversal order.
+      const real = fs.realpathSync.native(cur);
       return tail.length > 0 ? path.join(real, ...tail.reverse()) : real;
     } catch {
       const parent = path.dirname(cur);
@@ -279,6 +293,36 @@ function readLeaseFileSync(filePath, { retryTransient = true } = {}) {
   throw new LeaseStoreError(`Unreadable lease file ${filePath}: ${lastErr?.message ?? 'timeout'}`, lastErr);
 }
 
+// Publish a nonempty directory atomically. Removing a specific owner's
+// marker cannot remove a successor's marker, and rmdir cannot remove a
+// nonempty successor even if a waiter pauses between these two calls.
+function removeLock(lockPath, marker) {
+  if (marker) {
+    try { fs.rmdirSync(path.join(lockPath, marker)); } catch (err) {
+      if (err.code !== 'ENOENT') return;
+    }
+  }
+  try { fs.rmdirSync(lockPath); } catch {}
+}
+
+function reapAbandonedLock(lockPath) {
+  try {
+    const markers = fs.readdirSync(lockPath);
+    if (!markers.length) return removeLock(lockPath);
+    if (markers.length !== 1 || Date.now() - fs.statSync(lockPath).mtimeMs <= STALE_LOCK_MS) return;
+    const [marker] = markers;
+    const match = /^([1-9]\d*)-[a-f0-9-]{36}$/.exec(marker);
+    if (!match) return;
+    try {
+      process.kill(Number(match[1]), 0); // Existence probe only.
+    } catch (err) {
+      if (err.code === 'ESRCH') removeLock(lockPath, marker);
+    }
+  } catch (err) {
+    if (err.code !== 'ENOENT') throw new LeaseStoreError(`Cannot inspect reclaim lock ${lockPath}: ${err.message}`, err);
+  }
+}
+
 export class FsClaimStore {
   /**
    * @param {string} storeDir
@@ -426,38 +470,36 @@ export class FsClaimStore {
 
   _withReclaimLock(canonicalPath, fn) {
     const lockPath = this._reclaimLockPath(canonicalPath);
-    const maxAttempts = 80;
-    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
-      let fd;
-      try {
-        fd = fs.openSync(lockPath, 'wx');
-      } catch (err) {
-        if (err && err.code === 'EEXIST') {
-          try {
-            const st = fs.statSync(lockPath);
-            if (Date.now() - st.mtimeMs > STALE_LOCK_MS) {
-              try { fs.unlinkSync(lockPath); } catch {}
-            }
-          } catch {}
+    const marker = `${process.pid}-${randomUUID()}`;
+    const pending = path.join(this.locksDir, marker);
+    let acquired = false;
+    try {
+      fs.mkdirSync(pending);
+      fs.mkdirSync(path.join(pending, marker));
+      for (let attempt = 0; attempt < 80; attempt += 1) {
+        try {
+          fs.renameSync(pending, lockPath);
+          acquired = true;
+          break;
+        } catch (err) {
+          // Windows reports EPERM when the destination directory exists.
+          if (!['EEXIST', 'ENOTEMPTY', 'EPERM', 'EACCES'].includes(err.code)) throw err;
+          reapAbandonedLock(lockPath);
           sleepMsSync(3);
-          continue;
         }
-        throw new LeaseStoreError(`Failed acquiring reclaim lock ${lockPath}: ${err?.message ?? err}`, err);
       }
-
-      try {
-        fs.writeSync(fd, `${process.pid}\n`);
-        fs.closeSync(fd);
-        fd = undefined;
-        return fn();
-      } finally {
-        if (fd !== undefined) {
-          try { fs.closeSync(fd); } catch {}
-        }
-        try { fs.unlinkSync(lockPath); } catch {}
-      }
+    } catch (err) {
+      throw new LeaseStoreError(`Failed acquiring reclaim lock ${lockPath}: ${err.message}`, err);
+    } finally {
+      if (!acquired) removeLock(pending, marker);
     }
-    return { contended: true };
+    if (!acquired) return { contended: true };
+
+    try {
+      return fn();
+    } finally {
+      removeLock(lockPath, marker);
+    }
   }
 
   _acquireSinglePath(canonicalPath, { owner, leaseId, ttlSeconds, nowMs, expiresAtMs }) {
@@ -577,6 +619,14 @@ export class FsClaimStore {
         });
         acquired.push(rec);
       }
+      this._appendLog(KIND_CLAIM_REQUESTED, {
+        paths: canonical,
+        owner: validOwner,
+        leaseId,
+        ttlSeconds: validTtl,
+        nowMs,
+        expiresAtMs,
+      });
     } catch (err) {
       for (const rec of acquired) {
         try {
@@ -589,15 +639,6 @@ export class FsClaimStore {
       }
       throw err;
     }
-
-    this._appendLog(KIND_CLAIM_REQUESTED, {
-      paths: canonical,
-      owner: validOwner,
-      leaseId,
-      ttlSeconds: validTtl,
-      nowMs,
-      expiresAtMs,
-    });
 
     return {
       leaseId,
@@ -770,26 +811,27 @@ export class FsClaimStore {
         try {
           fs.unlinkSync(leaseFile);
         } catch (err) {
-          if (!err || err.code !== 'ENOENT') {
-            throw new LeaseStoreError(`Failed releasing lease ${leaseFile}: ${err?.message ?? err}`, err);
-          }
+          if (err?.code === 'ENOENT') return false;
+          throw new LeaseStoreError(`Failed releasing lease ${leaseFile}: ${err?.message ?? err}`, err);
         }
         return true;
       });
       if (lockRes && lockRes.contended) {
         throw new LeaseStoreError(`Could not acquire lock to release ${rec.path}`);
       }
-      releasedPaths.push(rec.path);
+      if (lockRes === true) releasedPaths.push(rec.path);
     }
 
-    this._appendLog(KIND_CLAIM_RELEASED, {
-      paths: releasedPaths,
-      owner: validOwner,
-      leaseId,
-      ttlSeconds: matches[0].ttlSeconds,
-      nowMs,
-      expiresAtMs: nowMs,
-    });
+    if (releasedPaths.length) {
+      this._appendLog(KIND_CLAIM_RELEASED, {
+        paths: releasedPaths,
+        owner: validOwner,
+        leaseId,
+        ttlSeconds: matches[0].ttlSeconds,
+        nowMs,
+        expiresAtMs: nowMs,
+      });
+    }
 
     return { leaseId, owner: validOwner, paths: releasedPaths, releasedAtMs: nowMs };
   }
@@ -822,7 +864,7 @@ export class FsClaimStore {
     if (canonical.length === 0) return null;
     const holders = new Set();
     for (const p of canonical) {
-      const rec = this.getLease(p);
+      const rec = this.getLeaseByCanonical(p);
       if (!rec) return null;
       holders.add(rec.owner);
     }

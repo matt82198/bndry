@@ -530,8 +530,9 @@ test('contract suite passes on FsClaimStore and FAILS on a rubber-stamp store th
   });
 });
 
+const forbidden = /\b(aesop|conductor3|ui-inbox|lane-holdings|OUTCOMES-LEDGER)\b|(?:[a-z]:[\\/]+Users[\\/]+|(?:^|[^\w/])\/(?:home|Users)\/)[^\\/\s]+/i;
+
 test('package files contain zero aesop-specific or personal-path references', () => {
-  const forbidden = /\b(aesop|conductor3|ui-inbox|lane-holdings|OUTCOMES-LEDGER)\b/i;
   const walk = (dir) => {
     const out = [];
     for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
@@ -543,8 +544,208 @@ test('package files contain zero aesop-specific or personal-path references', ()
   };
   for (const file of walk(PLUGIN_DIR)) {
     const text = fs.readFileSync(file, 'utf8');
-    assert.doesNotMatch(text, forbidden, `Forbidden repo-specific reference found in ${file}`);
+    assert.doesNotMatch(text, forbidden, `Forbidden reference found in ${file}`);
   }
+});
+
+function pluginCheck(options) {
+  let check;
+  plugin.register((event, ...args) => {
+    if (event === 'tool.check') check = args.at(-1);
+  }, options);
+  return check;
+}
+
+const pluginFs = {
+  stat: (p) => fs.statSync(p),
+  read: (p) => fs.readFileSync(p, 'utf8'),
+};
+
+test('R1: default CLI and both guards share a Git worktree root across directories', async () => {
+  await withTempDirAsync(async (repo) => {
+    const src = path.join(repo, 'src');
+    fs.mkdirSync(src);
+    fs.writeFileSync(path.join(repo, '.git'), 'gitdir: elsewhere\n');
+    const first = captureCli(['claim', 'app.ts', '--owner', 'a', '--json'], { cwd: src, env: {} });
+    assert.equal(first.code, 0);
+    const second = captureCli(['claim', 'src/app.ts', '--owner', 'b'], { cwd: repo, env: {} });
+    assert.equal(second.code, 1, 'second claim exit ' + second.code);
+    assert.deepEqual(JSON.parse(first.stdout).lease.paths, ['src/app.ts']);
+    for (const [cwd, file_path] of [[src, 'app.ts'], [repo, 'src/app.ts']]) {
+      const event = { tool: 'Edit', args: { file_path }, cwd, session_id: 'b' };
+      assert.equal(evaluatePreToolUse(event, { env: {} }).holder, 'a');
+      const verdict = await pluginCheck({ env: {} })({ fs: pluginFs }, event);
+      assert.match(verdict.reason, /leased by a /);
+    }
+  });
+});
+
+test('R2: sandbox loads register.js without a sibling module', async () => {
+  const source = fs.readFileSync(path.join(PLUGIN_DIR, 'hooks/register.js'));
+  const isolated = await import('data:text/javascript;base64,' + source.toString('base64'));
+  assert.equal(typeof isolated.register, 'function');
+  assert.equal(isolated.leaseKeyForPath('é'), createHash('sha256').update('é').digest('hex'));
+});
+
+test('R3: tool.check passes through without issuing allow', async () => {
+  const check = pluginCheck({ storeDir: 'store', env: {} });
+  const api = { fs: { stat: () => undefined } };
+  for (const tool of ['Read', 'Edit', 'Write']) {
+    const event = { tool, args: { file_path: 'a' } };
+    assert.equal(await check(api, event), undefined);
+    const downstream = { decision: 'ask' };
+    assert.equal(await check(api, event, () => downstream), downstream);
+  }
+});
+
+test('R4: POSIX resolves a symlink before .. for existing and new files', (t) => {
+  withTempDir((dir) => {
+    const target = path.join(dir, 'target');
+    const child = path.join(target, 'child');
+    fs.mkdirSync(child, { recursive: true });
+    fs.writeFileSync(path.join(target, 'existing'), 'content');
+    const link = path.join(dir, 'link');
+    if (process.platform === 'win32') {
+      // Model POSIX lookup order at the filesystem boundary on Windows.
+      const native = fs.realpathSync.native;
+      t.mock.method(fs.realpathSync, 'native', (p) => native(p.replace(link, child)));
+    } else {
+      fs.symlinkSync(child, link);
+    }
+    const store = new FsClaimStore(path.join(dir, 'store'));
+    for (const name of ['existing', 'new']) {
+      const alias = link + '/../' + name;
+      store.claim([path.join(target, name)], 'a');
+      assert.throws(() => store.claim([alias], 'b'), ClaimConflict);
+      assert.equal(store.holder([path.join(dir, name)]), null);
+    }
+  });
+});
+
+test('R5: an old but live reclaim lock excludes another waiter', () => {
+  withTempDir((dir) => {
+    const store = new FsClaimStore(dir);
+    store._ensureDirs();
+    store._withReclaimLock('a', () => {
+      fs.utimesSync(store._reclaimLockPath('a'), 1, 1);
+      const result = store._withReclaimLock('a', () => assert.fail('two simultaneous lock holders'));
+      assert.deepEqual(result, { contended: true });
+    });
+  });
+});
+
+test('R5: a crashed holder can be reclaimed and delayed cleanup preserves its successor', () => {
+  withTempDir((dir) => {
+    const store = new FsClaimStore(dir);
+    store._ensureDirs();
+    const lock = store._reclaimLockPath('a');
+    const child = spawnSync(process.execPath, ['--input-type=module', '-e', `
+      import { FsClaimStore } from './lib/lease-store.mjs';
+      new FsClaimStore(process.argv[1])._withReclaimLock('a', () => process.exit(17));
+    `, dir], { cwd: PLUGIN_DIR, encoding: 'utf8' });
+    assert.equal(child.status, 17, child.stderr);
+    fs.utimesSync(lock, 1, 1);
+    const result = store._withReclaimLock('a', () => {
+      // Swap in a fresh lock of the store's own format before finally runs.
+      fs.renameSync(lock, lock + '.old');
+      store._withReclaimLock('b', () => fs.renameSync(store._reclaimLockPath('b'), lock));
+      assert.ok(fs.existsSync(lock));
+      return 'reclaimed';
+    });
+    assert.equal(result, 'reclaimed');
+    assert.ok(fs.existsSync(lock), 'delayed cleanup deleted the successor lock');
+  });
+});
+
+test('R6: package reference detector rejects personal home paths', () => {
+  for (const sample of ['C:\\Users\\example\\file', 'D:/Users/example', '/home/example', '/Users/example']) {
+    assert.match(sample, forbidden);
+  }
+  assert.doesNotMatch('src/users/list.js', forbidden);
+});
+
+test('R7: plugin and standalone guards use the same environment overrides', async () => {
+  await withTempDirAsync(async (repo) => {
+    const cwd = path.join(repo, 'src');
+    fs.mkdirSync(cwd);
+    const env = { BNDRY_REPO_ROOT: repo, BNDRY_LEASE_DIR: path.join(repo, 'shared') };
+    const event = { tool: 'Write', cwd, args: { file_path: 'app.ts' }, session_id: 'b' };
+    assert.equal(captureCli(['claim', 'app.ts', '--owner', 'a'], { env, cwd }).code, 0);
+    assert.equal(evaluatePreToolUse(event, { env }).holder, 'a');
+    const api = { fs: pluginFs, env: { get: (name) => ({ value: env[name] }) } };
+    for (const verdict of [await pluginCheck({ env })({ fs: pluginFs }, event), await pluginCheck()(api, event)]) {
+      assert.equal(verdict?.decision, 'deny');
+      assert.match(verdict.reason, /leased by a /);
+    }
+  });
+});
+
+test('R8: log write failure rolls back every acquired path', (t) => {
+  withTempDir((dir) => {
+    const store = new FsClaimStore(dir);
+    const rename = fs.renameSync;
+    t.mock.method(fs, 'renameSync', (from, to) => {
+      if (path.dirname(to) === store.logDir) throw new Error('log write failed');
+      return rename(from, to);
+    });
+    assert.throws(() => store.claim(['a', 'b'], 'owner'), /log write failed/);
+    assert.deepEqual(store.list().map((r) => r.path), []);
+  });
+});
+
+test('R9: release returns and logs only paths it removed', () => {
+  withTempDir((dir) => {
+    let now = 1000;
+    const store = new FsClaimStore(dir, { clock: () => now });
+    const lease = store.claim(['a', 'b'], 'old', 1);
+    const lock = store._withReclaimLock.bind(store);
+    store._withReclaimLock = (p, fn) => {
+      store._withReclaimLock = lock;
+      now += 1000;
+      store.claim(['a'], 'new');
+      return lock(p, fn);
+    };
+    const result = store.release(lease.leaseId, 'old');
+    assert.deepEqual(result.paths, ['b']);
+    assert.equal(store.holder(['a']), 'new');
+    const logs = fs.readdirSync(store.logDir).map((name) => JSON.parse(fs.readFileSync(path.join(store.logDir, name))));
+    assert.deepEqual(logs.find((r) => r.kind === 'claim_released').paths, ['b']);
+  });
+});
+
+test('R10: holder looks up repo-relative keys once from a subdirectory', () => {
+  withTempDir((repoRoot) => {
+    const cwd = path.join(repoRoot, 'src');
+    fs.mkdirSync(cwd);
+    const store = new FsClaimStore(path.join(repoRoot, 'store'), { repoRoot, cwd });
+    store.claim(['a', 'b'], 'owner');
+    assert.equal(store.holder(['a', 'b']), 'owner');
+  });
+});
+
+test('R11: extended Windows paths share keys and UNC roots stay distinct', () => {
+  assert.equal(canonicalClaimPath('\\\\?\\C:\\Repo\\A.ts', { repoRoot: 'c:/repo' }), 'a.ts');
+  assert.equal(canonicalClaimPath('\\\\?\\UNC\\Server\\Share\\X'), '//server/share/x');
+  assert.equal(canonicalClaimPath('\\\\server\\share\\..\\x'), '//server/share/x');
+  assert.notEqual(canonicalClaimPath('\\\\server\\share\\x'), canonicalClaimPath('/server/share/x'));
+});
+
+test('R11: sandbox uses resolved paths for existing files and new files under aliases', async () => {
+  await withTempDirAsync(async (storeDir) => {
+    const store = new FsClaimStore(storeDir);
+    store.claim(['c:/repo/real/a', 'c:/repo/real/new'], 'owner');
+    const api = { fs: { ...pluginFs, stat(p, options) {
+      if (!options?.resolve) return pluginFs.stat(p);
+      if (p === 'c:/repo/link/new') return undefined;
+      return { value: { realPath: p.replace('/link', '/real') } };
+    } } };
+    const check = pluginCheck({ storeDir, env: {} });
+    for (const file_path of ['c:/repo/link/a', 'c:/repo/link/new']) {
+      const result = await check(api, { tool: 'Write', args: { file_path }, session_id: 'other' });
+      assert.equal(result?.decision, 'deny');
+      assert.match(result.reason, /leased by owner/);
+    }
+  });
 });
 
 test('F1: relative vs absolute paths and subdirectory cwd collide and are guarded consistently', async () => {

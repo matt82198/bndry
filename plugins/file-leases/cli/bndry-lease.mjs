@@ -13,6 +13,7 @@ import {
   LeaseNotFoundError,
   LeaseOwnershipError,
   LeaseStoreError,
+  resolveLeaseLocation,
 } from '../lib/lease-store.mjs';
 
 const USAGE = `Usage:
@@ -131,12 +132,11 @@ export function runCli(argv, io = {}) {
     return code;
   };
 
-  const storeDir = flags.store ?? env.BNDRY_LEASE_DIR ?? path.join(cwd, '.bndry', 'leases');
-  const repoRoot = flags.repoRoot ?? env.BNDRY_REPO_ROOT ?? null;
   const owner = flags.owner ?? env.BNDRY_LEASE_OWNER ?? null;
   const ttlSeconds = flags.ttl !== null && flags.ttl !== undefined ? Number(flags.ttl) : DEFAULT_TTL_SECONDS;
 
   try {
+    const { storeDir, repoRoot } = resolveLeaseLocation(cwd, { storeDir: flags.store, repoRoot: flags.repoRoot }, env);
     const store = new FsClaimStore(storeDir, {
       clock: io.clock,
       repoRoot,

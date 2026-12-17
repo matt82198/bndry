@@ -2,8 +2,7 @@
 // Denies Edit and Write on paths leased by another session, and fails closed
 // whenever the lease store is unreadable or corrupt.
 
-import path from 'node:path';
-import { FsClaimStore, DEFAULT_TTL_SECONDS } from './lease-store.mjs';
+import { FsClaimStore, DEFAULT_TTL_SECONDS, resolveLeaseLocation } from './lease-store.mjs';
 import { canonicalClaimPath } from './paths.mjs';
 
 export const GUARDED_TOOLS = Object.freeze(['Edit', 'Write']);
@@ -17,12 +16,6 @@ function joinWithCwd(cwd, rawPath) {
   const normCwd = String(cwd).replace(/\\/g, '/').replace(/\/+$/, '');
   const normRel = String(rawPath).replace(/\\/g, '/');
   return `${normCwd}/${normRel}`;
-}
-
-function resolveStoreDir(options, cwd, env) {
-  if (options.storeDir) return options.storeDir;
-  if (env && env.BNDRY_LEASE_DIR) return env.BNDRY_LEASE_DIR;
-  return path.join(cwd || process.cwd(), '.bndry', 'leases');
 }
 
 function formatClaimCommand(rawPath, sessionId) {
@@ -65,10 +58,8 @@ export function evaluatePreToolUse(input, options = {}) {
     input.session_id ?? input.sessionId ?? input.agentId ?? env?.CLAUDE_SESSION_ID ?? env?.BNDRY_LEASE_OWNER ?? '',
   ).trim();
 
-  const storeDir = resolveStoreDir(options, cwd, env);
-  const repoRoot = options.repoRoot ?? env?.BNDRY_REPO_ROOT ?? null;
-
   try {
+    const { storeDir, repoRoot } = resolveLeaseLocation(cwd, options, env);
     const store = new FsClaimStore(storeDir, {
       clock: options.clock,
       repoRoot,
