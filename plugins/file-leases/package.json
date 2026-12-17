@@ -1,0 +1,51 @@
+{
+  "name": "@bndry.dev/file-leases",
+  "version": "0.1.0",
+  "description": "Atomic filesystem file-path leases for parallel coding agents: exclusive claims, host-independent path canonicalization, CLI, and fail-closed Edit/Write guard. Zero dependencies, no network.",
+  "license": "MIT",
+  "type": "module",
+  "bin": {
+    "bndry-lease": "./cli/bndry-lease.mjs"
+  },
+  "exports": {
+    ".": "./hooks/register.js",
+    "./hooks/register.js": "./hooks/register.js",
+    "./hooks/pre-tool-use.mjs": "./hooks/pre-tool-use.mjs",
+    "./store": "./lib/lease-store.mjs",
+    "./paths": "./lib/paths.mjs",
+    "./hook": "./lib/hook.mjs"
+  },
+  "author": "Matt Culliton",
+  "homepage": "https://bndry.dev/registry",
+  "bugs": {
+    "url": "https://github.com/matt82198/bndry/issues"
+  },
+  "keywords": [
+    "bndry",
+    "claude-code",
+    "claude-code-plugin",
+    "ai-agents",
+    "file-leases",
+    "locks",
+    "fail-closed"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/matt82198/bndry.git",
+    "directory": "plugins/file-leases"
+  },
+  "files": [
+    ".claude-plugin/plugin.json",
+    "cli/bndry-lease.mjs",
+    "hooks/hooks.json",
+    "hooks/pre-tool-use.mjs",
+    "hooks/register.js",
+    "lib/hook.mjs",
+    "lib/lease-store.mjs",
+    "lib/paths.mjs"
+  ],
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
+  }
+}
