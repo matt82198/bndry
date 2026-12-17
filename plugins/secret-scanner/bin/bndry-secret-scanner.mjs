@@ -9,7 +9,7 @@
 
 import { spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, isAbsolute, join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const BIN_DIR = dirname(fileURLToPath(import.meta.url));
@@ -204,14 +204,6 @@ function detectBypassInCommand(command) {
   return null;
 }
 
-function extractGitCRepo(segment, fallbackCwd) {
-  const m = segment.match(/\bgit(?:\.exe)?\s+(?:[^\n;|&]*?\s)?-C\s+(?:"([^"]+)"|'([^']+)'|(\S+))/i);
-  if (!m) return fallbackCwd;
-  const raw = m[1] ?? m[2] ?? m[3] ?? "";
-  if (!raw) return fallbackCwd;
-  return isAbsolute(raw) ? resolve(raw) : resolve(fallbackCwd, raw);
-}
-
 function splitCommandSegments(command) {
   const segments = [];
   let cur = "";
@@ -252,6 +244,117 @@ function splitCommandSegments(command) {
   }
   if (cur.trim()) segments.push(cur.trim());
   return segments;
+}
+
+// Keep quoted paths and option values together. Never evaluate shell input.
+function gitInvocation(segment, powershell) {
+  const tokens = segment.match(/(?:[^\s"'\\]+|\\.|"[^"\\]*(?:\\.[^"\\]*)*"|'[^']*')+/g) || [];
+  const argv = tokens.map((word) => word.replace(/'([^']*)'|"((?:\\.|[^"\\])*)"|\\(.)/g,
+    (raw, single, double, escaped) => single ?? double?.replace(/\\(["\\])/g, "$1") ?? (powershell ? raw : escaped)));
+  const git = argv.findIndex((arg) => /(?:^|[/\\])git(?:\.exe)?$/i.test(arg));
+  if (git < 0) return null;
+  const dirs = [];
+  for (let i = git + 1; i < argv.length; i++) {
+    if (argv[i] === "-C") {
+      dirs.push(argv[++i]);
+    } else if (argv[i].startsWith("-C")) {
+      dirs.push(argv[i].slice(2));
+    } else if (["-c", "--git-dir", "--work-tree", "--namespace", "--config-env"].includes(argv[i])) {
+      i++;
+    } else if (!argv[i].startsWith("-")) {
+      return { verb: argv[i].toLowerCase(), args: argv.slice(i + 1), dirs };
+    }
+  }
+  return null;
+}
+
+function commitTargets(args) {
+  const paths = [];
+  let all = false;
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === "--") {
+      paths.push(...args.slice(i + 1));
+      break;
+    }
+    if (arg === "--dry-run" || arg === "--help") return null;
+    if (/^--(message|file|author|date|reuse-message|reedit-message|fixup|squash|cleanup|trailer|template)$/.test(arg)) {
+      i++;
+    } else if (arg === "--all" || /^--pathspec-from-file(=|$)/.test(arg)) {
+      all = true;
+    } else if (/^-[^-]/.test(arg)) {
+      // -am consumes the next word, while -amMessage carries its own value.
+      for (let j = 1; j < arg.length; j++) {
+        const flag = arg[j];
+        if (flag === "a") all = true;
+        if ("mFCct".includes(flag)) {
+          if (j === arg.length - 1) i++;
+          break;
+        }
+      }
+    } else if (!arg.startsWith("-")) {
+      paths.push(arg);
+    }
+  }
+  // A path supplied by shell expansion cannot be matched literally before execution.
+  if (paths.some((path) => /[$\x60{}]/.test(path))) all = true;
+  return { all, paths: all ? [] : paths };
+}
+
+function pushTargets(args) {
+  const refs = [];
+  const prefixes = [];
+  let remote;
+  let options = true;
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (options && arg === "--") {
+      options = false;
+    } else if (options && arg.startsWith("-")) {
+      if (["--dry-run", "-n", "--delete", "-d", "--help"].includes(arg)) return null;
+      if (arg === "--all" || arg === "--branches") prefixes.push("refs/heads/");
+      if (arg === "--mirror") prefixes.push("refs/");
+      if (arg === "--tags") prefixes.push("refs/tags/");
+      if (arg === "--repo") remote = args[++i];
+      if (arg.startsWith("--repo=")) remote = arg.slice(7);
+      if (["-o", "--push-option", "--receive-pack", "--exec"].includes(arg)) i++;
+    } else if (remote === undefined) {
+      remote = arg;
+    } else {
+      refs.push(arg.replace(/^\+/, ""));
+    }
+  }
+  return { remote, refs, prefixes };
+}
+
+function resolveCommit(repoDir, ref) {
+  const rev = runGit(repoDir, ["rev-parse", "--verify", "--quiet", "--end-of-options", ref + "^{commit}"]);
+  return rev.status === 0 && HEX_SHA_RE.test(rev.stdout.trim()) ? rev.stdout.trim() : null;
+}
+
+function pushRanges(repoDir, { remote, refs, prefixes }) {
+  const implicit = !refs.length && !prefixes.length;
+  const specs = implicit ? ["HEAD"] : [...refs];
+  if (prefixes.length) {
+    const listing = runGit(repoDir, ["for-each-ref", "--format=%(refname)", ...prefixes]);
+    if (listing.status !== 0) return null;
+    specs.push(...listing.stdout.split(/\r?\n/).filter(Boolean));
+  }
+  const ranges = new Set();
+  for (const spec of specs) {
+    const [source, destination = source] = spec.split(":");
+    if (!source && destination) continue; // deletion
+    if (!source || source.includes("*")) return null;
+    const tip = resolveCommit(repoDir, source);
+    if (!tip) return null;
+    // The checked-out branch's upstream says nothing about a different source.
+    const branch = destination.replace(/^refs\/heads\//, "");
+    const tracking = implicit ? "@{u}" : "refs/remotes/" + remote + "/" + branch;
+    const base = resolveCommit(repoDir, tracking) ||
+      (remote && remote !== "origin" ? EMPTY_TREE_SHA : resolveDefaultBaseSha(repoDir, tip));
+    if (base !== tip) ranges.add(base + ".." + tip);
+  }
+  return ranges;
 }
 
 function emitPreToolUse(decision, reason) {
@@ -305,17 +408,18 @@ function handlePreToolUse() {
     if (/\bgit(?:\.exe)?\b[^\n;|&]*\badd\b/i.test(unq)) {
       sawGitAdd = true;
     }
-    if (/\bgit(?:\.exe)?\b[^\n;|&]*\bcommit\b/i.test(words)) {
-      // A --dry-run/--help consumed as the -m/-F value is a message, not a flag.
-      const flagWords = words.replace(/(?:^|\s)-[mF]\s+\S+/g, " ");
-      if (/\s--(?:dry-run|help)\b/i.test(flagWords)) continue;
+    if (!/\bgit(?:\.exe)?\b[^\n;|&]*\b(?:commit|push)\b/i.test(words)) continue;
+    const invocation = gitInvocation(seg, toolName === "PowerShell");
+    if (invocation?.verb === "commit") {
+      const targets = commitTargets(invocation.args);
+      if (!targets) continue;
       if (sawGitAdd) sawGitAddBeforeCommit = true;
-      const autoStage = /(?:^|\s)(?:--all|-[a-z]*a[a-z]*)(?:\s|$)/i.test(words);
-      actions.push({ kind: "commit", segment: seg, autoStage });
-    }
-    if (/\bgit(?:\.exe)?\b[^\n;|&]*\bpush\b/i.test(words)) {
-      if (/(?:^|\s)(?:--dry-run|-n|--delete|-d|--help)(?:\s|$)/i.test(words)) continue;
-      actions.push({ kind: "push", segment: seg });
+      actions.push({ kind: "commit", dirs: invocation.dirs, ...targets });
+    } else if (invocation?.verb === "push") {
+      const targets = pushTargets(invocation.args);
+      if (targets) actions.push({ kind: "push", dirs: invocation.dirs, ...targets });
+    } else {
+      return emitPreToolUse("deny", "Cannot determine git commit or push targets (fail-closed).");
     }
   }
 
@@ -345,7 +449,7 @@ function handlePreToolUse() {
   }
 
   for (const action of actions) {
-    const repoDir = extractGitCRepo(action.segment, baseCwd);
+    const repoDir = resolve(baseCwd, ...action.dirs);
     if (!existsSync(repoDir)) {
       return emitPreToolUse(
         "deny",
@@ -354,17 +458,19 @@ function handlePreToolUse() {
     }
 
     if (action.kind === "commit") {
-      if (action.autoStage) {
-        const stagedFiles = runGit(repoDir, ["diff", "--cached", "--name-only", "--diff-filter=d"]);
-        const modFiles = runGit(repoDir, ["diff", "--name-only", "--diff-filter=d"]);
-        if (stagedFiles.error || stagedFiles.status !== 0 || modFiles.error || modFiles.status !== 0) {
+      if (action.all || action.paths.length) {
+        const root = runGit(repoDir, ["rev-parse", "--show-toplevel"]);
+        const diff = ["diff", "--name-only", "-z", "--diff-filter=d", "--no-relative"];
+        const stagedFiles = runGit(repoDir, [...diff, "--cached"]);
+        const modFiles = runGit(repoDir, [...diff, "--", ...action.paths]);
+        if (root.status !== 0 || stagedFiles.status !== 0 || modFiles.status !== 0) {
           return emitPreToolUse(
             "deny",
-            "Blocked by @bndry.dev/secret-scanner: failed to enumerate staged/modified files for git commit -a (fail-closed).",
+            "Blocked by @bndry.dev/secret-scanner: failed to enumerate staged/modified files for git commit (fail-closed).",
           );
         }
-        const stagedList = stagedFiles.stdout.split(/\r?\n/).filter(Boolean);
-        const modList = modFiles.stdout.split(/\r?\n/).filter(Boolean);
+        const stagedList = stagedFiles.stdout.split("\0").filter(Boolean);
+        const modList = modFiles.stdout.split("\0").filter(Boolean);
         if (stagedList.length === 0 && modList.length === 0) {
           return emitPreToolUse(
             "deny",
@@ -379,7 +485,7 @@ function handlePreToolUse() {
           }
         }
         if (modList.length > 0) {
-          const absPaths = modList.map((rel) => join(repoDir, rel));
+          const absPaths = modList.map((rel) => join(root.stdout.trimEnd(), rel));
           const res = runPythonScanner(pyBin, ["--repo", repoDir, ...absPaths], { cwd: repoDir });
           if (res.error || res.status !== 0) {
             const detail = `${res.stdout || ""}\n${res.stderr || ""}`.trim().slice(0, 800);
@@ -394,31 +500,18 @@ function handlePreToolUse() {
         }
       }
     } else if (action.kind === "push") {
-      const headRes = runGit(repoDir, ["rev-parse", "--verify", "HEAD"]);
-      if (headRes.error || headRes.status !== 0 || !headRes.stdout.trim()) {
-        return emitPreToolUse(
-          "deny",
-          "Blocked by @bndry.dev/secret-scanner: cannot resolve HEAD for git push scan (fail-closed).",
+      const ranges = pushRanges(repoDir, action);
+      if (!ranges) return emitPreToolUse("deny", "Cannot resolve git push sources (fail-closed).");
+      for (const range of ranges) {
+        const res = runPythonScanner(
+          pyBin,
+          ["--range", range, "--require-files-when-commits", "--repo", repoDir],
+          { cwd: repoDir },
         );
-      }
-      const headSha = headRes.stdout.trim();
-      const upstream = runGit(repoDir, ["rev-parse", "--verify", "--quiet", "@{u}"]);
-      const baseSha =
-        !upstream.error && upstream.status === 0 && upstream.stdout.trim()
-          ? upstream.stdout.trim()
-          : resolveDefaultBaseSha(repoDir, headSha);
-      if (baseSha === headSha) {
-        continue;
-      }
-      const range = `${baseSha}..${headSha}`;
-      const res = runPythonScanner(
-        pyBin,
-        ["--range", range, "--require-files-when-commits", "--repo", repoDir],
-        { cwd: repoDir },
-      );
-      if (res.error || res.status !== 0) {
-        const detail = `${res.stdout || ""}\n${res.stderr || ""}`.trim().slice(0, 800);
-        return emitPreToolUse("deny", `Blocked by @bndry.dev/secret-scanner (pre-push range ${range}):\n${detail}`);
+        if (res.error || res.status !== 0) {
+          const detail = `${res.stdout || ""}\n${res.stderr || ""}`.trim().slice(0, 800);
+          return emitPreToolUse("deny", `Blocked by @bndry.dev/secret-scanner (pre-push range ${range}):\n${detail}`);
+        }
       }
     }
   }
