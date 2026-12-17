@@ -15,8 +15,8 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
-const PLUGINS = ['hook-guidance', 'permissions', 'maps', 'review-workflow', 'secret-scanner'];
-const BASE_EXPECTED_FILES = [
+const PLUGINS = ['hook-guidance', 'permissions', 'maps', 'review-workflow'];
+const EXPECTED_FILES = [
   '.claude-plugin/plugin.json',
   'LICENSE',
   'README.md',
@@ -24,14 +24,6 @@ const BASE_EXPECTED_FILES = [
   'hooks/register.js',
   'package.json',
 ];
-const EXPECTED_FILES_BY_PLUGIN = {
-  'secret-scanner': [
-    ...BASE_EXPECTED_FILES,
-    'bin/bndry-secret-scanner.mjs',
-    'bin/scan-runner.py',
-    'vendor/secret_scan.py',
-  ].sort(),
-};
 
 const args = process.argv.slice(2);
 const validateOnly = args.includes('--validate-only');
@@ -86,9 +78,8 @@ try {
     const pack = must(`npm pack ${pkg.name}@${pkg.version}`, 'npm', ['pack', '--ignore-scripts', '--json', '--pack-destination', work], dir);
     const [info] = JSON.parse(pack.stdout);
     const listed = info.files.map(f => f.path).sort();
-    const expectedFiles = EXPECTED_FILES_BY_PLUGIN[name] ?? BASE_EXPECTED_FILES;
-    if (JSON.stringify(listed) !== JSON.stringify(expectedFiles)) {
-      console.error(`FAIL ${pkg.name}: tarball holds ${JSON.stringify(listed)}, expected ${JSON.stringify(expectedFiles)}`);
+    if (JSON.stringify(listed) !== JSON.stringify(EXPECTED_FILES)) {
+      console.error(`FAIL ${pkg.name}: tarball holds ${JSON.stringify(listed)}, expected ${JSON.stringify(EXPECTED_FILES)}`);
       process.exit(1);
     }
     const depField = [

@@ -1,2 +1,0 @@
-# Preserve vendored scanner bytes verbatim across Windows and Linux checkouts.
-plugins/secret-scanner/vendor/secret_scan.py -text
