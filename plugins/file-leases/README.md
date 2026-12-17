@@ -7,6 +7,12 @@ Two concurrent sessions claiming the same file race on a single atomic exclusive
 ## Install
 
 ```bash
+claude plugin install file-leases@bndry
+```
+
+Or install from npm:
+
+```bash
 npm install --save-dev @bndry.dev/file-leases
 ```
 

@@ -23,6 +23,11 @@
       "name": "review-workflow",
       "source": "./plugins/review-workflow",
       "description": "Opt-in workflow hints for Claude Code: independent in-context and blind PR review, and subagent dispatch conventions."
+    },
+    {
+      "name": "file-leases",
+      "source": "./plugins/file-leases",
+      "description": "Atomic filesystem file-path leases for parallel coding agents: exclusive-create claims, host-independent path canonicalization, CLI, and fail-closed Edit/Write guard."
     }
   ],
   "metadata": {
