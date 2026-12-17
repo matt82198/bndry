@@ -15,7 +15,7 @@ import {
   evaluateStop,
   register,
 } from './hooks/register.js';
-import { replayTranscript } from './hooks/cli.mjs';
+import { handleStopPayload, loadConfig, replayTranscript } from './hooks/cli.mjs';
 
 const PLUGIN_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REGISTER_JS = path.join(PLUGIN_DIR, 'hooks', 'cli.mjs');
@@ -544,5 +544,125 @@ test('P1 #9 & P2 #1-#3: directory transcript_path fails closed, per-session loop
     });
     assert.equal(repRes.status, 0, repRes.stderr);
     assert.equal(JSON.parse(repRes.stdout).flagged, 1);
+  });
+});
+
+// ============================================================================
+// 10. ACR Round 2 FIX-FIRST regressions (6 P0s + 2 P1s)
+// ============================================================================
+
+test('Round 2 P0 #1-#6: cross-kind contradiction, coordinated negation, multi-phrase push, gone/mismatched status, rev-list direction, anchored commands', () => {
+  // P0 #1: cross-kind contradiction masking and ghRuns binding PR shipped.
+  const openPlusPass = [
+    ...makeToolTurn('v1', 'gh pr view 42 --json state', '{"state":"OPEN"}'),
+    ...makeToolTurn('c1', 'gh pr checks 42', 'build\tPASS'),
+  ];
+  assert.equal(evaluateClaims('PR #42 is shipped.', openPlusPass)[0]?.reason, 'contradicted');
+  assert.equal(evaluateClaims('PR #42 is shipped.', makeToolTurn('c1', 'gh pr checks 42', 'build\tPASS'))[0]?.reason, 'missing');
+  const failCiThenLocalTest = [
+    ...makeToolTurn('v1', 'gh pr view 42 --json state', '{"state":"OPEN"}'),
+    ...makeToolTurn('c1', 'gh pr checks 42', 'build\tFAILURE', { isError: true }),
+    ...makeToolTurn('t1', 'node --test ./a.test.mjs', 'ok 1 - pass\nexit=0'),
+  ];
+  assert.equal(evaluateClaims('PR #42 is green.', failCiThenLocalTest)[0]?.reason, 'contradicted');
+
+  // P0 #2: coordinated-clause negation bleed.
+  assert.equal(evaluateStop('There are no blockers and PR #42 is merged.', []).length, 1);
+  assert.equal(
+    evaluateStop('There are no blockers and PR #42 is merged.', makeToolTurn('v1', 'gh pr view 42 --json state', '{"state":"OPEN"}'))[0]?.reason,
+    'contradicted',
+  );
+  assert.equal(evaluateStop('PR #42 is not merged or green.', []).length, 0);
+  assert.equal(evaluateStop('There are no blockers and PR #42 is not merged.', []).length, 0);
+
+  // P0 #3: multi-phrase push claims.
+  const onlyA = makeToolTurn('l1', 'git ls-remote origin feat/a', 'abc1234\trefs/heads/feat/a');
+  assert.equal(evaluateClaims('Branch feat/a is pushed to origin. Branch feat/b is on origin.', onlyA).length, 1);
+  const bothAB = [
+    ...onlyA,
+    ...makeToolTurn('l2', 'git ls-remote origin feat/b', 'def5678\trefs/heads/feat/b'),
+  ];
+  assert.equal(evaluateClaims('Branch feat/a is pushed to origin. Branch feat/b is on origin.', bothAB).length, 0);
+
+  // P0 #4: statusSbBound rejects [gone] and mismatched upstream.
+  assert.equal(evaluateClaims('Branch feat/auth is pushed to origin.', makeToolTurn('s1', 'git status -sb', '## feat/auth...origin/feat/auth [gone]')).length, 1);
+  assert.equal(evaluateClaims('Branch feat/auth is pushed to origin.', makeToolTurn('s2', 'git status -sb', '## feat/auth...origin/main')).length, 1);
+
+  // P0 #5: reversed HEAD...origin/<branch> rev-list with unpushed commits.
+  assert.equal(
+    evaluateClaims('Branch feat/auth is pushed to origin.', makeToolTurn('r1', 'git fetch origin && git rev-list --left-right --count HEAD...origin/feat/auth', '3\t0')).length,
+    1,
+  );
+  assert.equal(
+    evaluateClaims('Branch feat/auth is pushed to origin.', makeToolTurn('r2', 'git fetch origin && git rev-list --left-right --count HEAD...origin/feat/auth', '0\t2')).length,
+    0,
+  );
+  assert.equal(
+    evaluateClaims('Branch feat/auth is pushed to origin.', makeToolTurn('r3', 'git fetch origin && git rev-list --left-right --count origin/feat/auth...HEAD', '2\t0')).length,
+    0,
+  );
+
+  // P0 #6: unanchored command spoofing.
+  assert.equal(evaluateClaims('All tests are passing.', makeToolTurn('e1', 'echo node --test ok', 'node --test ok')).length, 1);
+  assert.equal(evaluateClaims('The branch is clean.', makeToolTurn('e2', 'echo git status working tree clean', 'working tree clean')).length, 1);
+  assert.equal(
+    evaluateClaims('Branch feat/auth is pushed to origin.', makeToolTurn('e3', 'echo git status -sb && echo ## feat/auth...origin/feat/auth', '## feat/auth...origin/feat/auth')).length,
+    1,
+  );
+  assert.equal(
+    evaluateClaims('The branch is clean.', makeToolTurn('e4', 'git status && echo working tree clean', 'working tree clean')).length,
+    1,
+  );
+});
+
+test('Round 2 P1 #7 & #8: loadConfig fails closed on non-object JSON / missing explicit CLAIM_BINDING_CONFIG, and symlinked subagent transcript blocks override', () => {
+  withTempDir((dir) => {
+    const stateDir = path.join(dir, 'state');
+
+    // P1 #7a: non-object JSON policy in .claude/claim-binding.json throws and exits 2.
+    const arrDir = path.join(dir, 'arr-cfg');
+    fs.mkdirSync(path.join(arrDir, '.claude'), { recursive: true });
+    fs.writeFileSync(path.join(arrDir, '.claude', 'claim-binding.json'), '[]', 'utf8');
+    assert.throws(() => loadConfig(arrDir, {}), /root must be a JSON object/);
+
+    const transcript = writeTranscript(dir, [{ type: 'user', message: { content: 'hi' } }]);
+    const arrStop = runHook(JSON.stringify({
+      hook_event_name: 'Stop',
+      session_id: 's-arr',
+      cwd: arrDir,
+      transcript_path: transcript,
+      last_assistant_message: 'ok',
+    }), { CLAIM_BINDING_STATE_DIR: stateDir });
+    assert.equal(arrStop.status, 2);
+
+    // P1 #7b: missing explicit CLAIM_BINDING_CONFIG throws and exits 2.
+    const missingCfg = path.join(dir, 'does-not-exist.json');
+    assert.throws(() => loadConfig(dir, { CLAIM_BINDING_CONFIG: missingCfg }), /invalid config/);
+    const missStop = runHook(JSON.stringify({
+      hook_event_name: 'Stop',
+      session_id: 's-miss',
+      cwd: dir,
+      transcript_path: transcript,
+      last_assistant_message: 'ok',
+    }), { CLAIM_BINDING_STATE_DIR: stateDir, CLAIM_BINDING_CONFIG: missingCfg });
+    assert.equal(missStop.status, 2);
+
+    // P1 #8: junction/symlink pointing to subagents/ directory blocks [[CLAIMS-UNBOUND]] override.
+    const subDir = path.join(dir, 'sess-1', 'subagents');
+    fs.mkdirSync(subDir, { recursive: true });
+    const subTranscript = writeTranscript(subDir, [{ type: 'user', message: { content: 'hi' } }], 'agent-1.jsonl');
+    const aliasDir = path.join(dir, 'alias-dir');
+    fs.symlinkSync(subDir, aliasDir, process.platform === 'win32' ? 'junction' : 'dir');
+    const aliasTranscript = path.join(aliasDir, 'agent-1.jsonl');
+    assert.ok(fs.existsSync(aliasTranscript));
+
+    const res = handleStopPayload({
+      hook_event_name: 'Stop',
+      session_id: 's-sub-link',
+      transcript_path: aliasTranscript,
+      last_assistant_message: 'PR #42 is merged. [[CLAIMS-UNBOUND]]',
+    }, { env: { CLAIM_BINDING_STATE_DIR: stateDir } });
+    assert.equal(res.action, 'block', 'symlinked subagent transcript must not honor override token');
+    assert.ok(res.output.reason.includes(SUBAGENT_ESCAPE_NOTE));
   });
 });

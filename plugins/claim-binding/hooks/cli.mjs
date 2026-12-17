@@ -18,6 +18,7 @@ import {
   finalTextFromEntries,
   formatDenialProse,
   formatReplayReport,
+  isSubagentPayload,
   laneEscapeSuffix,
   parseEntries,
   replayTranscriptText,
@@ -94,13 +95,32 @@ function toBoundInt(raw, fallback, min, max) {
 
 export function loadConfig(cwd = '', env = process.env) {
   let fileCfg = {};
-  const cfgPath = env.CLAIM_BINDING_CONFIG || (cwd ? path.join(cwd, '.claude', 'claim-binding.json') : '');
+  const explicitCfg = typeof env.CLAIM_BINDING_CONFIG === 'string' && env.CLAIM_BINDING_CONFIG.trim() !== ''
+    ? env.CLAIM_BINDING_CONFIG.trim()
+    : '';
+  const cfgPath = explicitCfg || (cwd ? path.join(cwd, '.claude', 'claim-binding.json') : '');
   if (cfgPath) {
+    let raw = null;
     try {
-      const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) fileCfg = parsed;
+      raw = fs.readFileSync(cfgPath, 'utf8');
     } catch (err) {
-      if (!err || err.code !== 'ENOENT') throw new Error(`invalid config at ${cfgPath}: ${err.message}`);
+      if (!explicitCfg && err && err.code === 'ENOENT') {
+        raw = null;
+      } else {
+        throw new Error(`invalid config at ${cfgPath}: ${err && err.message ? err.message : String(err)}`);
+      }
+    }
+    if (raw !== null) {
+      let parsed;
+      try {
+        parsed = JSON.parse(raw);
+      } catch (err) {
+        throw new Error(`invalid config at ${cfgPath}: ${err && err.message ? err.message : String(err)}`);
+      }
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw new Error(`invalid config at ${cfgPath}: root must be a JSON object`);
+      }
+      fileCfg = parsed;
     }
   }
   let measuredCap = typeof fileCfg.measuredCap === 'boolean' ? fileCfg.measuredCap : DEFAULT_CONFIG.measuredCap;
@@ -204,7 +224,9 @@ export function handleStopPayload(payload, { env = process.env } = {}) {
 
   const sessionId = payload.session_id;
   const cfg = loadConfig(typeof payload.cwd === 'string' ? payload.cwd : '', env);
-  const entries = parseEntries(readTail(payload.transcript_path));
+  const realTranscriptPath = safeRealpath(payload.transcript_path);
+  const resolvedPayload = { ...payload, transcript_path: realTranscriptPath };
+  const entries = parseEntries(readTail(realTranscriptPath));
   const finalText = typeof payload.last_assistant_message === 'string' && payload.last_assistant_message.trim()
     ? payload.last_assistant_message
     : finalTextFromEntries(entries);
@@ -224,7 +246,8 @@ export function handleStopPayload(payload, { env = process.env } = {}) {
   }
 
   const carriesToken = finalText.includes(cfg.overrideMarker);
-  if (escapeHonoured(payload, carriesToken)) {
+  const subagentDetected = isSubagentPayload(payload) || isSubagentPayload(resolvedPayload);
+  if (!subagentDetected && escapeHonoured(resolvedPayload, carriesToken)) {
     appendLog(
       cfg.stateDir,
       'overrides.log',
@@ -273,7 +296,8 @@ export function handleStopPayload(payload, { env = process.env } = {}) {
     );
   }
 
-  const escapeLine = `Override token: ${cfg.overrideMarker} (appended to overrides.log).${laneEscapeSuffix(payload, carriesToken)}`;
+  const escapeSuffix = laneEscapeSuffix(subagentDetected ? resolvedPayload : payload, carriesToken);
+  const escapeLine = `Override token: ${cfg.overrideMarker} (appended to overrides.log).${escapeSuffix}`;
   const reason = formatDenialProse(live, escapeLine);
   return { action: 'block', exitCode: 0, output: { decision: 'block', reason } };
 }

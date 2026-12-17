@@ -93,3 +93,40 @@ test("measured-cap enforces per-sentence binding and blocks unrelated package.js
   );
   expect(report.flagged).toBe(1);
 });
+
+test("round 2 regressions: cross-kind contradiction, coordinated negation, multi-phrase push, gone/mismatched status, rev-list direction, anchored commands", () => {
+  // P0 #1: cross-kind contradiction masking and ghRuns binding PR shipped.
+  const openPlusPass = [
+    ...makeToolTurn("v1", "gh pr view 42 --json state", '{"state":"OPEN"}', false),
+    ...makeToolTurn("c1", "gh pr checks 42", "build\tPASS", false),
+  ];
+  expect(evaluateClaims("PR #42 is shipped.", openPlusPass)[0]?.reason).toBe("contradicted");
+  expect(evaluateClaims("PR #42 is shipped.", makeToolTurn("c1", "gh pr checks 42", "build\tPASS", false))[0]?.reason).toBe("missing");
+  const failCiThenLocalTest = [
+    ...makeToolTurn("v1", "gh pr view 42 --json state", '{"state":"OPEN"}', false),
+    ...makeToolTurn("c1", "gh pr checks 42", "build\tFAILURE", true),
+    ...makeToolTurn("t1", "node --test ./a.test.mjs", "ok 1 - pass\nexit=0", false),
+  ];
+  expect(evaluateClaims("PR #42 is green.", failCiThenLocalTest)[0]?.reason).toBe("contradicted");
+
+  // P0 #2: coordinated-clause negation bleed.
+  expect(evaluateStop("There are no blockers and PR #42 is merged.", []).length).toBe(1);
+  expect(evaluateStop("There are no blockers and PR #42 is merged.", makeToolTurn("v1", "gh pr view 42 --json state", '{"state":"OPEN"}'))[0]?.reason).toBe("contradicted");
+  expect(evaluateStop("PR #42 is not merged or green.", []).length).toBe(0);
+
+  // P0 #3: multi-phrase push claims.
+  expect(evaluateClaims("Branch feat/a is pushed to origin. Branch feat/b is on origin.", makeToolTurn("l1", "git ls-remote origin feat/a", "abc1234\trefs/heads/feat/a")).length).toBe(1);
+
+  // P0 #4: [gone] and mismatched upstream.
+  expect(evaluateClaims("Branch feat/auth is pushed to origin.", makeToolTurn("s1", "git status -sb", "## feat/auth...origin/feat/auth [gone]")).length).toBe(1);
+  expect(evaluateClaims("Branch feat/auth is pushed to origin.", makeToolTurn("s2", "git status -sb", "## feat/auth...origin/main")).length).toBe(1);
+
+  // P0 #5: reversed HEAD...origin/<branch> rev-list.
+  expect(evaluateClaims("Branch feat/auth is pushed to origin.", makeToolTurn("r1", "git fetch origin && git rev-list --left-right --count HEAD...origin/feat/auth", "3\t0")).length).toBe(1);
+  expect(evaluateClaims("Branch feat/auth is pushed to origin.", makeToolTurn("r2", "git fetch origin && git rev-list --left-right --count HEAD...origin/feat/auth", "0\t2")).length).toBe(0);
+
+  // P0 #6: unanchored command spoofing.
+  expect(evaluateClaims("All tests are passing.", makeToolTurn("e1", "echo node --test ok", "node --test ok")).length).toBe(1);
+  expect(evaluateClaims("The branch is clean.", makeToolTurn("e2", "echo git status working tree clean", "working tree clean")).length).toBe(1);
+  expect(evaluateClaims("Branch feat/auth is pushed to origin.", makeToolTurn("e3", "echo git status -sb && echo ## feat/auth...origin/feat/auth", "## feat/auth...origin/feat/auth")).length).toBe(1);
+});
