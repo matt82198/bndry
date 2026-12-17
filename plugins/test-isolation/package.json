@@ -1,7 +1,7 @@
 {
   "name": "@bndry.dev/test-isolation",
   "version": "0.1.0",
-  "description": "Fail-closed test-runner isolation: throwaway HOME/git config, real-home hash tripwire, and git remote-refs tripwire. Zero dependencies, no network.",
+  "description": "Fail-closed test-runner isolation: throwaway HOME/git config, real-home hash tripwire, and git remote-refs tripwire. Zero runtime dependencies.",
   "license": "MIT",
   "type": "module",
   "engines": {

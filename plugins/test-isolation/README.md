@@ -1,12 +1,12 @@
 # test-isolation (`v0.1.0`)
 
-Fail-closed test-runner isolation for Claude Code and local/CI test suites. Node.js only, zero runtime dependencies, no network calls.
+Fail-closed test-runner isolation for Claude Code and local/CI test suites. Node.js only, zero runtime dependencies. The Claude Code plugin module (`hooks/register.js`) makes no network calls (`network.hosts: []`); the standalone CLI's remote tripwire runs `git ls-remote --refs` against the repository's configured remote (using network only when that remote is an HTTPS/SSH URL, and staying local for local bare remotes).
 
 ## What it does
 
-- **Throwaway home environment.** Creates a fresh temporary directory per run, sets `HOME`, `USERPROFILE`, `XDG_CONFIG_HOME`, `APPDATA`, `LOCALAPPDATA`, and `GIT_CONFIG_GLOBAL` (pointing to an empty gitconfig inside it), runs your test command, passes its exit code through, and removes the temporary directory on exit.
+- **Throwaway home environment.** Creates a fresh temporary directory per run, sets `HOME`, `USERPROFILE`, `XDG_CONFIG_HOME`, `APPDATA`, `LOCALAPPDATA`, `CLAUDE_CONFIG_DIR`, `GIT_CONFIG_GLOBAL` (pointing to an empty gitconfig inside it), `GIT_CONFIG_NOSYSTEM=1`, and Windows `HOMEDRIVE`/`HOMEPATH`, runs your test command, passes its exit code through, and removes the temporary directory on exit.
 - **Home tripwire.** Hashes a configurable list of real-home paths before and after the run (defaults: `~/.claude`, `~/.gitconfig`, `~/.config/git`). Any created, modified, or deleted file or directory fails the run and names the changed path.
-- **Remote tripwire.** Runs `git ls-remote --heads <remote>` (default: `origin`) before and after the run. Any new, moved, or deleted remote ref fails the run and names the ref. When no remote is configured, this check explicitly prints `SKIPPED` rather than silently passing.
+- **Remote tripwire.** Runs `git ls-remote --refs -- <remote>` (default: `origin`) before and after the run. Any new, moved, or deleted branch or tag ref (`refs/heads/*`, `refs/tags/*`) fails the run and names the ref. When no remote is configured, this check explicitly prints `SKIPPED` rather than silently passing.
 - **Fail closed.** If a tripwire cannot read its own baseline (for example, an unreadable watched file or an unreachable configured remote), the wrapper fails the run before executing the test command.
 - **Prompt guidance (`tool.describe`).** Steers shell and delegation tools to wrap test commands with `bndry-test-isolation -- <command>`.
 
@@ -23,7 +23,7 @@ Options before `--`:
 - `--home-root <dir>` — Override the real-home directory watched by the home tripwire (default: `os.homedir()`).
 - `--watch <path>` — Path relative to `--home-root` (or absolute) to hash before and after. Repeatable or comma-separated. Defaults: `.claude`, `.gitconfig`, `.config/git`.
 - `--repo <dir>` — Git repository directory for the remote tripwire (default: current working directory).
-- `--remote <name>` — Git remote name checked by `git ls-remote --heads` (default: `origin`).
+- `--remote <name>` — Git remote name checked by `git ls-remote --refs` (default: `origin`).
 
 ## Out of scope for v0.1
 
