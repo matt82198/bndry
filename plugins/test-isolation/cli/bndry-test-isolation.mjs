@@ -160,7 +160,11 @@ function resolveWatchTarget(homeRoot, rawWatch) {
   return path.isAbsolute(rawWatch) ? path.resolve(rawWatch) : path.resolve(homeRoot, rawWatch);
 }
 
-function walkTreeEntries(rootDir, curDir, entries, fsOps) {
+function safeRealpath(targetPath, fsOps) {
+  return typeof fsOps.realpathSync === "function" ? fsOps.realpathSync(targetPath) : path.resolve(targetPath);
+}
+
+function walkTreeEntries(rootDir, curDir, entries, fsOps, visitedRealDirs) {
   const names = fsOps.readdirSync(curDir).sort(compareCodepoints);
   for (const name of names) {
     const full = path.join(curDir, name);
@@ -168,15 +172,65 @@ function walkTreeEntries(rootDir, curDir, entries, fsOps) {
     const st = fsOps.lstatSync(full);
     if (st.isSymbolicLink()) {
       entries[rel] = `symlink:${fsOps.readlinkSync(full)}`;
+      let targetSt;
+      try {
+        targetSt = fsOps.statSync(full);
+      } catch (err) {
+        if (err && err.code === "ENOENT") {
+          entries[`${rel}->`] = "dangling";
+          continue;
+        }
+        throw err;
+      }
+      if (targetSt.isDirectory()) {
+        const realDir = safeRealpath(full, fsOps);
+        if (visitedRealDirs.has(realDir)) {
+          entries[`${rel}->`] = `cycle:${realDir}`;
+        } else {
+          entries[`${rel}->`] = "dir";
+          const nextVisited = new Set(visitedRealDirs);
+          nextVisited.add(realDir);
+          walkTreeEntries(rootDir, full, entries, fsOps, nextVisited);
+        }
+      } else if (targetSt.isFile()) {
+        entries[`${rel}->`] = `file:${hashFileSync(full, fsOps)}`;
+      } else {
+        entries[`${rel}->`] = `other:${targetSt.mode}`;
+      }
     } else if (st.isDirectory()) {
       entries[`${rel}/`] = "dir";
-      walkTreeEntries(rootDir, full, entries, fsOps);
+      const realDir = safeRealpath(full, fsOps);
+      if (!visitedRealDirs.has(realDir)) {
+        const nextVisited = new Set(visitedRealDirs);
+        nextVisited.add(realDir);
+        walkTreeEntries(rootDir, full, entries, fsOps, nextVisited);
+      }
     } else if (st.isFile()) {
       entries[rel] = `file:${hashFileSync(full, fsOps)}`;
     } else {
       entries[rel] = `other:${st.mode}`;
     }
   }
+}
+
+function snapshotResolvedTarget(absPath, fsOps) {
+  let targetSt;
+  try {
+    targetSt = fsOps.statSync(absPath);
+  } catch (err) {
+    if (err && err.code === "ENOENT") return { kind: "dangling" };
+    throw err;
+  }
+  if (targetSt.isFile()) {
+    return { kind: "file", sha256: hashFileSync(absPath, fsOps) };
+  }
+  if (targetSt.isDirectory()) {
+    const entries = {};
+    const visited = new Set([safeRealpath(absPath, fsOps)]);
+    walkTreeEntries(absPath, absPath, entries, fsOps, visited);
+    return { kind: "dir", entries };
+  }
+  return { kind: "other", mode: targetSt.mode };
 }
 
 export function snapshotHomePaths(homeRoot, watchPaths, fsOps = fs) {
@@ -216,12 +270,17 @@ export function snapshotHomePaths(homeRoot, watchPaths, fsOps = fs) {
 
     try {
       if (st.isSymbolicLink()) {
-        targets[absPath] = { kind: "symlink", target: fsOps.readlinkSync(absPath) };
+        targets[absPath] = {
+          kind: "symlink",
+          target: fsOps.readlinkSync(absPath),
+          resolved: snapshotResolvedTarget(absPath, fsOps),
+        };
       } else if (st.isFile()) {
         targets[absPath] = { kind: "file", sha256: hashFileSync(absPath, fsOps) };
       } else if (st.isDirectory()) {
         const entries = {};
-        walkTreeEntries(absPath, absPath, entries, fsOps);
+        const visited = new Set([safeRealpath(absPath, fsOps)]);
+        walkTreeEntries(absPath, absPath, entries, fsOps, visited);
         targets[absPath] = { kind: "dir", entries };
       } else {
         targets[absPath] = { kind: "other", mode: st.mode };
@@ -236,56 +295,69 @@ export function snapshotHomePaths(homeRoot, watchPaths, fsOps = fs) {
   return { ok: true, targets };
 }
 
+function diffSingleNode(absPath, b, a, findings) {
+  if (b.kind === "absent" && a.kind === "absent") return;
+  if (b.kind === "absent" && a.kind !== "absent") {
+    findings.push(`home-tripwire: created ${absPath}`);
+    if (a.kind === "dir") {
+      for (const rel of Object.keys(a.entries).sort(compareCodepoints)) {
+        findings.push(`home-tripwire: created ${path.join(absPath, rel)}`);
+      }
+    }
+    return;
+  }
+  if (b.kind !== "absent" && a.kind === "absent") {
+    findings.push(`home-tripwire: deleted ${absPath}`);
+    return;
+  }
+  if (b.kind !== a.kind) {
+    findings.push(`home-tripwire: type changed ${absPath} (${b.kind} -> ${a.kind})`);
+    return;
+  }
+  if (b.kind === "dangling") return;
+  if (b.kind === "file" && b.sha256 !== a.sha256) {
+    findings.push(`home-tripwire: modified ${absPath}`);
+    return;
+  }
+  if (b.kind === "symlink") {
+    if (b.target !== a.target) {
+      findings.push(`home-tripwire: symlink target changed ${absPath}`);
+    }
+    if (b.resolved || a.resolved) {
+      diffSingleNode(
+        absPath,
+        b.resolved ?? { kind: "dangling" },
+        a.resolved ?? { kind: "dangling" },
+        findings,
+      );
+    }
+    return;
+  }
+  if (b.kind === "other" && b.mode !== a.mode) {
+    findings.push(`home-tripwire: mode changed ${absPath}`);
+    return;
+  }
+  if (b.kind === "dir") {
+    const rels = Array.from(new Set([...Object.keys(b.entries), ...Object.keys(a.entries)])).sort(compareCodepoints);
+    for (const rel of rels) {
+      const bv = b.entries[rel];
+      const av = a.entries[rel];
+      if (bv === av) continue;
+      const full = path.join(absPath, rel);
+      if (bv === undefined) findings.push(`home-tripwire: created ${full}`);
+      else if (av === undefined) findings.push(`home-tripwire: deleted ${full}`);
+      else findings.push(`home-tripwire: modified ${full}`);
+    }
+  }
+}
+
 export function diffHomeSnapshots(beforeTargets, afterTargets) {
   const findings = [];
   const keys = Array.from(new Set([...Object.keys(beforeTargets), ...Object.keys(afterTargets)])).sort(compareCodepoints);
-
   for (const absPath of keys) {
     const b = beforeTargets[absPath] ?? { kind: "absent" };
     const a = afterTargets[absPath] ?? { kind: "absent" };
-
-    if (b.kind === "absent" && a.kind === "absent") continue;
-    if (b.kind === "absent" && a.kind !== "absent") {
-      findings.push(`home-tripwire: created ${absPath}`);
-      if (a.kind === "dir") {
-        for (const rel of Object.keys(a.entries).sort(compareCodepoints)) {
-          findings.push(`home-tripwire: created ${path.join(absPath, rel)}`);
-        }
-      }
-      continue;
-    }
-    if (b.kind !== "absent" && a.kind === "absent") {
-      findings.push(`home-tripwire: deleted ${absPath}`);
-      continue;
-    }
-    if (b.kind !== a.kind) {
-      findings.push(`home-tripwire: type changed ${absPath} (${b.kind} -> ${a.kind})`);
-      continue;
-    }
-    if (b.kind === "file" && b.sha256 !== a.sha256) {
-      findings.push(`home-tripwire: modified ${absPath}`);
-      continue;
-    }
-    if (b.kind === "symlink" && b.target !== a.target) {
-      findings.push(`home-tripwire: symlink target changed ${absPath}`);
-      continue;
-    }
-    if (b.kind === "other" && b.mode !== a.mode) {
-      findings.push(`home-tripwire: mode changed ${absPath}`);
-      continue;
-    }
-    if (b.kind === "dir") {
-      const rels = Array.from(new Set([...Object.keys(b.entries), ...Object.keys(a.entries)])).sort(compareCodepoints);
-      for (const rel of rels) {
-        const bv = b.entries[rel];
-        const av = a.entries[rel];
-        if (bv === av) continue;
-        const full = path.join(absPath, rel);
-        if (bv === undefined) findings.push(`home-tripwire: created ${full}`);
-        else if (av === undefined) findings.push(`home-tripwire: deleted ${full}`);
-        else findings.push(`home-tripwire: modified ${full}`);
-      }
-    }
+    diffSingleNode(absPath, b, a, findings);
   }
   return findings;
 }

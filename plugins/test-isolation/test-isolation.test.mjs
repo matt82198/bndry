@@ -595,3 +595,59 @@ test("T11: remote tripwire passes -- before remoteName and detects leaked refs/t
     rmDir(tmp);
   }
 });
+
+test("T12: home tripwire catches writes through symlinked/junction watch targets and nested symlinks with cycle guard", () => {
+  const tmp = makeTempDir("bndry-iso-t12-");
+  const fakeHome = path.join(tmp, "real-home");
+  const nonGitDir = path.join(tmp, "not-a-repo");
+  const dotfilesClaude = path.join(tmp, "dotfiles-claude");
+  const nestedTarget = path.join(tmp, "nested-target");
+  fs.mkdirSync(fakeHome, { recursive: true });
+  fs.mkdirSync(nonGitDir, { recursive: true });
+  fs.mkdirSync(dotfilesClaude, { recursive: true });
+  fs.mkdirSync(nestedTarget, { recursive: true });
+  fs.mkdirSync(path.join(fakeHome, ".config", "git"), { recursive: true });
+  fs.writeFileSync(path.join(dotfilesClaude, "settings.json"), '{"ok":true}\n', "utf8");
+  fs.writeFileSync(path.join(nestedTarget, "rules.txt"), "v1\n", "utf8");
+
+  const linkType = process.platform === "win32" ? "junction" : "dir";
+  fs.symlinkSync(dotfilesClaude, path.join(fakeHome, ".claude"), linkType);
+  fs.symlinkSync(nestedTarget, path.join(fakeHome, ".config", "git", "linked"), linkType);
+  // Create a cycle back to dotfilesClaude inside dotfilesClaude
+  fs.symlinkSync(dotfilesClaude, path.join(dotfilesClaude, "self-loop"), linkType);
+
+  try {
+    // Clean run succeeds even with symlinked watch target + nested symlink + cycle
+    const clean = runCli([
+      "--profile-dir", fakeHome,
+      "--repo", nonGitDir,
+      "--",
+      process.execPath, "-e", "process.exit(0);",
+    ]);
+    assert.equal(clean.status, 0, `clean symlink run should exit 0, stderr:\n${clean.stderr}`);
+
+    // Write through top-level symlinked ~/.claude -> MUST fail closed
+    const topLeak = path.join(fakeHome, ".claude", "leaked-via-link.txt");
+    const resTop = runCli([
+      "--profile-dir", fakeHome,
+      "--repo", nonGitDir,
+      "--",
+      process.execPath, "-e", `require('node:fs').writeFileSync(${JSON.stringify(topLeak)}, 'pwn');`,
+    ]);
+    assert.notEqual(resTop.status, 0, "write through symlinked ~/.claude MUST fail closed");
+    assert.match(resTop.stderr, /leaked-via-link\.txt/, "stderr must name leaked file");
+
+    // Modify file inside nested symlinked dir -> MUST fail closed
+    const nestedFile = path.join(nestedTarget, "rules.txt");
+    const resNested = runCli([
+      "--profile-dir", fakeHome,
+      "--repo", nonGitDir,
+      "--",
+      process.execPath, "-e", `require('node:fs').appendFileSync(${JSON.stringify(nestedFile)}, 'v2\\n');`,
+    ]);
+    assert.notEqual(resNested.status, 0, "write through nested symlink MUST fail closed");
+    assert.match(resNested.stderr, /rules\.txt/, "stderr must name modified nested file");
+  } finally {
+    rmDir(tmp);
+  }
+});
