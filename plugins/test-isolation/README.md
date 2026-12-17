@@ -4,7 +4,7 @@ Fail-closed test-runner isolation for Claude Code and local/CI test suites. Node
 
 ## What it does
 
-- **Throwaway home environment.** Creates a fresh temporary directory per run, sets `HOME`, `USERPROFILE`, `XDG_CONFIG_HOME`, `APPDATA`, `LOCALAPPDATA`, `CLAUDE_CONFIG_DIR`, `GIT_CONFIG_GLOBAL` (pointing to an empty gitconfig inside it), `GIT_CONFIG_NOSYSTEM=1`, and Windows `HOMEDRIVE`/`HOMEPATH`, runs your test command, passes its exit code through, and removes the temporary directory on exit.
+- **Throwaway home environment.** Creates a fresh temporary directory per run, sets `HOME`, `USERPROFILE`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_STATE_HOME`, `XDG_CACHE_HOME`, `APPDATA`, `LOCALAPPDATA`, `CLAUDE_CONFIG_DIR`, `GIT_CONFIG_GLOBAL` (pointing to an empty gitconfig inside it), `GIT_CONFIG_NOSYSTEM=1`, and Windows `HOMEDRIVE`/`HOMEPATH`, runs your test command, passes its exit code through, and removes the temporary directory on exit.
 - **Home tripwire.** Hashes a configurable list of real-home paths before and after the run (defaults: `~/.claude`, `~/.gitconfig`, `~/.config/git`). Any created, modified, or deleted file or directory fails the run and names the changed path.
 - **Remote tripwire.** Runs `git ls-remote --refs -- <remote>` (default: `origin`) before and after the run. Any new, moved, or deleted branch or tag ref (`refs/heads/*`, `refs/tags/*`) fails the run and names the ref. When no remote is configured, this check explicitly prints `SKIPPED` rather than silently passing.
 - **Fail closed.** If a tripwire cannot read its own baseline (for example, an unreadable watched file or an unreachable configured remote), the wrapper fails the run before executing the test command.

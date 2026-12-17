@@ -532,7 +532,7 @@ test("T9: fails closed when --profile-dir does not exist or is not a directory",
   }
 });
 
-test("T10: isolates CLAUDE_CONFIG_DIR, HOMEDRIVE/HOMEPATH, and sets GIT_CONFIG_NOSYSTEM=1", () => {
+test("T10: isolates CLAUDE_CONFIG_DIR, XDG_DATA/STATE/CACHE_HOME, HOMEDRIVE/HOMEPATH, and sets GIT_CONFIG_NOSYSTEM=1", () => {
   const tmp = makeTempDir("bndry-iso-t10-");
   const fakeHome = path.join(tmp, "real-home");
   const nonGitDir = path.join(tmp, "not-a-repo");
@@ -544,6 +544,9 @@ test("T10: isolates CLAUDE_CONFIG_DIR, HOMEDRIVE/HOMEPATH, and sets GIT_CONFIG_N
     const parentEnv = {
       ...process.env,
       CLAUDE_CONFIG_DIR: path.join(fakeHome, ".claude"),
+      XDG_DATA_HOME: path.join(fakeHome, ".local", "share"),
+      XDG_STATE_HOME: path.join(fakeHome, ".local", "state"),
+      XDG_CACHE_HOME: path.join(fakeHome, ".cache"),
       HOMEDRIVE: "Z:",
       HOMEPATH: "\\leaked-parent-home",
     };
@@ -552,6 +555,9 @@ test("T10: isolates CLAUDE_CONFIG_DIR, HOMEDRIVE/HOMEPATH, and sets GIT_CONFIG_N
       `fs.writeFileSync(${JSON.stringify(reportFile)}, JSON.stringify({`,
       "  HOME: process.env.HOME,",
       "  CLAUDE_CONFIG_DIR: process.env.CLAUDE_CONFIG_DIR,",
+      "  XDG_DATA_HOME: process.env.XDG_DATA_HOME,",
+      "  XDG_STATE_HOME: process.env.XDG_STATE_HOME,",
+      "  XDG_CACHE_HOME: process.env.XDG_CACHE_HOME,",
       "  HOMEDRIVE: process.env.HOMEDRIVE,",
       "  HOMEPATH: process.env.HOMEPATH,",
       "  GIT_CONFIG_NOSYSTEM: process.env.GIT_CONFIG_NOSYSTEM,",
@@ -567,6 +573,9 @@ test("T10: isolates CLAUDE_CONFIG_DIR, HOMEDRIVE/HOMEPATH, and sets GIT_CONFIG_N
     const seen = JSON.parse(fs.readFileSync(reportFile, "utf8"));
     assert.equal(seen.GIT_CONFIG_NOSYSTEM, "1");
     assert.equal(seen.CLAUDE_CONFIG_DIR, path.join(seen.HOME, ".claude"));
+    assert.equal(seen.XDG_DATA_HOME, path.join(seen.HOME, ".local", "share"));
+    assert.equal(seen.XDG_STATE_HOME, path.join(seen.HOME, ".local", "state"));
+    assert.equal(seen.XDG_CACHE_HOME, path.join(seen.HOME, ".cache"));
     assert.notEqual(seen.HOMEDRIVE, "Z:");
     assert.notEqual(seen.HOMEPATH, "\\leaked-parent-home");
     if (process.platform === "win32") {

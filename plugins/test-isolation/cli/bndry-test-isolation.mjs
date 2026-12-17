@@ -101,12 +101,18 @@ export function parseCliArgs(argv, env = process.env) {
 export function buildIsolatedEnv(baseEnv, isolatedHome) {
   const resolvedHome = path.resolve(isolatedHome);
   const xdgConfigHome = path.join(resolvedHome, ".config");
+  const xdgDataHome = path.join(resolvedHome, ".local", "share");
+  const xdgStateHome = path.join(resolvedHome, ".local", "state");
+  const xdgCacheHome = path.join(resolvedHome, ".cache");
   const appData = path.join(resolvedHome, "AppData", "Roaming");
   const localAppData = path.join(resolvedHome, "AppData", "Local");
   const claudeConfigDir = path.join(resolvedHome, ".claude");
   const gitConfigGlobal = path.join(resolvedHome, ".gitconfig");
 
   fs.mkdirSync(xdgConfigHome, { recursive: true });
+  fs.mkdirSync(xdgDataHome, { recursive: true });
+  fs.mkdirSync(xdgStateHome, { recursive: true });
+  fs.mkdirSync(xdgCacheHome, { recursive: true });
   fs.mkdirSync(appData, { recursive: true });
   fs.mkdirSync(localAppData, { recursive: true });
   fs.writeFileSync(gitConfigGlobal, "", "utf8");
@@ -116,6 +122,9 @@ export function buildIsolatedEnv(baseEnv, isolatedHome) {
     HOME: resolvedHome,
     USERPROFILE: resolvedHome,
     XDG_CONFIG_HOME: xdgConfigHome,
+    XDG_DATA_HOME: xdgDataHome,
+    XDG_STATE_HOME: xdgStateHome,
+    XDG_CACHE_HOME: xdgCacheHome,
     APPDATA: appData,
     LOCALAPPDATA: localAppData,
     CLAUDE_CONFIG_DIR: claudeConfigDir,
