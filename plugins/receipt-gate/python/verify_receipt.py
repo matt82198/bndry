@@ -36,6 +36,7 @@ def _git(repo: Path, *args: str):
         encoding="utf-8",
         errors="replace",
         timeout=60,
+        env=rc.scrub_git_env(),
     )
     return res.returncode, (res.stdout or "").strip(), (res.stderr or "").strip()
 
@@ -45,6 +46,7 @@ def _git_bytes(repo: Path, *args: str):
         ["git", "-C", str(repo)] + list(args),
         capture_output=True,
         timeout=60,
+        env=rc.scrub_git_env(),
     )
     return res.returncode, res.stdout or b"", (res.stderr or b"").decode("utf-8", errors="replace").strip()
 

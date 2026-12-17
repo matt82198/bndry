@@ -577,3 +577,48 @@ test("verify-receipt workflow template installs pinned @bndry.dev/receipt-gate o
     'verify-receipt.yml must invoke "${RUNNER_TEMP}/receipt-gate/node_modules/.bin/receipt-gate" verify',
   );
 });
+
+test("verify scrubs GIT_DIR and GIT_WORK_TREE so a receipt for repo A cannot validate against repo B", () => {
+  withTempDir((dir) => {
+    const repoA = makeTempRepo(dir, "repo-a");
+    const repoB = makeTempRepo(dir, "repo-b");
+    writeFileSync(join(repoB, "app.txt"), "repo-b-different\n", "utf8");
+    runGit(repoB, ["add", "app.txt"]);
+    runGit(repoB, ["commit", "-m", "diverge repo B tree"]);
+    assert.notEqual(
+      runGit(repoA, ["rev-parse", "HEAD^{tree}"]),
+      runGit(repoB, ["rev-parse", "HEAD^{tree}"]),
+      "repo A and repo B must have distinct trees",
+    );
+
+    const secret = randomBytes(24).toString("hex");
+    const receiptA = join(dir, "receipt-a.json");
+    const emitRes = runCli(
+      ["emit", "--repo", repoA, "--out", receiptA, "--scheme", "hmac-sha256", "--base-ref", "main", "--", PY, "-c", "print('Ran 1 test')"],
+      { RECEIPT_GATE_HMAC_SECRET: secret },
+    );
+    assert.equal(emitRes.status, 0, `emit for repo A failed:\n${emitRes.stdout}\n${emitRes.stderr}`);
+
+    // Sanity check: receipt A is valid against repo A.
+    const verA = runCli(
+      ["verify", "--receipt", receiptA, "--repo", repoA, "--head", "HEAD", "--base-ref", "main", "--required", "test"],
+      { RECEIPT_GATE_HMAC_SECRET: secret },
+    );
+    assert.equal(verA.status, 0, `verify for repo A failed:\n${verA.stdout}\n${verA.stderr}`);
+
+    // Regression: even with GIT_DIR / GIT_WORK_TREE pointing at repo A, verify --repo B must reject receipt A.
+    const verB = runCli(
+      ["verify", "--receipt", receiptA, "--repo", repoB, "--head", "HEAD", "--base-ref", "main", "--required", "test"],
+      {
+        RECEIPT_GATE_HMAC_SECRET: secret,
+        GIT_DIR: join(repoA, ".git"),
+        GIT_WORK_TREE: repoA,
+      },
+    );
+    assert.notEqual(
+      verB.status,
+      0,
+      `verify --repo B MUST reject repo A's receipt even when GIT_DIR/GIT_WORK_TREE point at repo A, got status=${verB.status} stdout=${verB.stdout} stderr=${verB.stderr}`,
+    );
+  });
+});

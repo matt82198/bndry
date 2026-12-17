@@ -23,6 +23,23 @@ SCHEMES = ("ed25519", "hmac-sha256")
 DEFAULT_KEYRING_REL = ".bndry/receipt-gate/keyring"
 DEFAULT_PART_NAME = "test"
 
+GIT_ENV_VARS = (
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_PREFIX",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_SUPER_PREFIX",
+)
+
+
+def scrub_git_env(environ=None) -> dict:
+    """Return a copy of environ with git repo-override variables stripped (case-insensitive)."""
+    src = os.environ if environ is None else environ
+    return {k: v for k, v in src.items() if k.upper() not in GIT_ENV_VARS}
+
 
 class ReceiptError(Exception):
     """A receipt could not be produced or evaluated (fail-closed, exit 2)."""
