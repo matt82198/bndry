@@ -657,3 +657,33 @@ test('F1: relative vs absolute paths and subdirectory cwd collide and are guarde
     assert.equal(regDenyFromRoot.decision, 'deny');
   });
 });
+
+test('F2: extreme TTL is rejected before writing and never poisons the lease store', () => {
+  withTempDir((dir) => {
+    const now = 1_700_000_000_000;
+    const store = new FsClaimStore(dir, { clock: () => now });
+
+    // Extreme TTL on claim must throw RangeError and leave store clean/readable.
+    assert.throws(() => store.claim(['src/a.ts'], 'sess-1', 1e16), RangeError);
+    assert.deepEqual(store.list({ includeExpired: true }), []);
+    assert.equal(store.getLease('src/a.ts'), null);
+
+    // Subsequent valid claim on the same path must succeed.
+    const valid = store.claim(['src/a.ts'], 'sess-1', 60);
+    assert.equal(valid.owner, 'sess-1');
+
+    // Extreme TTL on renew must throw RangeError without overwriting or bricking the live lease.
+    assert.throws(() => store.renew('src/a.ts', 'sess-1', 1e16), RangeError);
+    const listed = store.list();
+    assert.equal(listed.length, 1);
+    assert.equal(listed[0].leaseId, valid.leaseId);
+    assert.equal(listed[0].expiresAtMs, valid.expiresAtMs);
+
+    // PreToolUse guard for the owner must remain readable and allow.
+    const ownerAllow = evaluatePreToolUse(
+      { session_id: 'sess-1', tool_name: 'Edit', tool_input: { file_path: 'src/a.ts' }, cwd: dir },
+      { storeDir: dir, clock: () => now },
+    );
+    assert.equal(ownerAllow.decision, 'allow');
+  });
+});

@@ -14,6 +14,7 @@ export const KIND_HEARTBEAT = 'heartbeat';
 
 const RETRY_WAIT_BUF = new Int32Array(new SharedArrayBuffer(4));
 const STALE_LOCK_MS = 30_000;
+const MAX_DATE_MS = 8_640_000_000_000_000;
 
 function sleepMsSync(ms) {
   if (ms <= 0) return;
@@ -90,6 +91,26 @@ function validateTtl(ttlSeconds) {
     throw new RangeError(`ttlSeconds must be a positive finite number, got ${JSON.stringify(ttlSeconds)}`);
   }
   return n;
+}
+
+function computeExpiresAtMs(nowMs, validTtl) {
+  const expiresAtMs = nowMs + Math.round(validTtl * 1000);
+  if (!Number.isFinite(expiresAtMs) || Math.abs(expiresAtMs) > MAX_DATE_MS) {
+    throw new RangeError(
+      `ttlSeconds ${validTtl} produces out-of-range expiry timestamp (${expiresAtMs})`,
+    );
+  }
+  formatIso(expiresAtMs);
+  return expiresAtMs;
+}
+
+function finalizeAcquired(leaseFile, payload, expiresAtMs) {
+  try {
+    return { ...payload, expiresAt: formatIso(expiresAtMs) };
+  } catch (err) {
+    try { fs.unlinkSync(leaseFile); } catch {}
+    throw err;
+  }
 }
 
 function validateOwner(owner) {
@@ -398,7 +419,7 @@ export class FsClaimStore {
     for (let round = 0; round < maxRounds; round += 1) {
       // Fast path: one atomic exclusive create (O_CREAT | O_EXCL).
       if (writeExclusiveJson(leaseFile, payload)) {
-        return { ...payload, expiresAt: formatIso(expiresAtMs) };
+        return finalizeAcquired(leaseFile, payload, expiresAtMs);
       }
 
       // EEXIST: inspect existing lease record.
@@ -422,7 +443,7 @@ export class FsClaimStore {
         const recheck = readLeaseFileSync(leaseFile, { retryTransient: true });
         if (!recheck) {
           if (writeExclusiveJson(leaseFile, payload)) {
-            return { acquired: { ...payload, expiresAt: formatIso(expiresAtMs) } };
+            return { acquired: finalizeAcquired(leaseFile, payload, expiresAtMs) };
           }
           return { retry: true };
         }
@@ -442,7 +463,7 @@ export class FsClaimStore {
           }
         }
         if (writeExclusiveJson(leaseFile, payload)) {
-          return { acquired: { ...payload, expiresAt: formatIso(expiresAtMs) } };
+          return { acquired: finalizeAcquired(leaseFile, payload, expiresAtMs) };
         }
         return { retry: true };
       });
@@ -478,11 +499,11 @@ export class FsClaimStore {
       throw new RangeError('claim() requires at least one non-empty path');
     }
 
+    const nowMs = this.nowMs();
+    const expiresAtMs = computeExpiresAtMs(nowMs, validTtl);
+
     this.assertReadable();
     this._ensureDirs();
-
-    const nowMs = this.nowMs();
-    const expiresAtMs = nowMs + Math.round(validTtl * 1000);
     const leaseId = randomUUID();
     const sortedPaths = [...canonical].sort();
     const acquired = [];
@@ -575,6 +596,7 @@ export class FsClaimStore {
     const validOwner = validateOwner(owner);
     const validTtl = validateTtl(ttlSeconds);
     const nowMs = this.nowMs();
+    const expiresAtMs = computeExpiresAtMs(nowMs, validTtl);
     const matches = this._findLeasesForTarget(target);
 
     for (const rec of matches) {
@@ -591,7 +613,6 @@ export class FsClaimStore {
       }
     }
 
-    const expiresAtMs = nowMs + Math.round(validTtl * 1000);
     const leaseId = matches[0].leaseId;
     const renewedPaths = [];
 
