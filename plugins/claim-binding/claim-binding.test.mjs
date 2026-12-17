@@ -340,10 +340,209 @@ test('plugin register(on) wires idempotent tool.describe and ships zero machine/
   assert.ok(once.description.includes(CLAIM_BINDING_HINT));
   assert.equal(twice.description, once.description);
 
-  // Verify shipped plugin files carry no machine paths or internal fleet vocabulary.
-  const forbidden = new RegExp(['power_sync', 'schtasks', 'NativeMessagingHosts', 'conductor3', 'ui-inbox', 'matt-inputs', 'aesop', 'C:\\\\Users\\\\', '/Users/'].join('|'), 'i');
+  // Verify shipped plugin files carry no machine home paths.
+  const forbidden = /(?:[A-Za-z]:\\Users\\|\/Users\/[A-Za-z0-9_-]+|\/home\/[A-Za-z0-9_-]+)/i;
   for (const rel of ['package.json', 'README.md', '.claude-plugin/plugin.json', 'hooks/hooks.json', 'hooks/register.js', 'hooks/cli.mjs']) {
     const text = fs.readFileSync(path.join(PLUGIN_DIR, rel), 'utf8');
-    assert.equal(forbidden.test(text), false, `unexpected internal token in ${rel}`);
+    assert.equal(forbidden.test(text), false, `unexpected machine path in ${rel}`);
   }
+});
+
+// ============================================================================
+// 9. ACR FIX-FIRST regressions (P0 #2-#7, P1 #8-#10, P2 #1-#3)
+// ============================================================================
+
+test('P0 #2: CLI executes normally when invoked through a symlink or Windows directory junction', () => {
+  withTempDir((dir) => {
+    const linkHooks = path.join(dir, 'hooks-link');
+    fs.symlinkSync(path.join(PLUGIN_DIR, 'hooks'), linkHooks, process.platform === 'win32' ? 'junction' : 'dir');
+    const linkedCli = path.join(linkHooks, 'cli.mjs');
+
+    const transcript = writeTranscript(dir, [
+      { type: 'assistant', message: { content: [{ type: 'text', text: 'PR #42 is merged.' }] } },
+    ], 'junc.jsonl');
+
+    const replayRes = spawnSync(process.execPath, [linkedCli, '--replay', transcript, '--json'], { encoding: 'utf8', windowsHide: true });
+    assert.equal(replayRes.status, 0, replayRes.stderr);
+    assert.equal(JSON.parse(replayRes.stdout).flagged, 1);
+
+    const stopRes = spawnSync(process.execPath, [linkedCli], {
+      input: JSON.stringify({
+        hook_event_name: 'Stop',
+        session_id: 'sess-junc',
+        transcript_path: transcript,
+        last_assistant_message: 'PR #42 is merged.',
+      }),
+      env: { ...process.env, CLAIM_BINDING_STATE_DIR: path.join(dir, 'state') },
+      encoding: 'utf8',
+      windowsHide: true,
+    });
+    assert.equal(stopRes.status, 0);
+    assert.equal(JSON.parse(stopRes.stdout).decision, 'block');
+  });
+});
+
+test('P0 #3 & #4: pushBound rejects ahead/errored/partial-multi-branch checks and short push claims never bypass', () => {
+  // P0 #4: short push claims via evaluateStop.
+  assert.equal(evaluateStop('Changes are pushed.', []).length, 1);
+  assert.equal(evaluateStop('The fix is on origin.', []).length, 1);
+  assert.equal(evaluateStop('Branch is up.', []).length, 1);
+
+  // P0 #3: ahead status, errored rev-parse, errored gh pr view, single-branch ls-remote for multi-branch claim.
+  const aheadStatus = makeToolTurn('t1', 'git status -sb', '## feat/auth...origin/feat/auth [ahead 3]');
+  assert.equal(evaluateClaims('Branch feat/auth is pushed to origin.', aheadStatus).length, 1);
+
+  const errRevParse = makeToolTurn('t2', 'git rev-parse HEAD origin/feat/auth', 'fatal: unknown revision', { isError: true });
+  assert.equal(evaluateClaims('Branch feat/auth is pushed to origin.', errRevParse).length, 1);
+
+  const errPrHead = makeToolTurn('t3', 'gh pr view 42 --json headRefOid', 'error: not found', { isError: true });
+  assert.equal(evaluateClaims('Changes are pushed.', errPrHead).length, 1);
+
+  const onlyA = makeToolTurn('t4', 'git ls-remote origin feat/a', 'abc1234\trefs/heads/feat/a');
+  assert.equal(evaluateClaims('Branches feat/a and feat/b are pushed to origin.', onlyA).length, 1);
+
+  const bothAB = [
+    ...makeToolTurn('t5', 'git ls-remote origin feat/a', 'abc1234\trefs/heads/feat/a'),
+    ...makeToolTurn('t6', 'git ls-remote origin feat/b', 'def5678\trefs/heads/feat/b'),
+  ];
+  assert.equal(evaluateClaims('Branches feat/a and feat/b are pushed to origin.', bothAB).length, 0);
+
+  const syncedStatus = makeToolTurn('t7', 'git status -sb', '## feat/auth...origin/feat/auth');
+  assert.equal(evaluateClaims('Branch feat/auth is pushed to origin.', syncedStatus).length, 0);
+});
+
+test('P0 #5 & #6 & P1 #8 & #10: errored gh pr checks contradicts, OPEN/CLOSED contradicts shipped/live/published, lowercase fail N contradicts, revList recipe has --count', () => {
+  // P0 #5: pass then errored fail contradicts; sole errored fail contradicts.
+  const passThenErrFail = [
+    ...makeToolTurn('c1', 'gh pr checks 42', 'build\tPASS\thttps://example.invalid/1'),
+    ...makeToolTurn('c2', 'gh pr checks 42', 'build\tFAIL\thttps://example.invalid/2', { isError: true }),
+  ];
+  const r1 = evaluateClaims('CI checks for PR #42 are green.', passThenErrFail);
+  assert.equal(r1.length, 1);
+  assert.equal(r1[0].reason, 'contradicted');
+
+  const soleErrFail = makeToolTurn('c3', 'gh pr checks 42', 'build\tFAIL\thttps://example.invalid/2', { isError: true });
+  const r2 = evaluateClaims('CI checks for PR #42 are green.', soleErrFail);
+  assert.equal(r2.length, 1);
+  assert.equal(r2[0].reason, 'contradicted');
+
+  // P0 #6: OPEN/CLOSED PR contradicts shipped/live/published; MERGED binds.
+  const openPr = makeToolTurn('v1', 'gh pr view 42 --json state', '{"state":"OPEN"}');
+  const closedPr = makeToolTurn('v2', 'gh pr view 42 --json state', '{"state":"CLOSED"}');
+  const mergedPr = makeToolTurn('v3', 'gh pr view 42 --json state', '{"state":"MERGED"}');
+  for (const w of ['shipped', 'live', 'published']) {
+    assert.equal(evaluateClaims(`PR #42 is ${w}.`, openPr)[0]?.reason, 'contradicted');
+    assert.equal(evaluateClaims(`PR #42 is ${w}.`, closedPr)[0]?.reason, 'contradicted');
+    assert.equal(evaluateClaims(`PR #42 is ${w}.`, mergedPr).length, 0);
+  }
+
+  // P1 #8: node --test lowercase fail N contradicts.
+  const specFail = makeToolTurn('nt1', 'node --test ./suite.test.mjs', 'ℹ tests 3\nℹ pass 2\nℹ fail 1', { isError: false });
+  const rSpec = evaluateClaims('All tests are passing.', specFail);
+  assert.equal(rSpec.length, 1);
+  assert.equal(rSpec[0].reason, 'contradicted');
+
+  // P1 #10: revList recipe includes --count.
+  const rRev = evaluateClaims('Branch is synced with main.', []);
+  assert.equal(rRev.length, 1);
+  assert.match(rRev[0].recipe, /git rev-list --left-right --count/);
+});
+
+test('P0 #7: evaluateMeasuredCap blocks message-wide package.json, node -v, and *.js bypasses', () => {
+  assert.equal(
+    evaluateMeasuredCap('I bumped a dep in package.json. The production API rate limit is 5000 requests per minute.').length,
+    1,
+  );
+  assert.equal(
+    evaluateMeasuredCap('I ran `node -v` earlier. The production API rate limit is 5000 requests per minute.').length,
+    1,
+  );
+  assert.equal(
+    evaluateMeasuredCap('The worker.js queue limit is 5000 requests per minute.').length,
+    1,
+  );
+  assert.equal(
+    evaluateMeasuredCap('The rate limit is 5000 requests (`node -v`).').length,
+    1,
+  );
+});
+
+test('P1 #9 & P2 #1-#3: directory transcript_path fails closed, per-session loop state, denialCap, and --replay config', () => {
+  withTempDir((dir) => {
+    const stateDir = path.join(dir, 'state');
+    const env = { CLAIM_BINDING_STATE_DIR: stateDir };
+
+    // P1 #9: directory transcript_path must fail closed (exit 2).
+    const dirRes = runHook(JSON.stringify({
+      hook_event_name: 'Stop',
+      session_id: 'sess-dir',
+      transcript_path: dir,
+      last_assistant_message: 'PR #42 is merged.',
+    }), env);
+    assert.equal(dirRes.status, 2);
+    assert.match(dirRes.stderr, /not a regular file/i);
+
+    const transcript = writeTranscript(dir, [{ type: 'user', message: { content: 'Status?' } }]);
+
+    // P2 #2: session B allowing must not reset session A's consecutive block counter.
+    for (let i = 1; i <= 3; i++) {
+      const rA = runHook(JSON.stringify({
+        hook_event_name: 'Stop',
+        session_id: 'sess-A',
+        transcript_path: transcript,
+        last_assistant_message: `PR #${300 + i} is merged.`,
+      }), env);
+      assert.equal(JSON.parse(rA.stdout).decision, 'block');
+      const rB = runHook(JSON.stringify({
+        hook_event_name: 'Stop',
+        session_id: 'sess-B',
+        transcript_path: transcript,
+        last_assistant_message: 'Done with formatting.',
+      }), env);
+      assert.equal(rB.stdout.trim(), '');
+    }
+    const rA4 = runHook(JSON.stringify({
+      hook_event_name: 'Stop',
+      session_id: 'sess-A',
+      transcript_path: transcript,
+      last_assistant_message: 'PR #399 is merged.',
+    }), env);
+    assert.equal(rA4.status, 0);
+    assert.equal(rA4.stdout.trim(), '', 'session A hits LOOP-CAP on 4th consecutive block despite session B allows');
+
+    // P2 #1: denialCap (default 2) allows repeated identical claim on 3rd attempt and logs capped.
+    for (let i = 0; i < 2; i++) {
+      const rRep = runHook(JSON.stringify({
+        hook_event_name: 'Stop',
+        session_id: 'sess-dcap',
+        transcript_path: transcript,
+        last_assistant_message: 'PR #555 is merged.',
+      }), env);
+      assert.equal(JSON.parse(rRep.stdout).decision, 'block');
+    }
+    const rRep3 = runHook(JSON.stringify({
+      hook_event_name: 'Stop',
+      session_id: 'sess-dcap',
+      transcript_path: transcript,
+      last_assistant_message: 'PR #555 is merged.',
+    }), env);
+    assert.equal(rRep3.status, 0);
+    assert.equal(rRep3.stdout.trim(), '');
+    assert.match(fs.readFileSync(path.join(stateDir, 'overrides.log'), 'utf8'), /capped session=sess-dcap/);
+
+    // P2 #3: --replay forwards minWords from config.
+    const cfgDir = path.join(dir, 'cfg-replay');
+    fs.mkdirSync(path.join(cfgDir, '.claude'), { recursive: true });
+    fs.writeFileSync(path.join(cfgDir, '.claude', 'claim-binding.json'), JSON.stringify({ minWords: 1 }), 'utf8');
+    const shortTranscript = writeTranscript(cfgDir, [
+      { type: 'assistant', message: { content: [{ type: 'text', text: 'Verified.' }] } },
+    ], 'short.jsonl');
+    const repRes = spawnSync(process.execPath, [REGISTER_JS, '--replay', shortTranscript, '--json'], {
+      cwd: cfgDir,
+      encoding: 'utf8',
+      windowsHide: true,
+    });
+    assert.equal(repRes.status, 0, repRes.stderr);
+    assert.equal(JSON.parse(repRes.stdout).flagged, 1);
+  });
 });

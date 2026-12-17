@@ -2,6 +2,7 @@
 // @bndry.dev/claim-binding CLI & Stop-hook runner (pure Node ESM, zero deps).
 
 import { spawnSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -139,6 +140,7 @@ function sessionRepo(cwd) {
 
 function readTail(file) {
   const st = fs.statSync(file);
+  if (!st.isFile()) throw new Error(`transcript_path is not a regular file: ${file}`);
   const n = Math.min(st.size, TAIL_BYTES);
   const fd = fs.openSync(file, 'r');
   try {
@@ -156,12 +158,16 @@ function appendLog(stateDir, filename, line) {
   fs.mkdirSync(stateDir, { recursive: true });
   fs.appendFileSync(path.join(stateDir, filename), `${line}\n`, 'utf8');
 }
-function readLoop(stateDir) {
-  try { return JSON.parse(fs.readFileSync(path.join(stateDir, 'loop.json'), 'utf8')); } catch { return { session: null, count: 0 }; }
+function loopFilePath(stateDir, sessionId) {
+  const hash = crypto.createHash('sha256').update(String(sessionId)).digest('hex').slice(0, 16);
+  return path.join(stateDir, `loop-${hash}.json`);
 }
-function writeLoop(stateDir, state) {
+function readLoop(stateDir, sessionId) {
+  try { return JSON.parse(fs.readFileSync(loopFilePath(stateDir, sessionId), 'utf8')); } catch { return { session: sessionId, count: 0 }; }
+}
+function writeLoop(stateDir, sessionId, state) {
   fs.mkdirSync(stateDir, { recursive: true });
-  fs.writeFileSync(path.join(stateDir, 'loop.json'), JSON.stringify(state), 'utf8');
+  fs.writeFileSync(loopFilePath(stateDir, sessionId), JSON.stringify(state), 'utf8');
 }
 function readSessionDenials(stateDir, sessionId) {
   let text;
@@ -213,7 +219,7 @@ export function handleStopPayload(payload, { env = process.env } = {}) {
   });
 
   if (unbound.length === 0) {
-    if (fs.existsSync(path.join(cfg.stateDir, 'loop.json'))) writeLoop(cfg.stateDir, { session: null, count: 0 });
+    if (fs.existsSync(loopFilePath(cfg.stateDir, sessionId))) writeLoop(cfg.stateDir, sessionId, { session: sessionId, count: 0 });
     return { action: 'allow', exitCode: 0 };
   }
 
@@ -224,7 +230,7 @@ export function handleStopPayload(payload, { env = process.env } = {}) {
       'overrides.log',
       `${new Date().toISOString()} override session=${sessionId} keys=${unbound.map((u) => u.key).join(',')}`,
     );
-    writeLoop(cfg.stateDir, { session: null, count: 0 });
+    writeLoop(cfg.stateDir, sessionId, { session: sessionId, count: 0 });
     return { action: 'allow-override', exitCode: 0 };
   }
 
@@ -242,22 +248,22 @@ export function handleStopPayload(payload, { env = process.env } = {}) {
     }
   }
   if (live.length === 0) {
-    writeLoop(cfg.stateDir, { session: null, count: 0 });
+    writeLoop(cfg.stateDir, sessionId, { session: sessionId, count: 0 });
     return { action: 'allow-capped', exitCode: 0 };
   }
 
-  const loop = readLoop(cfg.stateDir);
+  const loop = readLoop(cfg.stateDir, sessionId);
   if (loop.session === sessionId && loop.count >= cfg.maxConsecutiveBlocks) {
     appendLog(
       cfg.stateDir,
       'overrides.log',
       `${new Date().toISOString()} LOOP-CAP session=${sessionId} keys=${live.map((u) => u.key).join(',')}`,
     );
-    writeLoop(cfg.stateDir, { session: null, count: 0 });
+    writeLoop(cfg.stateDir, sessionId, { session: sessionId, count: 0 });
     return { action: 'allow-loop-cap', exitCode: 0 };
   }
 
-  writeLoop(cfg.stateDir, { session: sessionId, count: loop.session === sessionId ? loop.count + 1 : 1 });
+  writeLoop(cfg.stateDir, sessionId, { session: sessionId, count: loop.session === sessionId ? loop.count + 1 : 1 });
   const stamp = new Date().toISOString();
   for (const u of live) {
     appendLog(
@@ -287,7 +293,13 @@ export async function runCli(argv = process.argv.slice(2), env = process.env) {
     try {
       const cfg = loadConfig(process.cwd(), env);
       const measuredCap = argv.includes('--no-measured-cap') ? false : cfg.measuredCap;
-      const report = replayTranscript(file, { measuredCap, overrideMarker: cfg.overrideMarker });
+      const report = replayTranscript(file, {
+        measuredCap,
+        overrideMarker: cfg.overrideMarker,
+        window: cfg.window,
+        turnWindowMax: cfg.turnWindowMax,
+        minWords: cfg.minWords,
+      });
       if (argv.includes('--json')) {
         process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
       } else {
@@ -315,10 +327,18 @@ export async function runCli(argv = process.argv.slice(2), env = process.env) {
   }
 }
 
+function safeRealpath(p) {
+  try {
+    return fs.realpathSync.native(p);
+  } catch {
+    return path.resolve(p);
+  }
+}
+
 function isDirectMain() {
   if (!process.argv[1]) return false;
-  const self = path.resolve(fileURLToPath(import.meta.url));
-  const entry = path.resolve(process.argv[1]);
+  const self = safeRealpath(fileURLToPath(import.meta.url));
+  const entry = safeRealpath(process.argv[1]);
   return process.platform === 'win32' ? self.toLowerCase() === entry.toLowerCase() : self === entry;
 }
 

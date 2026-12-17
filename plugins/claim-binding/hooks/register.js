@@ -66,7 +66,7 @@ export function laneEscapeSuffix(payload, carriesToken) {
 // Binding kinds & contradiction rules (universal dev/CI/git/deploy commands)
 // ============================================================================
 
-const CONTRA_GENERIC = /\bnot ok\b|\bFAILURE\b|\bFAIL\b|\b[1-9]\d*\s+failed\b|\bfailed:\s*[1-9]|\bERROR\b|\bROLLBACK\b|\bDIRTY\b|\bCONFLICTING\b/;
+const CONTRA_GENERIC = /\bnot ok\b|\bFAILURE\b|\bFAIL\b|\bfail\s+[1-9]\d*\b|\b[1-9]\d*\s+fail(?:ed|ing)\b|\bfail(?:ed|ing):\s*[1-9]|\bERROR\b|\bROLLBACK\b|\bDIRTY\b|\bCONFLICTING\b/;
 const CI_PENDING_OR_FAIL = /\b(?:IN_PROGRESS|QUEUED|PENDING|FAILURE|FAIL|ERROR|CANCELLED|TIMED_OUT)\b/i;
 const DIRTY_STATUS = /Changes not staged|Changes to be committed|Untracked files|^\s*(?:[MADRCU?]{1,2})\s+\S/m;
 
@@ -130,7 +130,7 @@ const NEED = {
   ghRuns: 'gh pr checks <N> or gh run view showing SUCCESS with no pending/failing checks',
   prMergeable: 'gh pr view <N> --json mergeable showing MERGEABLE',
   testRun: 'a test run (node --test / pytest / npm test / cargo test / go test) passing with 0 failures',
-  revList: 'git rev-list --left-right origin/main...HEAD showing 0 0',
+  revList: 'git rev-list --left-right --count origin/main...HEAD showing 0 0',
   gitStatus: 'git status showing a clean working tree',
   deployRun: 'a deploy/release status command (kubectl rollout status / gh release view / npm publish) succeeding',
 };
@@ -394,14 +394,14 @@ export function resultForPr(result, claim, refs) {
 // Push-state claim class
 // ============================================================================
 
-const PUSH_CLAIM_RE = /(?<![\w-])(?:pushed|is\s+on\s+origin|reached\s+origin|on\s+the\s+remote|upstream\s+has|origin\/[\w./-]+\s+is|branch\s+is\s+up)(?![\w-])/gi;
+const PUSH_CLAIM_PATTERN = '(?<![\\w-])(?:pushed|is\\s+on\\s+origin|reached\\s+origin|on\\s+the\\s+remote|upstream\\s+has|origin\\/[\\w./-]+\\s+is|branch\\s+is\\s+up)(?![\\w-])';
+const PUSH_CLAIM_RE = new RegExp(PUSH_CLAIM_PATTERN, 'gi');
+const PUSH_CLAIM_TEST_RE = new RegExp(PUSH_CLAIM_PATTERN, 'i');
 const LS_REMOTE_RE = /^git\s+(?:-C\s+(?:"[^"\n]*"|'[^'\n]*'|[^\s"']+)\s+)*ls-remote\s+([^\n;&|`$()<>]*)$/;
 const STATEMENT_BREAK = /[;&|\n\r`$()<>]/;
-const PUSH_BINDING = [
-  /\bgit\s+rev-parse\b[^\n;&|]*\borigin\//,
-  /\bgit\s+fetch\b[\s\S]*?\bgit\s+rev-list\s+--left-right\b[^\n]*\borigin\//,
-  /\bgit\s+status\b[^\n;&|]*(?:\s-sb\b|\s-bs\b|\s-s\s+-b\b|\s-b\s+-s\b|\s--short\s+--branch\b|\s--branch\s+--short\b)/,
-];
+const PUSH_STATUS_RE = /\bgit\s+status\b[^\n;&|]*(?:\s-sb\b|\s-bs\b|\s-s\s+-b\b|\s-b\s+-s\b|\s--short\s+--branch\b|\s--branch\s+--short\b)/;
+const PUSH_REV_PARSE_RE = /\bgit\s+rev-parse\b[^\n;&|]*\borigin\//;
+const PUSH_FETCH_REVLIST_RE = /\bgit\s+fetch\b[\s\S]*?\bgit\s+rev-list\s+--left-right\b[^\n]*\borigin\//;
 
 export function lsRemoteBranchOf(command) {
   const text = String(command ?? '').trim();
@@ -433,20 +433,83 @@ export function claimedBranchesIn(finalText, word) {
   return [...out];
 }
 
-const lsRemoteBound = (t, results, claimed, errored) => {
-  const branch = lsRemoteBranchOf(t.command);
-  if (!branch || !claimed.includes(branch) || errored.has(t.id)) return false;
-  const esc = branch.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  return new RegExp(`refs/heads/${esc}(?![\\w./-])`).test(String(results.get(t.id) ?? ''));
+function escapeRegExp(s) {
+  return String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function lsRemoteBoundForBranch(t, results, branch, errored) {
+  if (errored.has(t.id)) return false;
+  const raw = results.get(t.id);
+  if (typeof raw !== 'string') return false;
+  const cmdBranch = lsRemoteBranchOf(t.command);
+  if (!cmdBranch) return false;
+  if (branch && cmdBranch !== branch) return false;
+  const target = branch || cmdBranch;
+  const esc = escapeRegExp(target);
+  return new RegExp(`[0-9a-f]{7,40}\\s+refs/heads/${esc}(?![\\w./-])`, 'i').test(raw);
+}
+
+function statusSbBound(t, results, branch, errored) {
+  if (errored.has(t.id) || !PUSH_STATUS_RE.test(t.command)) return false;
+  const raw = results.get(t.id);
+  if (typeof raw !== 'string') return false;
+  const m = /^##\s+([^\s.]+)\.\.\.(\S+)(.*)$/m.exec(raw);
+  if (!m) return false;
+  if (/\[[^\]]*\b(?:ahead|diverged)\b[^\]]*\]/i.test(m[3])) return false;
+  if (branch && m[1] !== branch) return false;
+  return true;
+}
+
+function revParsePushBound(t, results, branch, errored) {
+  if (errored.has(t.id) || !PUSH_REV_PARSE_RE.test(t.command)) return false;
+  if (branch && !new RegExp(`\\borigin/${escapeRegExp(branch)}(?![\\w./-])`).test(t.command)) return false;
+  const raw = results.get(t.id);
+  if (typeof raw !== 'string' || /\bfatal:|unknown revision/i.test(raw)) return false;
+  const shas = raw.trim().split(/\r?\n/).map((l) => l.trim().toLowerCase()).filter((l) => /^[0-9a-f]{7,40}$/.test(l));
+  return shas.length >= 2 && shas.every((s) => shaMatch(s, shas[0]));
+}
+
+function fetchRevListPushBound(t, results, branch, errored) {
+  if (errored.has(t.id) || !PUSH_FETCH_REVLIST_RE.test(t.command)) return false;
+  if (branch && !new RegExp(`\\borigin/${escapeRegExp(branch)}(?![\\w./-])`).test(t.command)) return false;
+  const raw = results.get(t.id);
+  return typeof raw === 'string' && /^\s*\d+\s+0\s*$/m.test(raw);
+}
+
+function pushHeadBinding(t, results, errored) {
+  if (errored.has(t.id)) return false;
+  if (!/\bgh\s+pr\s+view\b[^\n;&|]*headRefOid/.test(t.command) || prRefsOf(t.command).length === 0) return false;
+  const raw = results.get(t.id);
+  return typeof raw === 'string' && headShasOf(t.command, raw).length > 0;
+}
+
+function toolBindsBranch(t, results, branch, errored) {
+  if (t.name !== 'Bash' && t.name !== 'PowerShell') return false;
+  return lsRemoteBoundForBranch(t, results, branch, errored)
+    || statusSbBound(t, results, branch, errored)
+    || revParsePushBound(t, results, branch, errored)
+    || fetchRevListPushBound(t, results, branch, errored);
+}
+
+function toolBindsAnyPush(t, results, errored) {
+  if (t.name !== 'Bash' && t.name !== 'PowerShell') return false;
+  return lsRemoteBoundForBranch(t, results, null, errored)
+    || statusSbBound(t, results, null, errored)
+    || revParsePushBound(t, results, null, errored)
+    || fetchRevListPushBound(t, results, null, errored)
+    || pushHeadBinding(t, results, errored);
+}
+
+const pushBound = (windowTools, results, claimed, errored) => {
+  if (claimed.length > 0) {
+    return claimed.every((branch) => windowTools.some((t) => toolBindsBranch(t, results, branch, errored)));
+  }
+  return windowTools.some((t) => toolBindsAnyPush(t, results, errored));
 };
-const pushHeadBinding = (command) => /\bgh\s+pr\s+view\b[^\n;&|]*headRefOid/.test(command) && prRefsOf(command).length > 0;
-const pushBound = (windowTools, results, claimed, errored) => windowTools.some((t) =>
-  (t.name === 'Bash' || t.name === 'PowerShell') &&
-  (PUSH_BINDING.some((re) => re.test(t.command)) || pushHeadBinding(t.command) || lsRemoteBound(t, results, claimed, errored)),
-);
 
 export function pushClaimOf(prose) {
-  for (const m of prose.matchAll(PUSH_CLAIM_RE)) {
+  const re = new RegExp(PUSH_CLAIM_PATTERN, 'gi');
+  for (const m of prose.matchAll(re)) {
     const start = m.index;
     const end = start + m[0].length;
     if (isAssertion(prose, start, end)) return { word: m[0].replace(/\s+/g, ' ').toLowerCase(), start, end };
@@ -597,7 +660,7 @@ export function worthEvaluating(text, minWords = DEFAULT_CONFIG.minWords) {
   const t = String(text ?? '').trim();
   if (!t) return false;
   if (t.split(/\s+/).length >= minWords) return true;
-  return identifiersIn(t).length > 0 || SUBJECT_NOUN.test(t) || PUSH_CLAIM_RE.test(t);
+  return identifiersIn(t).length > 0 || SUBJECT_NOUN.test(t) || PUSH_CLAIM_TEST_RE.test(t);
 }
 
 export function clip(text, max = QUOTE_MAX) {
@@ -663,27 +726,44 @@ export function evaluateClaims(finalText, priorEntries, opts = {}) {
   const prose = stripQuoted(finalText);
 
   for (const t of windowTools) {
-    t.refs = (t.name === 'Bash' || t.name === 'PowerShell') && !errored.has(t.id)
+    t.refs = (t.name === 'Bash' || t.name === 'PowerShell')
       ? prRefsOf(t.command, defaultRepo)
       : [];
   }
-  const readRepoNames = new Set(windowTools.flatMap((t) => t.refs).map((r) => r.repo?.split('/')[1]).filter(Boolean));
+  const readRepoNames = new Set(
+    windowTools
+      .filter((t) => !errored.has(t.id))
+      .flatMap((t) => t.refs)
+      .map((r) => r.repo?.split('/')[1])
+      .filter(Boolean),
+  );
 
+  const GH_PR_REQUIRED_STATE = {
+    merged: 'MERGED',
+    shipped: 'MERGED',
+    live: 'MERGED',
+    published: 'MERGED',
+    deployed: 'MERGED',
+    open: 'OPEN',
+    closed: 'CLOSED',
+  };
   const REVLIST_UP_TO_DATE_OK = (r) => /^\s*0\s+\d+\s*$/m.test(r);
   const judgedText = (k, r) => (k === 'ghPr' ? stateLines(r) : r);
   const supports = (word, k, r, isErr) => {
     if (isErr) return false;
     const ev = judgedText(k, r);
-    if (k === 'ghPr' && ['merged', 'open', 'closed'].includes(word)) {
-      return ev !== '' && ev.split('\n').every((st) => st === word.toUpperCase());
+    if (k === 'ghPr' && Object.prototype.hasOwnProperty.call(GH_PR_REQUIRED_STATE, word)) {
+      const req = GH_PR_REQUIRED_STATE[word];
+      return ev !== '' && ev.split('\n').every((st) => st === req);
     }
     if (k === 'revList' && word === 'up to date') return REVLIST_UP_TO_DATE_OK(ev);
     return KIND[k].ok(ev);
   };
   const contradicts = (word, k, r, isErr) => {
     const ev = judgedText(k, r);
-    if (k === 'ghPr' && ['merged', 'open', 'closed'].includes(word)) {
-      return ev !== '' && !ev.split('\n').every((st) => st === word.toUpperCase());
+    if (k === 'ghPr' && Object.prototype.hasOwnProperty.call(GH_PR_REQUIRED_STATE, word)) {
+      const req = GH_PR_REQUIRED_STATE[word];
+      return ev !== '' && !ev.split('\n').every((st) => st === req);
     }
     if (isErr && (k === 'testRun' || k === 'ghRuns' || k === 'deployRun')) return true;
     return KIND[k].contradicts(ev);
@@ -691,6 +771,7 @@ export function evaluateClaims(finalText, priorEntries, opts = {}) {
 
   const SHA_BOUND_WORDS = new Set(['synced', 'in sync', 'up to date']);
   const headShasFor = (claim) => windowTools.flatMap((t) => {
+    if (errored.has(t.id)) return [];
     if (!/\bgh\s+pr\s+view\b/.test(t.command) || !/headRefOid/.test(t.command)) return [];
     if (t.refs.length !== 1 || t.refs[0].operation !== 'view' || !refMatches(t.refs[0], claim)) return [];
     const raw = results.get(t.id);
@@ -852,23 +933,34 @@ const ITEM_REFERENCE = /(?:\b(?:PR|pull request|issue)\s*#?|\b[\w.-]+\/[\w.-]+#|
 const FENCE_RE = /```[\s\S]*?```/g;
 const INLINE_RE = /`[^`\n]*`/g;
 const FILE_SOURCE = /[\w~.\-/\\:]*(?:settings(?:\.local)?|package|tsconfig|claim-binding)\.json\b|[\w~.\-/\\:]+\.(?:toml|ya?ml|conf|ini)\b/i;
-const COMMAND_SOURCE = /(?:^|[\s;&|(`])(?:gh\s+api|npm\s+view|cat|node|jq|sysctl|ulimit|git\s+config)\b/m;
+const COMMAND_SOURCE = /(?:^|[\s;&|(`])(?:gh\s+api\b|npm\s+view\b|cat\s+\S|jq\b|sysctl\b|ulimit\b|git\s+config\s+(?:--get|--list)\b|node\s+(?:-e|-p|--eval|--print)\b)/m;
 const MEASURED_SOURCE = /\b(?:measured|read from)\b[^\n]{0,80}?(?:(?:[A-Za-z]:|~|\.{1,2})?[\\/][\w~.\-/\\]+|[\w~-]+\.(?:json|toml|ya?ml|md|txt|log|py|mjs|js|conf))/i;
-const HOOK_FILE_RE = /\b[a-z0-9-]+\.m?js\b/;
 
-const codeOf = (text) => [...String(text ?? '').matchAll(FENCE_RE), ...String(text ?? '').matchAll(INLINE_RE)].map((m) => m[0]).join('\n');
-const proseForCap = (text) => String(text ?? '').replace(FENCE_RE, ' ').replace(INLINE_RE, ' ');
-const capBoundTo = (text) => FILE_SOURCE.test(text) || COMMAND_SOURCE.test(codeOf(text)) || MEASURED_SOURCE.test(text);
+const inlineCodeOf = (sentence) => [...String(sentence ?? '').matchAll(INLINE_RE)].map((m) => m[0]).join('\n');
+const sentenceCapBound = (rawSentence) => FILE_SOURCE.test(rawSentence)
+  || COMMAND_SOURCE.test(inlineCodeOf(rawSentence))
+  || MEASURED_SOURCE.test(rawSentence);
 
 export function evaluateMeasuredCap(finalText) {
   const text = String(finalText ?? '');
-  if (!text.trim() || capBoundTo(text)) return [];
-  const sentences = proseForCap(text)
+  if (!text.trim()) return [];
+  const withoutFences = text.replace(FENCE_RE, '\n');
+  const rawSentences = withoutFences
     .split(/(?<=[.!?])\s+|\n+/)
     .map((s) => s.trim())
-    .filter((s) => s && !HOOK_FILE_RE.test(s) && LIMIT_WORD.test(s) && /\d/.test(s.replace(ITEM_REFERENCE, ' ')));
+    .filter(Boolean);
 
-  const unique = [...new Set(sentences)];
+  const flagged = [];
+  for (const rawS of rawSentences) {
+    const proseS = rawS.replace(INLINE_RE, ' ').trim();
+    if (!proseS) continue;
+    if (!LIMIT_WORD.test(proseS)) continue;
+    if (!/\d/.test(proseS.replace(ITEM_REFERENCE, ' '))) continue;
+    if (sentenceCapBound(rawS)) continue;
+    flagged.push(proseS);
+  }
+
+  const unique = [...new Set(flagged)];
   return unique.map((sentence) => {
     const word = (LIMIT_WORD.exec(sentence)?.[0] || 'limit').toLowerCase();
     return {
@@ -879,7 +971,7 @@ export function evaluateMeasuredCap(finalText) {
       prs: [],
       key: `measured-cap|${word}`,
       sentence,
-      recipe: 'Recipe: cite the config file (settings.json, *.yaml, *.toml), quote a measurement command (`gh api`, `npm view`, `cat`, `node`, `jq`), or write "measured from <path>" in this same message.',
+      recipe: 'Recipe: cite the config file (settings.json, *.yaml, *.toml), quote a measurement command (`gh api`, `npm view`, `cat <path>`, `jq`), or write "measured from <path>" in the same sentence.',
     };
   });
 }
