@@ -1262,3 +1262,54 @@ test("verify enforces command_sha256 against committed .receipt-gate.json with b
     assert.match(verCorrupt.stdout || "", /CANNOT EVALUATE/);
   });
 });
+
+test("reliability diagnostics: _load_crypto preserves error reason and _remove_throwaway_worktree warns on failure", () => {
+  withTempDir((dir) => {
+    const pyDir = join(PLUGIN_DIR, "python");
+
+    // 1. _load_crypto() returns (None, "<error reason>") and ed25519_unavailable_reason() surfaces it.
+    const cryptoScript = [
+      "import json, sys",
+      `sys.path.insert(0, ${JSON.stringify(pyDir)})`,
+      "sys.modules['cryptography'] = None",
+      "import receipt_common as rc",
+      "mods, err = rc._load_crypto()",
+      "reason = rc.ed25519_unavailable_reason()",
+      "print(json.dumps({'mods': mods, 'err': err, 'reason': reason}))",
+    ].join("; ");
+    const cryptoRes = spawnSync(PY, ["-B", "-c", cryptoScript], {
+      encoding: "utf8",
+      windowsHide: true,
+      timeout: 15000,
+    });
+    assert.equal(cryptoRes.status, 0, `_load_crypto probe failed:\n${cryptoRes.stdout}\n${cryptoRes.stderr}`);
+    const cryptoOut = JSON.parse((cryptoRes.stdout || "").trim());
+    assert.equal(cryptoOut.mods, null, "_load_crypto() must return None mods when cryptography import fails");
+    assert.equal(typeof cryptoOut.err, "string", "_load_crypto() must return a diagnostic error string");
+    assert.ok(cryptoOut.err.length > 0, "_load_crypto() error reason must be non-empty");
+    assert.equal(cryptoOut.reason, cryptoOut.err, "ed25519_unavailable_reason() must match _load_crypto()[1]");
+
+    // 2. _remove_throwaway_worktree() emits a WARNING: line to stderr when cleanup fails on a non-repo path.
+    const nonRepo = join(dir, "not-a-git-repo");
+    mkdirSync(nonRepo, { recursive: true });
+    const fakeWt = join(dir, "missing-wt");
+    const wtScript = [
+      "import sys",
+      "from pathlib import Path",
+      `sys.path.insert(0, ${JSON.stringify(pyDir)})`,
+      "import emit_receipt as er",
+      `er._remove_throwaway_worktree(Path(${JSON.stringify(nonRepo)}), Path(${JSON.stringify(fakeWt)}))`,
+    ].join("; ");
+    const wtRes = spawnSync(PY, ["-B", "-c", wtScript], {
+      encoding: "utf8",
+      windowsHide: true,
+      timeout: 15000,
+    });
+    assert.equal(wtRes.status, 0, `_remove_throwaway_worktree probe failed:\n${wtRes.stdout}\n${wtRes.stderr}`);
+    assert.match(
+      wtRes.stderr || "",
+      /^WARNING:/m,
+      `_remove_throwaway_worktree() must emit a WARNING: line to stderr on failure, got stderr=${JSON.stringify(wtRes.stderr)}`,
+    );
+  });
+});

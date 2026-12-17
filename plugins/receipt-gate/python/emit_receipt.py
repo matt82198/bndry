@@ -99,7 +99,7 @@ def _verify_caller_untouched(repo: Path, before: dict):
 
 def _remove_throwaway_worktree(repo: Path, wt: Path):
     try:
-        subprocess.run(
+        res = subprocess.run(
             ["git", "-C", str(repo), "worktree", "remove", "--force", str(wt)],
             env=rc.scrub_git_env(),
             capture_output=True,
@@ -107,6 +107,11 @@ def _remove_throwaway_worktree(repo: Path, wt: Path):
             errors="replace",
             timeout=30,
         )
+        if res.returncode != 0:
+            print(
+                "WARNING: git worktree remove failed for %s: %s" % (wt, (res.stderr or "").strip()),
+                file=sys.stderr,
+            )
         subprocess.run(
             ["git", "-C", str(repo), "worktree", "prune"],
             env=rc.scrub_git_env(),
@@ -115,8 +120,8 @@ def _remove_throwaway_worktree(repo: Path, wt: Path):
             errors="replace",
             timeout=30,
         )
-    except Exception:
-        pass
+    except (OSError, subprocess.SubprocessError) as exc:
+        print("WARNING: throwaway worktree cleanup failed (%s): %s" % (wt, exc), file=sys.stderr)
 
 
 def _unquote_windows_token(tok: str) -> str:
@@ -278,8 +283,8 @@ def write_atomic_json(out_path: Path, envelope: dict):
     except BaseException:
         try:
             tmp_path.unlink(missing_ok=True)
-        except OSError:
-            pass
+        except OSError as exc:
+            print("WARNING: could not remove temp receipt file %s: %s" % (tmp_path, exc), file=sys.stderr)
         raise
 
 

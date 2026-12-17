@@ -134,13 +134,22 @@ def read_committed_config(repo: Path, ref: str, config_rel: str = DEFAULT_CONFIG
         raise ReceiptError("cannot read config %s:%s: %s" % (ref, norm, exc))
 
 
-def _crypto():
+def _load_crypto():
     try:
         from cryptography.hazmat.primitives import serialization
         from cryptography.hazmat.primitives.asymmetric import ed25519
-    except Exception:
-        return None
-    return serialization, ed25519
+    except (ImportError, OSError) as exc:
+        return None, "%s: %s" % (type(exc).__name__, exc)
+    return (serialization, ed25519), None
+
+
+def _crypto():
+    mods, _err = _load_crypto()
+    return mods
+
+
+def ed25519_unavailable_reason():
+    return _load_crypto()[1]
 
 
 def ed25519_available() -> bool:
@@ -149,9 +158,9 @@ def ed25519_available() -> bool:
 
 def generate_ed25519_keypair(private_path, public_path) -> str:
     """Write a fresh Ed25519 keypair (PKCS8 private PEM + SPKI public .pub). Returns key_id."""
-    mods = _crypto()
+    mods, err = _load_crypto()
     if mods is None:
-        raise ReceiptError("cryptography is not installed; cannot generate an Ed25519 keypair")
+        raise ReceiptError("cryptography is not installed; cannot generate an Ed25519 keypair (%s)" % err)
     serialization, ed25519 = mods
     key = ed25519.Ed25519PrivateKey.generate()
     priv = key.private_bytes(
@@ -170,8 +179,8 @@ def generate_ed25519_keypair(private_path, public_path) -> str:
     priv_p.write_bytes(priv)
     try:
         os.chmod(priv_p, 0o600)
-    except OSError:
-        pass
+    except OSError as exc:
+        print("WARNING: could not set 0600 permissions on %s: %s" % (priv_p, exc), file=sys.stderr)
     pub_p.write_bytes(pub)
     return key_id_for_pubkey(pub)
 
@@ -183,9 +192,9 @@ def key_id_for_pubkey(pub_pem: bytes) -> str:
 
 def parse_ed25519_pubkey(pem_bytes: bytes, label: str = "pubkey"):
     """Parse an Ed25519 public key PEM blob; raise ReceiptError on any corruption."""
-    mods = _crypto()
+    mods, err = _load_crypto()
     if mods is None:
-        raise ReceiptError("cryptography is not installed; cannot verify Ed25519 receipts")
+        raise ReceiptError("cryptography is not installed; cannot verify Ed25519 receipts (%s)" % err)
     serialization, ed25519 = mods
     try:
         pub = serialization.load_pem_public_key(pem_bytes)
@@ -199,9 +208,9 @@ def parse_ed25519_pubkey(pem_bytes: bytes, label: str = "pubkey"):
 def sign(canonical: bytes, scheme: str, private_key_path=None, hmac_secret=None) -> dict:
     """Sign canonical bytes. Returns {'scheme', 'value' (base64), 'key_id'}."""
     if scheme == "ed25519":
-        mods = _crypto()
+        mods, err = _load_crypto()
         if mods is None:
-            raise ReceiptError("scheme ed25519 requested but cryptography is not importable")
+            raise ReceiptError("scheme ed25519 requested but cryptography is not importable (%s)" % err)
         if not private_key_path or not Path(private_key_path).is_file():
             raise ReceiptError("Ed25519 private key not found (pass --key or set %s)" % KEY_ENV)
         serialization, ed25519 = mods
