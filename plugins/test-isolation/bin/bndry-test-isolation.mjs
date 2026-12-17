@@ -268,12 +268,35 @@ function runGit(repoDir, args, baseEnv) {
 }
 
 export function snapshotRemoteHeads(repoDir, remoteName = "origin", baseEnv = process.env) {
+  let repoStat;
+  try {
+    repoStat = fs.statSync(repoDir);
+  } catch (err) {
+    return {
+      status: "error",
+      error: `remote-tripwire: --repo path is not accessible (${repoDir}): ${err?.code || err?.message || String(err)}`,
+    };
+  }
+  if (!repoStat.isDirectory()) {
+    return {
+      status: "error",
+      error: `remote-tripwire: --repo path is not a directory (${repoDir})`,
+    };
+  }
+
   const inRepo = runGit(repoDir, ["rev-parse", "--git-dir"], baseEnv);
   if (inRepo.error) {
     return { status: "error", error: `remote-tripwire: git probe failed: ${inRepo.error.message}` };
   }
   if (inRepo.status !== 0) {
-    return { status: "skipped", reason: `not a git repository (${repoDir})` };
+    const stderrText = (inRepo.stderr || "").trim();
+    if (/not a git repository/i.test(stderrText)) {
+      return { status: "skipped", reason: `not a git repository (${repoDir})` };
+    }
+    return {
+      status: "error",
+      error: `remote-tripwire: git rev-parse failed (exit ${inRepo.status}): ${stderrText || "unknown error"}`,
+    };
   }
 
   const remotesRes = runGit(repoDir, ["remote"], baseEnv);

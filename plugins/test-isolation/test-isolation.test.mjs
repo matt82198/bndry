@@ -446,3 +446,36 @@ test("T7: Windows .cmd/.bat shim execution preserves spaced args, blocks cmd.exe
     rmDir(tmp);
   }
 });
+
+test("T8: fails closed when --repo does not exist or is not a directory (never SKIPPED)", () => {
+  const tmp = makeTempDir("bndry-iso-t8-");
+  const fakeHome = path.join(tmp, "real-home");
+  const missingRepo = path.join(tmp, "definitely-does-not-exist");
+  const fileNotDir = path.join(tmp, "plain-file.txt");
+  const marker = path.join(tmp, "child-ran.marker");
+  fs.mkdirSync(fakeHome, { recursive: true });
+  fs.writeFileSync(fileNotDir, "hi", "utf8");
+
+  try {
+    const resMissing = runCli([
+      "--home-root", fakeHome,
+      "--repo", missingRepo,
+      "--",
+      process.execPath, "-e", `require('node:fs').writeFileSync(${JSON.stringify(marker)}, 'ran');`,
+    ]);
+    assert.notEqual(resMissing.status, 0, "nonexistent --repo MUST fail closed");
+    assert.doesNotMatch(resMissing.stdout + resMissing.stderr, /SKIPPED/, "nonexistent --repo must NOT report SKIPPED");
+    assert.equal(fs.existsSync(marker), false, "child must not run when --repo is missing");
+
+    const resFile = runCli([
+      "--home-root", fakeHome,
+      "--repo", fileNotDir,
+      "--",
+      process.execPath, "-e", `require('node:fs').writeFileSync(${JSON.stringify(marker)}, 'ran');`,
+    ]);
+    assert.notEqual(resFile.status, 0, "file --repo MUST fail closed");
+    assert.equal(fs.existsSync(marker), false, "child must not run when --repo is a file");
+  } finally {
+    rmDir(tmp);
+  }
+});
