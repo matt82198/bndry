@@ -4,7 +4,7 @@
 // lease store using session_id as owner, and fails closed on unreadable state.
 
 import fs from 'node:fs';
-import { evaluatePreToolUse } from '../lib/hook.mjs';
+import { evaluatePreToolUse, NO_DECISION } from '../lib/hook.mjs';
 
 function writeDeny(reason) {
   const payload = {
@@ -34,9 +34,13 @@ function main() {
     return;
   }
 
-  const result = evaluatePreToolUse(input, { env: process.env });
-  if (result.decision !== 'allow') {
-    writeDeny(result.reason ?? 'Blocked by file lease guard (fail-closed).');
+  try {
+    const result = evaluatePreToolUse(input, { env: process.env });
+    if (result !== NO_DECISION) {
+      writeDeny(result?.reason ?? 'Blocked by file lease guard (fail-closed).');
+    }
+  } catch {
+    writeDeny('File lease evaluation failed (fail-closed).');
   }
 }
 

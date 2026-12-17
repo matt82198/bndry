@@ -138,10 +138,11 @@ function validateCasePolicy(casePolicy) {
   }
 }
 
-function applyCasePolicy(value, casePolicy) {
+function applyCasePolicy(value, casePolicy, repoRoot) {
   if (casePolicy === 'insensitive') return value.toLowerCase();
   if (casePolicy === 'platform') {
-    const isWin = typeof process !== 'undefined' && process?.platform === 'win32';
+    const basis = repoRoot && !isAbsoluteAnyPlatform(value) ? normalizePosixSlashes(repoRoot) : value;
+    const isWin = /^[A-Za-z]:\//.test(basis) || basis.startsWith('//');
     return isWin ? value.toLowerCase() : value;
   }
   return value;
@@ -216,7 +217,7 @@ export function* leaseLocations(cwd, storeDir, repoRoot) {
       dir = parent;
     }
   }
-  yield { repoRoot: null, storeDir: joinWithBase(cwd, '.bndry/leases') };
+  throw new Error('No Git root found. Set BNDRY_LEASE_DIR or BNDRY_REPO_ROOT to a shared location.');
 }
 
 /**
@@ -237,7 +238,7 @@ export function canonicalClaimPath(inputPath, options = {}) {
 
   const rawInput = String(inputPath);
   const resolvedInput = cwd && !isAbsoluteAnyPlatform(rawInput) ? joinWithBase(cwd, rawInput) : rawInput;
-  let candidate = applyCasePolicy(normalizePosixSlashes(resolvedInput), casePolicy);
+  let candidate = applyCasePolicy(normalizePosixSlashes(resolvedInput), casePolicy, repoRoot);
 
   if (repoRoot) {
     const rawRoot = String(repoRoot);
@@ -310,10 +311,10 @@ async function safeStat($, p, options) {
   }
 }
 
-// Resolve the longest existing prefix before folding "..". Some hosts only
-// expose file kinds, in which case keep the original lexical spelling.
+// A file kind alone cannot identify a symlink's target.
 async function pluginRealPath($, input) {
-  if (!input || !isAbsoluteAnyPlatform(input)) return input;
+  if (!input) return input;
+  if (!isAbsoluteAnyPlatform(input)) throw new Error('Cannot determine realPath without an absolute path');
   let current = input.replace(/\\/g, '/');
   const tail = [];
   while (current) {
@@ -321,15 +322,25 @@ async function pluginRealPath($, input) {
     if (!stat.ok) throw new Error(stat.error);
     if (!stat.missing) {
       const real = stat.value?.realPath;
-      if (!real) return input;
+      if (typeof real !== 'string' || !isAbsoluteAnyPlatform(real)) {
+        throw new Error('Host did not supply an absolute realPath');
+      }
+      const up = tail.lastIndexOf('..');
+      if (up >= 0) {
+        const prefix = normalizePosixSlashes(joinWithBase(real, tail.splice(up).reverse().join('/')));
+        current = tail.length ? joinWithBase(prefix, tail.reverse().join('/')) : prefix;
+        tail.length = 0;
+        continue;
+      }
       return tail.length ? joinWithBase(real, tail.reverse().join('/')) : real;
     }
     const split = current.lastIndexOf('/');
-    if (split <= 0 || /^[A-Za-z]:\/[^/]*$/.test(current) || /^\/\/[^/]+\/[^/]+$/.test(current)) break;
+    if (split < 0 || current === '/' || /^[A-Za-z]:\/$/.test(current) || /^\/\/[^/]+\/[^/]+$/.test(current)) break;
     tail.push(current.slice(split + 1));
-    current = current.slice(0, split);
+    const atRoot = split === 0 || /^[A-Za-z]:\/[^/]*$/.test(current);
+    current = current.slice(0, atRoot ? split + 1 : split);
   }
-  return input;
+  throw new Error('Cannot determine realPath for lease check');
 }
 
 async function pluginLocation($, options, cwd) {

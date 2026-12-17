@@ -70,7 +70,14 @@ function resolveRealPathBestEffort(inputPath) {
       // The JS realpath implementation folds ".." before following symlinks.
       // Let the OS resolve the existing prefix in filesystem traversal order.
       const real = fs.realpathSync.native(cur);
-      return tail.length > 0 ? path.join(real, ...tail.reverse()) : real;
+      if (!tail.length) return real;
+      tail.reverse();
+      const up = tail.indexOf('..');
+      if (up < 0) return path.join(real, ...tail);
+      // Cancelling a missing component can expose another existing symlink.
+      // Retry before folding any later ".." across that link.
+      cur = joinWithBase(path.join(real, ...tail.slice(0, up + 1)), tail.slice(up + 1).join('/'));
+      tail.length = 0;
     } catch {
       const parent = path.dirname(cur);
       if (!parent || parent === cur) {
@@ -80,7 +87,7 @@ function resolveRealPathBestEffort(inputPath) {
       cur = parent;
     }
   }
-  return inputPath;
+  throw new LeaseStoreError('Lease path exceeds the resolution limit');
 }
 
 export class ClaimConflict extends Error {
@@ -205,31 +212,6 @@ function validateLeaseRecord(obj, filePath) {
   };
 }
 
-function writeExclusiveJson(filePath, payload) {
-  const data = Buffer.from(JSON.stringify(payload) + '\n', 'utf8');
-  let fd;
-  try {
-    fd = fs.openSync(filePath, 'wx');
-  } catch (err) {
-    if (err && err.code === 'EEXIST') return false;
-    throw new LeaseStoreError(`Failed exclusive create for ${filePath}: ${err?.message ?? err}`, err);
-  }
-  try {
-    fs.writeSync(fd, data, 0, data.length, 0);
-    fs.fsyncSync(fd);
-    return true;
-  } catch (err) {
-    try { fs.closeSync(fd); } catch {}
-    fd = undefined;
-    try { fs.unlinkSync(filePath); } catch {}
-    throw new LeaseStoreError(`Failed writing lease file ${filePath}: ${err?.message ?? err}`, err);
-  } finally {
-    if (fd !== undefined) {
-      try { fs.closeSync(fd); } catch {}
-    }
-  }
-}
-
 function writeAtomicReplaceJson(filePath, payload) {
   const dir = path.dirname(filePath);
   const tmpPath = path.join(dir, `.${path.basename(filePath)}.${randomUUID()}.tmp`);
@@ -237,7 +219,7 @@ function writeAtomicReplaceJson(filePath, payload) {
   let fd;
   try {
     fd = fs.openSync(tmpPath, 'wx');
-    fs.writeSync(fd, data, 0, data.length, 0);
+    fs.writeFileSync(fd, data);
     fs.fsyncSync(fd);
     fs.closeSync(fd);
     fd = undefined;
@@ -251,46 +233,21 @@ function writeAtomicReplaceJson(filePath, payload) {
   }
 }
 
-function readLeaseFileSync(filePath, { retryTransient = true } = {}) {
-  const maxAttempts = retryTransient ? 40 : 1;
-  let lastErr = null;
-  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
-    let raw;
-    try {
-      raw = fs.readFileSync(filePath, 'utf8');
-    } catch (err) {
-      if (err && err.code === 'ENOENT') return null;
-      if (retryTransient && err && (err.code === 'EBUSY' || err.code === 'EPERM') && attempt + 1 < maxAttempts) {
-        lastErr = err;
-        sleepMsSync(3);
-        continue;
-      }
-      throw new LeaseStoreError(`Unreadable lease file ${filePath}: ${err?.message ?? err}`, err);
-    }
-
-    if (raw.length === 0) {
-      if (retryTransient && attempt + 1 < maxAttempts) {
-        lastErr = new Error('empty lease file');
-        sleepMsSync(3);
-        continue;
-      }
-      throw new LeaseStoreError(`Corrupt (empty) lease file ${filePath}`);
-    }
-
-    try {
-      const parsed = JSON.parse(raw);
-      return validateLeaseRecord(parsed, filePath);
-    } catch (err) {
-      if (err instanceof LeaseStoreError) throw err;
-      if (retryTransient && attempt + 1 < maxAttempts) {
-        lastErr = err;
-        sleepMsSync(3);
-        continue;
-      }
-      throw new LeaseStoreError(`Corrupt lease JSON at ${filePath}: ${err?.message ?? err}`, err);
-    }
+function readLeaseFileSync(filePath) {
+  let raw;
+  try {
+    raw = fs.readFileSync(filePath, 'utf8');
+  } catch (err) {
+    if (err?.code === 'ENOENT') return null;
+    throw new LeaseStoreError(`Unreadable lease file ${filePath}: ${err?.message ?? err}`, err);
   }
-  throw new LeaseStoreError(`Unreadable lease file ${filePath}: ${lastErr?.message ?? 'timeout'}`, lastErr);
+  if (!raw.length) throw new LeaseStoreError(`Corrupt (empty) lease file ${filePath}`);
+  try {
+    return validateLeaseRecord(JSON.parse(raw), filePath);
+  } catch (err) {
+    if (err instanceof LeaseStoreError) throw err;
+    throw new LeaseStoreError(`Corrupt lease JSON at ${filePath}: ${err?.message ?? err}`, err);
+  }
 }
 
 // Publish a nonempty directory atomically. Removing a specific owner's
@@ -515,21 +472,10 @@ export class FsClaimStore {
       expiresAtMs,
     };
 
-    const maxRounds = 25;
-    for (let round = 0; round < maxRounds; round += 1) {
-      // Fast path: one atomic exclusive create (O_CREAT | O_EXCL).
-      if (writeExclusiveJson(leaseFile, payload)) {
-        return finalizeAcquired(leaseFile, payload, expiresAtMs);
-      }
-
-      // EEXIST: inspect existing lease record.
-      const existing = readLeaseFileSync(leaseFile, { retryTransient: true });
-      if (!existing) {
-        // Released concurrently between EEXIST and read; retry exclusive create.
-        continue;
-      }
-
-      if (existing.expiresAtMs > nowMs) {
+    // Serialize both first claims and steals. Readers see only complete records.
+    const result = this._withReclaimLock(canonicalPath, () => {
+      const existing = readLeaseFileSync(leaseFile);
+      if (existing && existing.expiresAtMs > nowMs) {
         throw new ClaimConflict({
           holder: existing.owner,
           expiresAtMs: existing.expiresAtMs,
@@ -537,54 +483,13 @@ export class FsClaimStore {
           conflictingPaths: [canonicalPath],
         });
       }
-
-      // Existing lease is expired: serialize steal under per-path reclaim lock.
-      const result = this._withReclaimLock(canonicalPath, () => {
-        const recheck = readLeaseFileSync(leaseFile, { retryTransient: true });
-        if (!recheck) {
-          if (writeExclusiveJson(leaseFile, payload)) {
-            return { acquired: finalizeAcquired(leaseFile, payload, expiresAtMs) };
-          }
-          return { retry: true };
-        }
-        if (recheck.expiresAtMs > nowMs) {
-          throw new ClaimConflict({
-            holder: recheck.owner,
-            expiresAtMs: recheck.expiresAtMs,
-            leaseId: recheck.leaseId,
-            conflictingPaths: [canonicalPath],
-          });
-        }
-        try {
-          fs.unlinkSync(leaseFile);
-        } catch (err) {
-          if (!err || err.code !== 'ENOENT') {
-            throw new LeaseStoreError(`Failed removing expired lease ${leaseFile}: ${err?.message ?? err}`, err);
-          }
-        }
-        if (writeExclusiveJson(leaseFile, payload)) {
-          return { acquired: finalizeAcquired(leaseFile, payload, expiresAtMs) };
-        }
-        return { retry: true };
-      });
-
-      if (result && result.acquired) {
-        return result.acquired;
-      }
-      // Another racer won the reclaim lock or slot; loop to observe new live holder or retry.
+      writeAtomicReplaceJson(leaseFile, payload);
+      return finalizeAcquired(leaseFile, payload, expiresAtMs);
+    });
+    if (result.contended) {
+      throw new LeaseStoreError(`Could not acquire lease on ${canonicalPath} due to contention`);
     }
-
-    // Final check after contention rounds: surface live holder or fail closed.
-    const finalExisting = readLeaseFileSync(leaseFile, { retryTransient: true });
-    if (finalExisting && finalExisting.expiresAtMs > nowMs) {
-      throw new ClaimConflict({
-        holder: finalExisting.owner,
-        expiresAtMs: finalExisting.expiresAtMs,
-        leaseId: finalExisting.leaseId,
-        conflictingPaths: [canonicalPath],
-      });
-    }
-    throw new LeaseStoreError(`Could not acquire lease on ${canonicalPath} due to contention`);
+    return result;
   }
 
   /**
@@ -631,7 +536,7 @@ export class FsClaimStore {
       for (const rec of acquired) {
         try {
           const lp = this._leasePath(rec.path);
-          const cur = readLeaseFileSync(lp, { retryTransient: false });
+          const cur = readLeaseFileSync(lp);
           if (cur && cur.leaseId === leaseId) {
             fs.unlinkSync(lp);
           }
@@ -664,7 +569,7 @@ export class FsClaimStore {
     // 1. Check direct canonical path match first.
     const canonical = this.canon(target);
     const directFile = this._leasePath(canonical);
-    const direct = readLeaseFileSync(directFile, { retryTransient: true });
+    const direct = readLeaseFileSync(directFile);
     if (direct) return [direct];
 
     // 2. Otherwise search by leaseId across lease files.
@@ -677,7 +582,7 @@ export class FsClaimStore {
     }
     for (const name of names) {
       if (!name.endsWith('.lease.json')) continue;
-      const rec = readLeaseFileSync(path.join(this.leasesDir, name), { retryTransient: true });
+      const rec = readLeaseFileSync(path.join(this.leasesDir, name));
       if (rec && rec.leaseId === target) {
         matches.push(rec);
       }
@@ -718,7 +623,7 @@ export class FsClaimStore {
     for (const rec of matches) {
       const leaseFile = this._leasePath(rec.path);
       const lockRes = this._withReclaimLock(rec.path, () => {
-        const cur = readLeaseFileSync(leaseFile, { retryTransient: true });
+        const cur = readLeaseFileSync(leaseFile);
         if (!cur || cur.leaseId !== leaseId) {
           throw new LeaseNotFoundError(target);
         }
@@ -793,44 +698,46 @@ export class FsClaimStore {
 
     const leaseId = matches[0].leaseId;
     const releasedPaths = [];
-    for (const rec of matches) {
-      const leaseFile = this._leasePath(rec.path);
-      const lockRes = this._withReclaimLock(rec.path, () => {
-        const cur = readLeaseFileSync(leaseFile, { retryTransient: true });
-        if (!cur || cur.leaseId !== leaseId) {
-          return false;
+    try {
+      for (const rec of matches) {
+        const leaseFile = this._leasePath(rec.path);
+        const lockRes = this._withReclaimLock(rec.path, () => {
+          const cur = readLeaseFileSync(leaseFile);
+          if (!cur || cur.leaseId !== leaseId) {
+            return false;
+          }
+          if (cur.owner !== validOwner) {
+            throw new LeaseOwnershipError({
+              holder: cur.owner,
+              owner: validOwner,
+              leaseId: cur.leaseId,
+              action: 'release',
+            });
+          }
+          try {
+            fs.unlinkSync(leaseFile);
+          } catch (err) {
+            if (err?.code === 'ENOENT') return false;
+            throw new LeaseStoreError(`Failed releasing lease ${leaseFile}: ${err?.message ?? err}`, err);
+          }
+          return true;
+        });
+        if (lockRes && lockRes.contended) {
+          throw new LeaseStoreError(`Could not acquire lock to release ${rec.path}`);
         }
-        if (cur.owner !== validOwner) {
-          throw new LeaseOwnershipError({
-            holder: cur.owner,
-            owner: validOwner,
-            leaseId: cur.leaseId,
-            action: 'release',
-          });
-        }
-        try {
-          fs.unlinkSync(leaseFile);
-        } catch (err) {
-          if (err?.code === 'ENOENT') return false;
-          throw new LeaseStoreError(`Failed releasing lease ${leaseFile}: ${err?.message ?? err}`, err);
-        }
-        return true;
-      });
-      if (lockRes && lockRes.contended) {
-        throw new LeaseStoreError(`Could not acquire lock to release ${rec.path}`);
+        if (lockRes === true) releasedPaths.push(rec.path);
       }
-      if (lockRes === true) releasedPaths.push(rec.path);
-    }
-
-    if (releasedPaths.length) {
-      this._appendLog(KIND_CLAIM_RELEASED, {
-        paths: releasedPaths,
-        owner: validOwner,
-        leaseId,
-        ttlSeconds: matches[0].ttlSeconds,
-        nowMs,
-        expiresAtMs: nowMs,
-      });
+    } finally {
+      if (releasedPaths.length) {
+        this._appendLog(KIND_CLAIM_RELEASED, {
+          paths: releasedPaths,
+          owner: validOwner,
+          leaseId,
+          ttlSeconds: matches[0].ttlSeconds,
+          nowMs,
+          expiresAtMs: nowMs,
+        });
+      }
     }
 
     return { leaseId, owner: validOwner, paths: releasedPaths, releasedAtMs: nowMs };
@@ -849,7 +756,7 @@ export class FsClaimStore {
   getLeaseByCanonical(canonicalPath) {
     const exists = this.assertReadable();
     if (!exists || !fs.existsSync(this.leasesDir)) return null;
-    const rec = readLeaseFileSync(this._leasePath(canonicalPath), { retryTransient: true });
+    const rec = readLeaseFileSync(this._leasePath(canonicalPath));
     if (!rec) return null;
     const nowMs = this.nowMs();
     if (rec.expiresAtMs <= nowMs) return null;
@@ -887,7 +794,7 @@ export class FsClaimStore {
     const out = [];
     for (const name of names) {
       if (!name.endsWith('.lease.json')) continue;
-      const rec = readLeaseFileSync(path.join(this.leasesDir, name), { retryTransient: true });
+      const rec = readLeaseFileSync(path.join(this.leasesDir, name));
       if (!rec) continue;
       const expired = rec.expiresAtMs <= nowMs;
       if (!includeExpired && expired) continue;

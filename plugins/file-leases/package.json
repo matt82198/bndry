@@ -1,7 +1,7 @@
 {
   "name": "@bndry.dev/file-leases",
   "version": "0.1.0",
-  "description": "Atomic filesystem file-path leases for parallel coding agents: exclusive-create claims, host-independent path canonicalization, CLI, and fail-closed Edit/Write guard. Zero dependencies, no network.",
+  "description": "Atomic filesystem file-path leases for parallel coding agents: exclusive claims, host-independent path canonicalization, CLI, and fail-closed Edit/Write guard. Zero dependencies, no network.",
   "license": "MIT",
   "type": "module",
   "bin": {

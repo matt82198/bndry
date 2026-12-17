@@ -2,7 +2,7 @@
 
 Atomic filesystem file-path leases for parallel coding agents. Zero runtime dependencies, Node-only, no network.
 
-Two concurrent sessions claiming the same file race on a single atomic exclusive create (`O_CREAT | O_EXCL`), so at most one session can win. Path identities are canonicalized to a single host-independent form (forward slashes, NFC Unicode, case-folded by default), so `C:\Repo\A.ts` and `c:/repo/a.ts` map to the same lease on Windows and Linux.
+Claims use a per-path lock and publish complete lease records by atomic rename, so at most one concurrent claimant can win. Path identities are canonicalized to a single host-independent form (forward slashes, NFC Unicode, case-folded by default), so `C:\Repo\A.ts` and `c:/repo/a.ts` map to the same lease on Windows and Linux.
 
 ## Install
 
@@ -41,7 +41,7 @@ bndry-lease list --json
 Environment variables:
 
 - `BNDRY_LEASE_DIR` selects a custom lease store. Without an explicit root, a custom store uses absolute keys.
-- `BNDRY_REPO_ROOT` sets the root for repo-relative keys and the default `.bndry/leases` directory. With neither setting, the CLI and guards search upward for the nearest `.git` file or directory. Outside Git, they fall back to `<cwd>/.bndry/leases` with absolute keys.
+- `BNDRY_REPO_ROOT` sets the root for repo-relative keys and the default `.bndry/leases` directory. With neither setting, the CLI and guards search upward for the nearest `.git` file or directory. Outside Git, set either variable to the same absolute path in each session. Without a shared location the CLI reports an error and the guards deny writes.
 - `BNDRY_LEASE_OWNER`: default `--owner` value if omitted on the command line.
 
 Exit codes:
@@ -79,7 +79,8 @@ Behavior:
 
 - `Edit` and `Write` on a path leased by another session are denied with the holder, the ISO expiry timestamp, and the `bndry-lease claim` command.
 - The caller's owner ID is taken from Claude Code's `session_id`.
-- `Edit` and `Write` by the lease owner, or on unleased / expired paths, are allowed.
+- Edits by the lease owner and writes to unleased or expired paths defer to normal permissions.
+- When checking leases, the sandbox needs `stat` to return `realPath` for the target or its nearest existing ancestor. If it cannot resolve the path, the guard denies the write.
 - An unreadable or corrupt lease store denies (fail closed).
 
 ## Out of scope in v0.1

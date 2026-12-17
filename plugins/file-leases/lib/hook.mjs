@@ -6,6 +6,8 @@ import { FsClaimStore, DEFAULT_TTL_SECONDS, resolveLeaseLocation } from './lease
 import { canonicalClaimPath } from './paths.mjs';
 
 export const GUARDED_TOOLS = Object.freeze(['Edit', 'Write']);
+// Only this exact result tells the standalone hook to defer to normal permissions.
+export const NO_DECISION = Object.freeze({});
 
 function isAbsoluteAnyPlatform(p) {
   return p.startsWith('/') || /^[A-Za-z]:[\\/]/.test(p);
@@ -28,7 +30,7 @@ function formatClaimCommand(rawPath, sessionId) {
  *
  * @param {object} input
  * @param {{ storeDir?: string, repoRoot?: string | null, clock?: () => number, env?: Record<string, string | undefined> }} [options]
- * @returns {{ decision: 'allow' | 'deny', reason?: string, holder?: string, expiresAt?: string, leaseId?: string, claimCommand?: string }}
+ * @returns {{ decision?: 'deny', reason?: string, holder?: string, expiresAt?: string, leaseId?: string, claimCommand?: string }}
  */
 export function evaluatePreToolUse(input, options = {}) {
   const env = options.env ?? process.env;
@@ -41,7 +43,7 @@ export function evaluatePreToolUse(input, options = {}) {
 
   const toolName = input.tool_name ?? input.tool ?? '';
   if (!GUARDED_TOOLS.includes(toolName)) {
-    return { decision: 'allow' };
+    return NO_DECISION;
   }
 
   const toolInput = input.tool_input ?? input.args ?? {};
@@ -96,7 +98,7 @@ export function evaluatePreToolUse(input, options = {}) {
       }
     }
 
-    return { decision: 'allow' };
+    return NO_DECISION;
   } catch (err) {
     return {
       decision: 'deny',
