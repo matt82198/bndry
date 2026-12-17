@@ -66,11 +66,18 @@ function hasCryptography() {
 }
 
 function hasNpm() {
-  const r = spawnSync(process.platform === "win32" ? "npm.cmd" : "npm", ["--version"], {
-    encoding: "utf8",
-    windowsHide: true,
-    timeout: 5000,
-  });
+  const r =
+    process.platform === "win32"
+      ? spawnSync("cmd.exe", ["/d", "/s", "/c", "npm --version"], {
+          encoding: "utf8",
+          windowsHide: true,
+          timeout: 5000,
+        })
+      : spawnSync("npm", ["--version"], {
+          encoding: "utf8",
+          windowsHide: true,
+          timeout: 5000,
+        });
   return !r.error && r.status === 0;
 }
 
@@ -535,7 +542,20 @@ test("emit resolves .cmd/.bat shims on Windows (e.g. npm) without shell=True and
     assert.equal(existsSync(missingReceiptPath), false, "emit must NOT write a receipt when executable does not exist");
 
     // 2. npm shim (.cmd on Windows) must execute via PATHEXT resolution and write a valid receipt.
-    if (hasNpm()) {
+    const npmOnPath = spawnSync(process.platform === "win32" ? "where.exe" : "which", ["npm"], {
+      encoding: "utf8",
+      windowsHide: true,
+      timeout: 5000,
+    });
+    const npmAvailable = hasNpm();
+    if (!npmOnPath.error && npmOnPath.status === 0) {
+      assert.equal(
+        npmAvailable,
+        true,
+        `npm is on PATH (${(npmOnPath.stdout || "").trim()}) so hasNpm() must return true`,
+      );
+    }
+    if (npmAvailable) {
       const npmReceiptPath = join(dir, "npm-receipt.json");
       const npmRes = runCli(
         ["emit", "--repo", repo, "--out", npmReceiptPath, "--scheme", "hmac-sha256", "--base-ref", "main", "--", "npm", "--version"],
