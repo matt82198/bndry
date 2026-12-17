@@ -23,6 +23,11 @@
       "name": "review-workflow",
       "source": "./plugins/review-workflow",
       "description": "Opt-in workflow hints for Claude Code: independent in-context and blind PR review, and subagent dispatch conventions."
+    },
+    {
+      "name": "claim-binding",
+      "source": "./plugins/claim-binding",
+      "description": "Stop-time claim-binding enforcement, configurable measured-cap guard, and offline --replay transcript auditor for Claude Code."
     }
   ],
   "metadata": {
