@@ -407,6 +407,7 @@ test("T7: Windows .cmd/.bat shim execution preserves spaced args, blocks cmd.exe
   assert.throws(() => mod.quoteWindowsCmdArg("bad\narg"), /control|newline|invalid/i);
   assert.throws(() => mod.quoteWindowsCmdArg("bad\rarg"), /control|newline|invalid/i);
   assert.throws(() => mod.quoteWindowsCmdArg("bad\0arg"), /control|newline|invalid/i);
+  assert.throws(() => mod.quoteWindowsCmdArg('a"&echo pwn&"'), /double-quote|control|invalid/i);
 
   const quotedMeta = mod.quoteWindowsCmdArg("foo & echo INJECTED_PWN");
   assert.ok(quotedMeta.startsWith('"') && quotedMeta.endsWith('"'));
@@ -448,6 +449,17 @@ test("T7: Windows .cmd/.bat shim execution preserves spaced args, blocks cmd.exe
       assert.doesNotMatch(res.stdout, /^INJECTED_PWN$/m, "cmd.exe metacharacters must not execute");
       const received = JSON.parse(res.stdout.trim());
       assert.deepEqual(received, ["hello world", "foo & echo INJECTED_PWN"]);
+
+      const resQuote = runCli([
+        "--profile-dir", fakeHome,
+        "--repo", nonGitDir,
+        "--",
+        "echo-args",
+        'a"&echo INJECTED_QUOTE_PWN&"',
+      ], { env: customEnv });
+      assert.notEqual(resQuote.status, 0, "embedded double quote in .cmd arg MUST fail closed");
+      assert.doesNotMatch(resQuote.stdout, /INJECTED_QUOTE_PWN/, "embedded double quote must not execute cmd.exe payload");
+      assert.match(resQuote.stderr, /FAIL-CLOSED/, "stderr must report FAIL-CLOSED on embedded double quote");
     }
   } finally {
     rmDir(tmp);

@@ -478,22 +478,18 @@ export function resolveWindowsShim(cmd, env = process.env) {
 
 export function quoteWindowsCmdArg(arg) {
   const s = String(arg);
-  if (/[\0\r\n]/.test(s)) {
-    throw new Error("Invalid control or newline character in Windows .cmd/.bat argument");
+  if (/[\0\r\n"]/.test(s)) {
+    throw new Error("Invalid double-quote, control, or newline character in Windows .cmd/.bat argument");
   }
-  // Escape backslashes preceding quotes, neutralize %/!, escape internal quotes, and wrap in "..."
-  // so cmd.exe /d /s /c preserves spaces and never executes &, |, <, >, ^, (, ).
+  // Reject embedded double-quotes and control/newline characters (fail closed), neutralize %/!,
+  // double trailing backslashes before the closing quote, and wrap in "..." so cmd.exe /d /s /c
+  // preserves spaces and never executes &, |, <, >, ^, (, ).
   let out = '"';
   let backslashes = 0;
   for (let i = 0; i < s.length; i += 1) {
     const ch = s[i];
     if (ch === "\\") {
       backslashes += 1;
-      continue;
-    }
-    if (ch === '"') {
-      out += "\\".repeat(backslashes * 2 + 1) + '"';
-      backslashes = 0;
       continue;
     }
     if (backslashes > 0) {
