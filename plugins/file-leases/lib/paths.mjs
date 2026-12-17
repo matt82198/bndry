@@ -178,26 +178,40 @@ function normalizePosixSlashes(raw) {
   return norm.normalize('NFC');
 }
 
+function isAbsoluteAnyPlatform(p) {
+  return p.startsWith('/') || p.startsWith('\\') || /^[A-Za-z]:[\\/]/.test(p);
+}
+
+function joinWithBase(base, rel) {
+  const b = String(base).replace(/\\/g, '/').replace(/\/+$/, '');
+  const r = String(rel).replace(/\\/g, '/');
+  return b ? `${b}/${r}` : r;
+}
+
 /**
  * Canonicalize a file path so Windows and POSIX spellings (e.g. `C:\Repo\A.ts`
  * and `c:/repo/a.ts`) map to a single host-independent lease key.
  *
  * @param {string} inputPath
- * @param {{ repoRoot?: string | null, casePolicy?: 'insensitive' | 'sensitive' | 'platform' }} [options]
+ * @param {{ repoRoot?: string | null, cwd?: string | null, casePolicy?: 'insensitive' | 'sensitive' | 'platform' }} [options]
  * @returns {string}
  */
 export function canonicalClaimPath(inputPath, options = {}) {
-  const { repoRoot = null, casePolicy = DEFAULT_CASE_POLICY } = options;
+  const { repoRoot = null, cwd = null, casePolicy = DEFAULT_CASE_POLICY } = options;
   validateCasePolicy(casePolicy);
 
   if (inputPath === null || inputPath === undefined || String(inputPath).length === 0) {
     return '.';
   }
 
-  let candidate = applyCasePolicy(normalizePosixSlashes(inputPath), casePolicy);
+  const rawInput = String(inputPath);
+  const resolvedInput = cwd && !isAbsoluteAnyPlatform(rawInput) ? joinWithBase(cwd, rawInput) : rawInput;
+  let candidate = applyCasePolicy(normalizePosixSlashes(resolvedInput), casePolicy);
 
   if (repoRoot) {
-    const normRoot = applyCasePolicy(normalizePosixSlashes(repoRoot), casePolicy);
+    const rawRoot = String(repoRoot);
+    const resolvedRoot = cwd && !isAbsoluteAnyPlatform(rawRoot) ? joinWithBase(cwd, rawRoot) : rawRoot;
+    const normRoot = applyCasePolicy(normalizePosixSlashes(resolvedRoot), casePolicy);
     if (normRoot && normRoot !== '.') {
       const prefix = normRoot.endsWith('/') ? normRoot : `${normRoot}/`;
       if (candidate === normRoot) {

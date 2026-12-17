@@ -546,3 +546,114 @@ test('package files contain zero aesop-specific or personal-path references', ()
     assert.doesNotMatch(text, forbidden, `Forbidden repo-specific reference found in ${file}`);
   }
 });
+
+test('F1: relative vs absolute paths and subdirectory cwd collide and are guarded consistently', async () => {
+  await withTempDirAsync(async (dir) => {
+    const repo = path.join(dir, 'repo');
+    const srcDir = path.join(repo, 'src');
+    fs.mkdirSync(srcDir, { recursive: true });
+    const appFile = path.join(srcDir, 'app.ts');
+    fs.writeFileSync(appFile, 'export const x = 1;\n', 'utf8');
+
+    const storeDir = path.join(dir, 'store');
+    const now = 1_700_000_000_000;
+    const clock = () => now;
+
+    // Case 1: claim relative 'src/app.ts' from repo root, then edit absolute path
+    // or relative 'app.ts' from subdirectory cwd=<repo>/src.
+    const c1 = captureCli(
+      ['claim', 'src/app.ts', '--owner', 'sess-1', '--ttl', '60', '--store', storeDir, '--json'],
+      { cwd: repo, clock },
+    );
+    assert.equal(c1.code, 0);
+
+    // Case 3: same cwd=<repo>, second session claiming absolute <repo>/src/app.ts must conflict.
+    const c2 = captureCli(
+      ['claim', appFile, '--owner', 'sess-2', '--ttl', '60', '--store', storeDir, '--json'],
+      { cwd: repo, clock },
+    );
+    assert.equal(c2.code, 1, `expected conflict for absolute alias, got code=${c2.code} stdout=${c2.stdout}`);
+
+    // evaluatePreToolUse from subdirectory cwd=<repo>/src with absolute and relative paths.
+    const denyAbs = evaluatePreToolUse(
+      { session_id: 'sess-2', tool_name: 'Edit', tool_input: { file_path: appFile }, cwd: srcDir },
+      { storeDir, clock },
+    );
+    assert.equal(denyAbs.decision, 'deny');
+
+    const denySubRel = evaluatePreToolUse(
+      { session_id: 'sess-2', tool_name: 'Edit', tool_input: { file_path: 'app.ts' }, cwd: srcDir },
+      { storeDir, clock },
+    );
+    assert.equal(denySubRel.decision, 'deny');
+
+    // hooks/register.js from subdirectory cwd=<repo>/src must also deny both.
+    const events = [];
+    plugin.register((event, ...rest) => events.push({ event, handler: rest.at(-1) }), { storeDir, clock });
+    const checkHandler = events.find((e) => e.event === 'tool.check').handler;
+    const mockApi = {
+      session: { cwd: async () => ({ value: srcDir }) },
+      fs: {
+        stat: async (p) => {
+          try {
+            const st = fs.statSync(p);
+            return { value: { kind: st.isDirectory() ? 'dir' : 'file' } };
+          } catch (err) {
+            if (err && err.code === 'ENOENT') return { value: undefined };
+            return { deny: err.message };
+          }
+        },
+        read: async (p) => {
+          try {
+            return { value: fs.readFileSync(p, 'utf8') };
+          } catch (err) {
+            if (err && err.code === 'ENOENT') return { value: undefined };
+            return { deny: err.message };
+          }
+        },
+      },
+    };
+    const regDenyAbs = await checkHandler(
+      mockApi,
+      { tool: 'Edit', args: { file_path: appFile }, session_id: 'sess-2', cwd: srcDir },
+      async () => ({ decision: 'allow' }),
+    );
+    assert.equal(regDenyAbs.decision, 'deny');
+
+    const regDenyRel = await checkHandler(
+      mockApi,
+      { tool: 'Edit', args: { file_path: 'app.ts' }, session_id: 'sess-2', cwd: srcDir },
+      async () => ({ decision: 'allow' }),
+    );
+    assert.equal(regDenyRel.decision, 'deny');
+
+    // Case 2: explicit --repo-root <repo> from subdirectory cwd=<repo>/src must store key 'src/app.ts'.
+    const repoStoreDir = path.join(dir, 'repo-store');
+    const c3 = captureCli(
+      ['claim', 'app.ts', '--owner', 'sess-1', '--ttl', '60', '--store', repoStoreDir, '--repo-root', repo, '--json'],
+      { cwd: srcDir, clock },
+    );
+    assert.equal(c3.code, 0);
+    assert.deepEqual(JSON.parse(c3.stdout).lease.paths, ['src/app.ts']);
+
+    const denyFromRoot = evaluatePreToolUse(
+      { session_id: 'sess-2', tool_name: 'Edit', tool_input: { file_path: appFile }, cwd: repo },
+      { storeDir: repoStoreDir, repoRoot: repo, clock },
+    );
+    assert.equal(denyFromRoot.decision, 'deny');
+
+    const regEvents2 = [];
+    plugin.register((event, ...rest) => regEvents2.push({ event, handler: rest.at(-1) }), {
+      storeDir: repoStoreDir,
+      repoRoot: repo,
+      clock,
+    });
+    const checkHandler2 = regEvents2.find((e) => e.event === 'tool.check').handler;
+    const regDenyFromRoot = await checkHandler2(
+      mockApi,
+      { tool: 'Edit', args: { file_path: appFile }, session_id: 'sess-2', cwd: repo },
+      async () => ({ decision: 'allow' }),
+    );
+    assert.equal(regDenyFromRoot.decision, 'deny');
+  });
+});

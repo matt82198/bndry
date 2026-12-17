@@ -72,23 +72,23 @@ export function evaluatePreToolUse(input, options = {}) {
     const store = new FsClaimStore(storeDir, {
       clock: options.clock,
       repoRoot,
+      cwd,
     });
 
     // Fail closed immediately if storeDir exists and is unreadable or not a directory.
     store.assertReadable();
 
-    // Check candidate canonical keys: direct/cwd-joined absolute path, plus cwd-relative if inside cwd.
-    const candidates = new Set();
-    const joined = joinWithCwd(cwd, rawPath);
-    candidates.add(joined);
-    candidates.add(rawPath);
-    if (cwd) {
+    // Check canonical key (resolved against cwd & repoRoot), plus cwd-relative fallback
+    // when repoRoot is unset (for leases created without cwd).
+    const candidates = new Set([store.canon(rawPath)]);
+    if (cwd && !repoRoot) {
+      const joined = joinWithCwd(cwd, rawPath);
       const rel = canonicalClaimPath(joined, { repoRoot: cwd });
       if (rel && rel !== '.') candidates.add(rel);
     }
 
     for (const candidate of candidates) {
-      const lease = store.getLease(candidate);
+      const lease = store.getLeaseByCanonical(candidate);
       if (lease && lease.owner !== sessionId) {
         const claimCommand = formatClaimCommand(rawPath, sessionId);
         const reason =

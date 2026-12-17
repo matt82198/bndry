@@ -232,6 +232,7 @@ export class FsClaimStore {
     this.logDir = path.join(this.storeDir, 'log');
     this._clock = typeof options.clock === 'function' ? options.clock : () => Date.now();
     this.repoRoot = options.repoRoot ?? null;
+    this.cwd = options.cwd ?? null;
     this.casePolicy = options.casePolicy ?? DEFAULT_CASE_POLICY;
     this.defaultTtlSeconds = options.defaultTtlSeconds ?? DEFAULT_TTL_SECONDS;
   }
@@ -245,7 +246,11 @@ export class FsClaimStore {
   }
 
   canon(filePath) {
-    return canonicalClaimPath(filePath, { repoRoot: this.repoRoot, casePolicy: this.casePolicy });
+    return canonicalClaimPath(filePath, {
+      repoRoot: this.repoRoot,
+      cwd: this.cwd,
+      casePolicy: this.casePolicy,
+    });
   }
 
   canonAll(paths) {
@@ -717,8 +722,13 @@ export class FsClaimStore {
   getLease(filePath) {
     const exists = this.assertReadable();
     if (!exists || !fs.existsSync(this.leasesDir)) return null;
-    const canonical = this.canon(filePath);
-    const rec = readLeaseFileSync(this._leasePath(canonical), { retryTransient: true });
+    return this.getLeaseByCanonical(this.canon(filePath));
+  }
+
+  getLeaseByCanonical(canonicalPath) {
+    const exists = this.assertReadable();
+    if (!exists || !fs.existsSync(this.leasesDir)) return null;
+    const rec = readLeaseFileSync(this._leasePath(canonicalPath), { retryTransient: true });
     if (!rec) return null;
     const nowMs = this.nowMs();
     if (rec.expiresAtMs <= nowMs) return null;

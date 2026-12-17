@@ -117,6 +117,7 @@ export function runCli(argv, io = {}) {
     const store = new FsClaimStore(storeDir, {
       clock: io.clock,
       repoRoot,
+      cwd,
     });
 
     if (command === 'claim') {

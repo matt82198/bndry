@@ -163,13 +163,12 @@ export function register(on, options = {}) {
           if (!isDirStat(leasesStat.value)) {
             return { decision: 'deny', reason: `File lease store unreadable (fail-closed): ${leasesDir} is not a directory` };
           }
-          const joined = isAbsoluteAnyPlatform(rawPath) || !cwd ? rawPath : joinPosix(cwd, rawPath);
+          const repoRoot = options.repoRoot ?? null;
           const candidates = new Set([
-            canonicalClaimPath(joined, { repoRoot: options.repoRoot ?? null }),
-            canonicalClaimPath(rawPath, { repoRoot: options.repoRoot ?? null }),
+            canonicalClaimPath(rawPath, { cwd: cwd || null, repoRoot }),
           ]);
-          if (cwd) {
-            const rel = canonicalClaimPath(joined, { repoRoot: cwd });
+          if (cwd && !repoRoot) {
+            const rel = canonicalClaimPath(rawPath, { cwd, repoRoot: cwd });
             if (rel && rel !== '.') candidates.add(rel);
           }
 
