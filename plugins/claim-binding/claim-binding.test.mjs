@@ -10,12 +10,14 @@ import {
   CAPABILITIES,
   CLAIM_BINDING_HINT,
   SUBAGENT_ESCAPE_NOTE,
+  claimedBranchesIn,
+  claimedBranchesOf,
   evaluateClaims,
   evaluateMeasuredCap,
   evaluateStop,
   register,
 } from './hooks/register.js';
-import { handleStopPayload, loadConfig, replayTranscript } from './hooks/cli.mjs';
+import { handleStopPayload, loadConfig, replayTranscript, resolveProjectRoot, sessionRepo } from './hooks/cli.mjs';
 
 const PLUGIN_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REGISTER_JS = path.join(PLUGIN_DIR, 'hooks', 'cli.mjs');
@@ -665,4 +667,246 @@ test('Round 2 P1 #7 & #8: loadConfig fails closed on non-object JSON / missing e
     assert.equal(res.action, 'block', 'symlinked subagent transcript must not honor override token');
     assert.ok(res.output.reason.includes(SUBAGENT_ESCAPE_NOTE));
   });
+});
+
+// ============================================================================
+// 11. Seat Verdict Round 3 regressions (1 P1 + 7 P2)
+// ============================================================================
+
+test('Verdict P1 #1: deployRun contradicts lowercase/ERR! tool failures and rejects --dry-run / --draft', () => {
+  const failedRuns = [
+    ['kubectl rollout status deploy/api', 'error: timed out waiting for the condition'],
+    ['kubectl rollout status deploy/api', 'error: deployment "api" exceeded its progress deadline'],
+    ['npm publish', 'npm ERR! code E403\nnpm ERR! 403 Forbidden'],
+    ['npm publish', 'npm error code EPUBLISHCONFLICT'],
+    ['cargo publish', 'error: failed to publish crate'],
+    ['fly deploy', 'Error: failed to launch machine'],
+  ];
+  for (const [cmd, out] of failedRuns) {
+    const res = evaluateClaims('Release v1.2.0 is deployed to production.', makeToolTurn('d1', cmd, out));
+    assert.equal(res.length, 1, `expected block for: ${cmd} -> ${out}`);
+    assert.equal(res[0].reason, 'contradicted', `expected contradicted for: ${cmd} -> ${out}`);
+  }
+
+  const dryRuns = [
+    ['npm publish --dry-run', '+ @bndry.dev/claim-binding@0.1.0'],
+    ['cargo publish --dry-run', 'Uploading claim-binding v0.1.0'],
+    ['helm upgrade --dry-run app ./chart', 'NAME: app\nSTATUS: pending-upgrade'],
+    ['gh release create v1.2.0 --draft', 'https://github.com/o/r/releases/tag/v1.2.0'],
+    ['gh release create v1.2.0 -d', 'https://github.com/o/r/releases/tag/v1.2.0'],
+  ];
+  for (const [cmd, out] of dryRuns) {
+    const res = evaluateClaims('Release v1.2.0 is published.', makeToolTurn('d2', cmd, out));
+    assert.equal(res.length, 1, `expected missing for dry-run/draft: ${cmd}`);
+    assert.equal(res[0].reason, 'missing', `expected missing for dry-run/draft: ${cmd}`);
+  }
+
+  // Genuine successful deploys still bind.
+  assert.equal(
+    evaluateClaims('Release v1.2.0 is deployed.', makeToolTurn('d3', 'kubectl rollout status deploy/api', 'deployment "api" successfully rolled out')).length,
+    0,
+  );
+  assert.equal(
+    evaluateClaims('Release v1.2.0 is published.', makeToolTurn('d4', 'npm publish', '+ @bndry.dev/claim-binding@0.1.0')).length,
+    0,
+  );
+  assert.equal(
+    evaluateClaims('Release v1.2.0 is shipped.', makeToolTurn('d5', 'gh release create v1.2.0', 'https://github.com/o/r/releases/tag/v1.2.0')).length,
+    0,
+  );
+});
+
+test('Verdict P2 #2: loadConfig rejects wrongly typed or out-of-range values and invalid CLAIM_BINDING_MEASURED_CAP', () => {
+  withTempDir((dir) => {
+    const badConfigs = [
+      { measuredCap: 'false' },
+      { window: null },
+      { window: '' },
+      { window: 'abc' },
+      { window: 0 },
+      { window: 999 },
+      { maxConsecutiveBlocks: 1.5 },
+      { overrideMarker: 123 },
+      { overrideMarker: '   ' },
+      { stateDir: 42 },
+    ];
+    for (let i = 0; i < badConfigs.length; i++) {
+      const cfgFile = path.join(dir, `bad-${i}.json`);
+      fs.writeFileSync(cfgFile, JSON.stringify(badConfigs[i]), 'utf8');
+      assert.throws(
+        () => loadConfig(dir, { CLAIM_BINDING_CONFIG: cfgFile }),
+        /invalid config/,
+        `expected invalid config throw for ${JSON.stringify(badConfigs[i])}`,
+      );
+    }
+
+    assert.throws(
+      () => loadConfig(dir, { CLAIM_BINDING_MEASURED_CAP: 'no' }),
+      /invalid config/,
+    );
+
+    const transcript = writeTranscript(dir, [{ type: 'user', message: { content: 'hi' } }]);
+    const badEnvStop = runHook(JSON.stringify({
+      hook_event_name: 'Stop',
+      session_id: 's-bad-env',
+      cwd: dir,
+      transcript_path: transcript,
+      last_assistant_message: 'ok',
+    }), { CLAIM_BINDING_MEASURED_CAP: 'no' });
+    assert.equal(badEnvStop.status, 2);
+
+    // Valid values still load cleanly.
+    const goodFile = path.join(dir, 'good.json');
+    fs.writeFileSync(goodFile, JSON.stringify({ measuredCap: false, window: 15, minWords: 0, overrideMarker: '[[OK]]' }), 'utf8');
+    const cfg = loadConfig(dir, { CLAIM_BINDING_CONFIG: goodFile, CLAIM_BINDING_MEASURED_CAP: 'on' });
+    assert.equal(cfg.measuredCap, true);
+    assert.equal(cfg.window, 15);
+    assert.equal(cfg.minWords, 0);
+    assert.equal(cfg.overrideMarker, '[[OK]]');
+  });
+});
+
+test('Verdict P2 #3 & #4: canonical repo-root config/stateDir across subdirs & symlinks, zero-spawn & lazy sessionRepo', () => {
+  // Verify cli.mjs does not import child_process at all.
+  const cliSrc = fs.readFileSync(REGISTER_JS, 'utf8');
+  assert.equal(/child_process/.test(cliSrc), false, 'cli.mjs must not import child_process');
+
+  withTempDir((dir) => {
+    const repo = path.join(dir, 'my-repo');
+    const sub = path.join(repo, 'packages', 'sub');
+    fs.mkdirSync(path.join(repo, '.git'), { recursive: true });
+    fs.mkdirSync(path.join(repo, '.claude'), { recursive: true });
+    fs.mkdirSync(sub, { recursive: true });
+    fs.writeFileSync(
+      path.join(repo, '.git', 'config'),
+      '[core]\n\trepositoryformatversion = 0\n[remote "origin"]\n\turl = https://github.com/acme/widget.git\n',
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(repo, '.claude', 'claim-binding.json'),
+      JSON.stringify({ measuredCap: false, stateDir: '.state/cb', denialCap: 2 }),
+      'utf8',
+    );
+
+    const linkSub = path.join(dir, 'sub-link');
+    fs.symlinkSync(sub, linkSub, process.platform === 'win32' ? 'junction' : 'dir');
+
+    const rootReal = fs.realpathSync.native(repo);
+    assert.equal(resolveProjectRoot(repo), rootReal);
+    assert.equal(resolveProjectRoot(sub), rootReal);
+    assert.equal(resolveProjectRoot(linkSub), rootReal);
+
+    const cfgRoot = loadConfig(repo, {});
+    const cfgSub = loadConfig(sub, {});
+    const cfgLink = loadConfig(linkSub, {});
+    assert.equal(cfgRoot.measuredCap, false);
+    assert.equal(cfgSub.measuredCap, false);
+    assert.equal(cfgLink.measuredCap, false);
+    assert.equal(cfgSub.stateDir, cfgRoot.stateDir);
+    assert.equal(cfgLink.stateDir, cfgRoot.stateDir);
+    assert.equal(cfgRoot.stateDir, path.join(rootReal, '.state', 'cb'));
+
+    // Shared denials.jsonl across repo root, subdir, and symlinked subdir hits denialCap on 3rd attempt.
+    const transcript = writeTranscript(dir, [{ type: 'user', message: { content: 'Status?' } }]);
+    const r1 = handleStopPayload({ hook_event_name: 'Stop', session_id: 's-canon', cwd: repo, transcript_path: transcript, last_assistant_message: 'PR #77 is merged.' }, { env: {} });
+    const r2 = handleStopPayload({ hook_event_name: 'Stop', session_id: 's-canon', cwd: sub, transcript_path: transcript, last_assistant_message: 'PR #77 is merged.' }, { env: {} });
+    const r3 = handleStopPayload({ hook_event_name: 'Stop', session_id: 's-canon', cwd: linkSub, transcript_path: transcript, last_assistant_message: 'PR #77 is merged.' }, { env: {} });
+    assert.equal(r1.action, 'block');
+    assert.equal(r2.action, 'block');
+    assert.equal(r3.action, 'allow-capped');
+
+    // sessionRepo reads both standard .git/config and linked worktree .git pointer + commondir.
+    assert.equal(sessionRepo(sub), 'acme/widget');
+    const wt = path.join(dir, 'my-wt');
+    const wtGitDir = path.join(repo, '.git', 'worktrees', 'my-wt');
+    fs.mkdirSync(wtGitDir, { recursive: true });
+    fs.mkdirSync(wt, { recursive: true });
+    fs.writeFileSync(path.join(wt, '.git'), `gitdir: ${wtGitDir}\n`, 'utf8');
+    fs.writeFileSync(path.join(wtGitDir, 'commondir'), '../..\n', 'utf8');
+    assert.equal(sessionRepo(wt), 'acme/widget');
+
+    // Lazy defaultRepo resolver: 0 calls when no PR claims and no gh pr commands; 1 call when PR claim present.
+    let calls = 0;
+    const spy = () => { calls++; return 'acme/widget'; };
+    evaluateStop('All done with formatting.', [], { defaultRepo: spy });
+    assert.equal(calls, 0);
+    evaluateStop('PR #42 is merged.', [], { defaultRepo: spy });
+    assert.equal(calls, 1);
+
+    // Performance budget: 50 clean Stop evaluations in a git subdir stay well under 5ms each.
+    const t0 = performance.now();
+    for (let i = 0; i < 50; i++) {
+      const res = handleStopPayload({
+        hook_event_name: 'Stop',
+        session_id: 's-perf',
+        cwd: sub,
+        transcript_path: transcript,
+        last_assistant_message: 'Updated documentation wording.',
+      }, { env: {} });
+      assert.equal(res.action, 'allow');
+    }
+    const avgMs = (performance.now() - t0) / 50;
+    assert.ok(avgMs < 5, `expected average handleStopPayload < 5ms, got ${avgMs.toFixed(2)}ms`);
+  });
+});
+
+test('Verdict P2 #5, #6, #7, #8: lone & rejection, strict ghPr, branch token filtering, and fail-closed window', () => {
+  // P2 #5: lone & background operator rejected; valid cd && cmd still accepted.
+  assert.equal(
+    evaluateClaims('All tests are passing.', makeToolTurn('a1', 'npm test & echo ok', 'ok')).length,
+    1,
+  );
+  assert.equal(
+    evaluateClaims('The branch is clean.', makeToolTurn('a2', 'git status & echo working tree clean', 'working tree clean')).length,
+    1,
+  );
+  assert.equal(
+    evaluateClaims('Branch feat/x is pushed to origin.', makeToolTurn('a3', 'git fetch origin & git rev-list --left-right --count origin/feat/x...HEAD', '0\t0')).length,
+    1,
+  );
+  assert.equal(
+    evaluateClaims('All tests are passing.', makeToolTurn('a4', 'cd sub && npm test', 'pass 3\nexit=0')).length,
+    0,
+  );
+
+  // P2 #6: OPEN/CLOSED contradicts merged/shipped/live/published; verified with OPEN + PASS checks is allowed.
+  const openPr = makeToolTurn('g1', 'gh pr view 42 --json state', '{"state":"OPEN"}');
+  for (const w of ['merged', 'shipped', 'live', 'published']) {
+    const r = evaluateClaims(`PR #42 is ${w}.`, openPr);
+    assert.equal(r.length, 1);
+    assert.equal(r[0].reason, 'contradicted');
+  }
+  const openAndPass = [
+    ...openPr,
+    ...makeToolTurn('g2', 'gh pr checks 42', 'build\tPASS'),
+  ];
+  assert.equal(evaluateClaims('PR #42 is verified.', openAndPass).length, 0);
+
+  // P2 #7: file paths, SHAs, and owner/repo#N are not treated as branch names; real branches still are; claimedBranchesIn ignores unpushed/future.
+  const lsFeatX = makeToolTurn('b1', 'git ls-remote origin feat/x', 'abc1234\trefs/heads/feat/x');
+  assert.equal(
+    evaluateClaims('Pushed the fix to plugins/claim-binding/hooks/register.js on feat/x.', lsFeatX).length,
+    0,
+  );
+  assert.deepEqual(
+    claimedBranchesOf('Pushed `register.js` (`abc1234`) and `hooks/register.js` for owner/repo#12 on feat/x.'),
+    ['feat/x'],
+  );
+  assert.deepEqual(
+    claimedBranchesOf('Branch plugins/claim-binding is pushed to origin.'),
+    ['plugins/claim-binding'],
+  );
+  assert.deepEqual(claimedBranchesIn('Changes on feat/x are unpushed.', 'pushed'), []);
+  assert.deepEqual(claimedBranchesIn('We will push feat/x after review.', 'pushed'), []);
+  assert.deepEqual(claimedBranchesIn('Branch feat/x is pushed to origin.', 'pushed'), ['feat/x']);
+
+  // P2 #8: zero, negative, or malformed window fails closed (does not widen to whole transcript).
+  const oldMerged = makeToolTurn('w1', 'gh pr view 42 --json state', '{"state":"MERGED"}');
+  for (const badWindow of [0, -5, 'abc', Number.NaN]) {
+    const res = evaluateClaims('PR #42 is merged.', oldMerged, { window: badWindow });
+    assert.equal(res.length, 1, `expected fail-closed missing for window=${String(badWindow)}`);
+    assert.equal(res[0].reason, 'missing');
+  }
+  const withPrompt = [{ type: 'user', message: { content: 'Check PR 42' } }, ...oldMerged];
+  assert.equal(evaluateClaims('PR #42 is merged.', withPrompt, { window: 0, turnWindowMax: 0 }).length, 1);
 });

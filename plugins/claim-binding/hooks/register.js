@@ -67,6 +67,8 @@ export function laneEscapeSuffix(payload, carriesToken) {
 // ============================================================================
 
 const CONTRA_GENERIC = /\bnot ok\b|\bFAILURE\b|\bFAIL\b|\bfail\s+[1-9]\d*\b|\b[1-9]\d*\s+fail(?:ed|ing)\b|\bfail(?:ed|ing):\s*[1-9]|\bERROR\b|\bROLLBACK\b|\bDIRTY\b|\bCONFLICTING\b/;
+const DEPLOY_CONTRA = /\b(?:error|fail(?:ed|ure|ing)?|rollback|timed\s*out|exceeded\s+its\s+progress\s+deadline|abort(?:ed)?|denied|forbidden|unauthorized|rejected)\b|\bERR!/i;
+const SHELL_UNSAFE = /[\r\n|;`$<>]|\|\||(?<!&)&(?!&)|&&&/;
 const CI_PENDING_OR_FAIL = /\b(?:IN_PROGRESS|QUEUED|PENDING|FAILURE|FAIL|ERROR|CANCELLED|TIMED_OUT)\b/i;
 const DIRTY_STATUS = /Changes not staged|Changes to be committed|Untracked files|^\s*(?:[MADRCU?]{1,2})\s+\S/m;
 
@@ -75,7 +77,7 @@ function unwrapSingleCommand(command) {
   if (!text) return null;
   // Strip harmless trailing 2>&1 redirection only.
   text = text.replace(/\s+2>&1\s*$/, '').trim();
-  if (/[\r\n|;`$<>]|\|\|/.test(text)) return null;
+  if (SHELL_UNSAFE.test(text)) return null;
   const parts = text.split(/\s*&&\s*/).map((s) => s.trim()).filter(Boolean);
   if (parts.length === 0) return null;
   for (let i = 0; i < parts.length - 1; i++) {
@@ -105,8 +107,8 @@ function commandMatchesKind(k, command) {
 const KIND = {
   ghPr: {
     cmd: /^gh\s+pr\s+(?:view|list)\b/,
-    ok: (r) => /\b(OPEN|MERGED|CLOSED)\b/.test(r),
-    contradicts: () => false,
+    ok: (r) => /\bMERGED\b/.test(r) && !/\b(?:OPEN|CLOSED)\b/.test(r),
+    contradicts: (r) => /\b(?:OPEN|CLOSED)\b/.test(r),
   },
   ghRuns: {
     cmd: /^gh\s+(?:run\s+(?:list|view)\b|pr\s+checks\b|pr\s+view\b[^\n]*statusCheckRollup)/,
@@ -134,9 +136,9 @@ const KIND = {
     contradicts: (r) => DIRTY_STATUS.test(r),
   },
   deployRun: {
-    cmd: /^(?:kubectl\s+rollout\s+status|helm\s+(?:upgrade|install)|terraform\s+apply|fly\s+deploy|vercel\b[^\n]*--prod|npm\s+publish|cargo\s+publish|gh\s+release\s+(?:create|view))\b/,
-    ok: (r) => r.trim().length > 0 && !CONTRA_GENERIC.test(r),
-    contradicts: (r) => CONTRA_GENERIC.test(r),
+    cmd: /^(?!.*(?:^|\s)--(?:dry-run|draft)(?:=|\s|$))(?!^gh\s+release\s+create\b.*\s-d(?:\s|$))(?:kubectl\s+rollout\s+status|helm\s+(?:upgrade|install)|terraform\s+apply|fly\s+deploy|vercel\b[^\n]*--prod|npm\s+publish|cargo\s+publish|gh\s+release\s+(?:create|view))\b/,
+    ok: (r) => r.trim().length > 0 && !CONTRA_GENERIC.test(r) && !DEPLOY_CONTRA.test(r),
+    contradicts: (r) => CONTRA_GENERIC.test(r) || DEPLOY_CONTRA.test(r),
   },
 };
 
@@ -451,21 +453,54 @@ export function lsRemoteBranchOf(command) {
   return args.length >= 2 ? args[1].replace(/^refs\/heads\//, '') : null;
 }
 
+const COMMON_SINGLE_BRANCHES = new Set(['main', 'master', 'develop', 'dev', 'staging', 'production', 'trunk']);
+const NON_BRANCH_EXT_RE = /\.(?:m?js|cjs|tsx?|jsx?|json|jsonc|jsonl|md|mdx|py|rb|go|rs|java|kt|c|cc|cpp|h|hpp|cs|php|sh|bash|zsh|ps1|bat|cmd|ya?ml|toml|xml|html?|css|scss|less|sql|txt|log|lock|diff|patch|conf|ini|cfg|env|png|jpe?g|gif|svg|pdf|zip|tar|gz|tgz|wasm|map)$/i;
+const NON_BRANCH_NAME_RE = /(?:^|\/)(?:Makefile|Dockerfile|Procfile|Jenkinsfile|Vagrantfile|LICENSE|README|CHANGELOG|CONTRIBUTING|AUTHORS|NOTICE|CODEOWNERS)$/;
+
+function isNonBranchToken(tok) {
+  if (!tok || /\s/.test(tok)) return true;
+  if (/^[-/.~]/.test(tok) || /^(?:https?:|file:|git@)/i.test(tok)) return true;
+  if (/[#:@=<>()]/.test(tok)) return true;
+  if (/^[0-9a-f]{7,40}$/i.test(tok)) return true;
+  if (tok.split('/').length >= 4) return true;
+  if (NON_BRANCH_EXT_RE.test(tok) || NON_BRANCH_NAME_RE.test(tok)) return true;
+  return false;
+}
+
 export function claimedBranchesOf(sentence) {
   const out = new Set();
-  for (const m of String(sentence ?? '').matchAll(/`([^`\n]+)`|(?<![\w./-])([A-Za-z0-9._][\w.-]*(?:\/[\w.-]+)+)/g)) {
-    const tok = (m[1] ?? m[2]).trim().replace(/^origin\//, '').replace(/^refs\/heads\//, '');
-    if (tok && !/\s/.test(tok)) out.add(tok);
+  const text = String(sentence ?? '').replace(/https?:\/\/\S+/gi, ' ');
+  for (const m of text.matchAll(/`([^`\n]+)`|(?<![\w./:-])([A-Za-z0-9._][\w.-]*(?:\/[\w.-]+)+)(?![\w./#-])/g)) {
+    const rawTok = (m[1] ?? m[2]).trim().replace(/[.,;:!?]+$/, '');
+    const hadOriginPrefix = /^(?:origin\/|refs\/heads\/)/.test(rawTok);
+    const tok = rawTok.replace(/^origin\//, '').replace(/^refs\/heads\//, '');
+    if (isNonBranchToken(tok)) continue;
+    if (m[1] !== undefined && !tok.includes('/')) {
+      if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(tok)) continue;
+      const before = text.slice(0, m.index);
+      const after = text.slice(m.index + m[0].length);
+      const hasContext = hadOriginPrefix
+        || COMMON_SINGLE_BRANCHES.has(tok)
+        || /\b(?:branch(?:es)?|on|to|into|from|for)\s+(?:the\s+)?$/i.test(before)
+        || /^\s+branch\b/i.test(after);
+      if (!hasContext) continue;
+    }
+    out.add(tok);
   }
   return [...out];
 }
 
 export function claimedBranchesIn(finalText, word) {
   const out = new Set();
-  for (const s of String(finalText ?? '').split(/(?<=[.!?])\s+|\n+/)) {
-    if (s.toLowerCase().replace(/\s+/g, ' ').includes(word)) {
-      for (const b of claimedBranchesOf(s)) out.add(b);
-    }
+  const raw = String(finalText ?? '');
+  const prose = stripQuoted(raw);
+  const targetWord = typeof word === 'string' && word.trim() ? word.trim().toLowerCase() : null;
+  for (const push of pushClaimsOf(prose)) {
+    if (targetWord && push.word !== targetWord) continue;
+    const offset = sentenceStart(prose, push.start);
+    const span = sentenceSpan(prose, push.start, push.end);
+    const origSentence = raw.slice(offset, offset + span.length);
+    for (const b of claimedBranchesOf(origSentence)) out.add(b);
   }
   return [...out];
 }
@@ -514,7 +549,7 @@ function revParsePushBound(t, results, branch, errored) {
 function fetchRevListPushBound(t, results, branch, errored) {
   if (errored.has(t.id)) return false;
   const text = String(t.command ?? '').trim().replace(/\s+2>&1\s*$/, '').trim();
-  if (!text || /[\r\n|;`$<>]|\|\|/.test(text)) return false;
+  if (!text || SHELL_UNSAFE.test(text)) return false;
   const parts = text.split(/\s*&&\s*/).map((s) => s.trim()).filter(Boolean);
   let idx = 0;
   while (idx < parts.length && /^cd\s+(?:"[^"\n]+"|'[^'\n]+'|[\w~./:\\-]+)$/.test(parts[idx])) idx += 1;
@@ -768,9 +803,22 @@ export function recipeOf(u) {
 }
 
 export function evaluateClaims(finalText, priorEntries, opts = {}) {
-  const defaultRepo = opts.defaultRepo ?? null;
-  const windowSize = opts.window ?? DEFAULT_CONFIG.window;
-  const turnWindowMax = opts.turnWindowMax ?? DEFAULT_CONFIG.turnWindowMax;
+  let cachedDefaultRepo;
+  let defaultRepoLoaded = false;
+  const getDefaultRepo = () => {
+    if (!defaultRepoLoaded) {
+      defaultRepoLoaded = true;
+      cachedDefaultRepo = typeof opts.defaultRepo === 'function'
+        ? (opts.defaultRepo() ?? null)
+        : (opts.defaultRepo ?? null);
+    }
+    return cachedDefaultRepo;
+  };
+  const positiveIntOrZero = (v, fallback) => (v === undefined
+    ? fallback
+    : (typeof v === 'number' && Number.isInteger(v) && v > 0 ? v : 0));
+  const windowSize = positiveIntOrZero(opts.window, DEFAULT_CONFIG.window);
+  const turnWindowMax = positiveIntOrZero(opts.turnWindowMax, DEFAULT_CONFIG.turnWindowMax);
 
   const tools = [];
   const results = new Map();
@@ -797,12 +845,13 @@ export function evaluateClaims(finalText, priorEntries, opts = {}) {
   }
 
   const turnLen = turnStart === -1 ? 0 : Math.min(turnWindowMax, tools.length - turnStart);
-  const windowTools = tools.slice(-Math.max(windowSize, turnLen));
+  const count = Math.max(windowSize, turnLen);
+  const windowTools = count > 0 ? tools.slice(-count) : [];
   const prose = stripQuoted(finalText);
 
   for (const t of windowTools) {
-    t.refs = (t.name === 'Bash' || t.name === 'PowerShell')
-      ? prRefsOf(t.command, defaultRepo)
+    t.refs = (t.name === 'Bash' || t.name === 'PowerShell') && /\bgh\s+pr\b/.test(t.command)
+      ? prRefsOf(t.command, getDefaultRepo())
       : [];
   }
   const readRepoNames = new Set(
@@ -827,18 +876,26 @@ export function evaluateClaims(finalText, priorEntries, opts = {}) {
   const supports = (word, k, r, isErr) => {
     if (isErr) return false;
     const ev = judgedText(k, r);
-    if (k === 'ghPr' && Object.prototype.hasOwnProperty.call(GH_PR_REQUIRED_STATE, word)) {
-      const req = GH_PR_REQUIRED_STATE[word];
-      return ev !== '' && ev.split('\n').every((st) => st === req);
+    if (k === 'ghPr') {
+      if (Object.prototype.hasOwnProperty.call(GH_PR_REQUIRED_STATE, word)) {
+        const req = GH_PR_REQUIRED_STATE[word];
+        return ev !== '' && ev.split('\n').every((st) => st === req);
+      }
+      if (word === 'verified') {
+        return ev !== '' && ev.split('\n').every((st) => st === 'OPEN' || st === 'MERGED' || st === 'CLOSED');
+      }
     }
     if (k === 'revList' && word === 'up to date') return REVLIST_UP_TO_DATE_OK(ev);
     return KIND[k].ok(ev);
   };
   const contradicts = (word, k, r, isErr) => {
     const ev = judgedText(k, r);
-    if (k === 'ghPr' && Object.prototype.hasOwnProperty.call(GH_PR_REQUIRED_STATE, word)) {
-      const req = GH_PR_REQUIRED_STATE[word];
-      return ev !== '' && !ev.split('\n').every((st) => st === req);
+    if (k === 'ghPr') {
+      if (Object.prototype.hasOwnProperty.call(GH_PR_REQUIRED_STATE, word)) {
+        const req = GH_PR_REQUIRED_STATE[word];
+        return ev !== '' && !ev.split('\n').every((st) => st === req);
+      }
+      if (word === 'verified') return false;
     }
     if (isErr && (k === 'testRun' || k === 'ghRuns' || k === 'deployRun')) return true;
     return KIND[k].contradicts(ev);
@@ -953,7 +1010,7 @@ export function evaluateClaims(finalText, priorEntries, opts = {}) {
       const offset = sentenceStart(prose, start);
       const sentence = sentenceSpan(prose, start, end);
       const original = finalText.slice(offset, offset + sentence.length);
-      const { refs, ambiguous } = sentenceReferences(original, defaultRepo, readRepoNames);
+      const { refs, ambiguous } = sentenceReferences(original, getDefaultRepo(), readRepoNames);
       const claims = referencesForState(original, refs, word);
       for (const ref of claims) {
         ref.position = offset + ref.at;
@@ -1064,7 +1121,9 @@ export function evaluateMeasuredCap(finalText) {
 // ============================================================================
 
 export function evaluateStop(finalText, priorEntries, opts = {}) {
-  const minWords = opts.minWords ?? DEFAULT_CONFIG.minWords;
+  const minWords = opts.minWords === undefined
+    ? DEFAULT_CONFIG.minWords
+    : (typeof opts.minWords === 'number' && Number.isInteger(opts.minWords) && opts.minWords >= 0 ? opts.minWords : 0);
   const claims = worthEvaluating(finalText, minWords) ? evaluateClaims(finalText, priorEntries, opts) : [];
   const caps = opts.measuredCap === false ? [] : evaluateMeasuredCap(finalText);
   return [...claims, ...caps];

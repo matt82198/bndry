@@ -1,7 +1,6 @@
 #!/usr/bin/env node
 // @bndry.dev/claim-binding CLI & Stop-hook runner (pure Node ESM, zero deps).
 
-import { spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -88,17 +87,55 @@ export function describeStdinOutcome(res) {
   return res.outcome;
 }
 
-function toBoundInt(raw, fallback, min, max) {
-  const n = Number(raw);
-  return Number.isFinite(n) ? Math.min(max, Math.max(min, Math.trunc(n))) : fallback;
+function samePath(a, b) {
+  return process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b;
+}
+
+export function resolveProjectRoot(cwd = '') {
+  if (typeof cwd !== 'string' || !cwd.trim()) return '';
+  const realCwd = safeRealpath(cwd.trim());
+  const home = safeRealpath(os.homedir());
+
+  const findAncestor = (predicate) => {
+    let cur = realCwd;
+    for (;;) {
+      if ((!samePath(cur, home) || samePath(realCwd, home)) && predicate(cur)) {
+        return safeRealpath(cur);
+      }
+      const parent = path.dirname(cur);
+      if (parent === cur) return '';
+      cur = parent;
+    }
+  };
+
+  const gitRoot = findAncestor((dir) => fs.existsSync(path.join(dir, '.git')));
+  if (gitRoot) return gitRoot;
+  const cfgRoot = findAncestor((dir) => fs.existsSync(path.join(dir, '.claude', 'claim-binding.json')));
+  if (cfgRoot) return cfgRoot;
+  return realCwd;
+}
+
+function parseStrictBoundInt(fileCfg, key, fallback, min, max, cfgPath) {
+  if (!Object.prototype.hasOwnProperty.call(fileCfg, key) || fileCfg[key] === undefined) {
+    return fallback;
+  }
+  const v = fileCfg[key];
+  if (typeof v !== 'number' || !Number.isInteger(v) || v < min || v > max) {
+    throw new Error(`invalid config at ${cfgPath}: ${key} must be an integer between ${min} and ${max}`);
+  }
+  return v;
 }
 
 export function loadConfig(cwd = '', env = process.env) {
+  const projectRoot = resolveProjectRoot(cwd);
   let fileCfg = {};
-  const explicitCfg = typeof env.CLAIM_BINDING_CONFIG === 'string' && env.CLAIM_BINDING_CONFIG.trim() !== ''
+  const rawExplicitCfg = typeof env.CLAIM_BINDING_CONFIG === 'string' && env.CLAIM_BINDING_CONFIG.trim() !== ''
     ? env.CLAIM_BINDING_CONFIG.trim()
     : '';
-  const cfgPath = explicitCfg || (cwd ? path.join(cwd, '.claude', 'claim-binding.json') : '');
+  const explicitCfg = rawExplicitCfg
+    ? (path.isAbsolute(rawExplicitCfg) ? rawExplicitCfg : path.resolve(projectRoot || process.cwd(), rawExplicitCfg))
+    : '';
+  const cfgPath = explicitCfg || (projectRoot ? path.join(projectRoot, '.claude', 'claim-binding.json') : '');
   if (cfgPath) {
     let raw = null;
     try {
@@ -123,39 +160,153 @@ export function loadConfig(cwd = '', env = process.env) {
       fileCfg = parsed;
     }
   }
-  let measuredCap = typeof fileCfg.measuredCap === 'boolean' ? fileCfg.measuredCap : DEFAULT_CONFIG.measuredCap;
-  const envCap = env.CLAIM_BINDING_MEASURED_CAP;
-  if (typeof envCap === 'string' && envCap.trim() !== '') {
-    const low = envCap.trim().toLowerCase();
-    if (low === '0' || low === 'false' || low === 'off') measuredCap = false;
-    else if (low === '1' || low === 'true' || low === 'on') measuredCap = true;
+
+  let measuredCap = DEFAULT_CONFIG.measuredCap;
+  if (Object.prototype.hasOwnProperty.call(fileCfg, 'measuredCap') && fileCfg.measuredCap !== undefined) {
+    if (typeof fileCfg.measuredCap !== 'boolean') {
+      throw new Error(`invalid config at ${cfgPath}: measuredCap must be a boolean`);
+    }
+    measuredCap = fileCfg.measuredCap;
   }
-  const stateDir =
-    env.CLAIM_BINDING_STATE_DIR ||
-    (typeof fileCfg.stateDir === 'string' && fileCfg.stateDir.trim() ? fileCfg.stateDir.trim() : '') ||
-    path.join(cwd || os.homedir(), '.claude', 'state', 'claim-binding');
+
+  const envCap = env.CLAIM_BINDING_MEASURED_CAP;
+  if (envCap !== undefined) {
+    if (typeof envCap !== 'string') {
+      throw new Error('invalid config: CLAIM_BINDING_MEASURED_CAP must be a string');
+    }
+    const trimmed = envCap.trim();
+    if (trimmed !== '') {
+      const low = trimmed.toLowerCase();
+      if (low === '0' || low === 'false' || low === 'off') measuredCap = false;
+      else if (low === '1' || low === 'true' || low === 'on') measuredCap = true;
+      else throw new Error(`invalid config: CLAIM_BINDING_MEASURED_CAP has unsupported value ${JSON.stringify(trimmed)}`);
+    }
+  }
+
+  let overrideMarker = DEFAULT_CONFIG.overrideMarker;
+  if (Object.prototype.hasOwnProperty.call(fileCfg, 'overrideMarker') && fileCfg.overrideMarker !== undefined) {
+    if (typeof fileCfg.overrideMarker !== 'string' || fileCfg.overrideMarker.trim() === '') {
+      throw new Error(`invalid config at ${cfgPath}: overrideMarker must be a non-empty string`);
+    }
+    overrideMarker = fileCfg.overrideMarker.trim();
+  }
+
+  let fileStateDir = '';
+  if (Object.prototype.hasOwnProperty.call(fileCfg, 'stateDir') && fileCfg.stateDir !== undefined) {
+    if (typeof fileCfg.stateDir !== 'string' || fileCfg.stateDir.trim() === '' || /[\0\r\n]/.test(fileCfg.stateDir)) {
+      throw new Error(`invalid config at ${cfgPath}: stateDir must be a non-empty path string`);
+    }
+    fileStateDir = fileCfg.stateDir.trim();
+  }
+
+  let envStateDir = '';
+  if (typeof env.CLAIM_BINDING_STATE_DIR === 'string' && env.CLAIM_BINDING_STATE_DIR.trim() !== '') {
+    if (/[\0\r\n]/.test(env.CLAIM_BINDING_STATE_DIR)) {
+      throw new Error('invalid config: CLAIM_BINDING_STATE_DIR contains invalid characters');
+    }
+    envStateDir = env.CLAIM_BINDING_STATE_DIR.trim();
+  }
+
+  const resolveRel = (p) => (path.isAbsolute(p) ? p : path.resolve(projectRoot || process.cwd(), p));
+  const stateDir = envStateDir
+    ? resolveRel(envStateDir)
+    : fileStateDir
+      ? resolveRel(fileStateDir)
+      : path.join(projectRoot || safeRealpath(os.homedir()), '.claude', 'state', 'claim-binding');
 
   return {
     measuredCap,
-    maxConsecutiveBlocks: toBoundInt(fileCfg.maxConsecutiveBlocks, DEFAULT_CONFIG.maxConsecutiveBlocks, 1, 20),
-    denialCap: toBoundInt(fileCfg.denialCap, DEFAULT_CONFIG.denialCap, 1, 10),
-    window: toBoundInt(fileCfg.window, DEFAULT_CONFIG.window, 1, 200),
-    turnWindowMax: toBoundInt(fileCfg.turnWindowMax, DEFAULT_CONFIG.turnWindowMax, 10, 500),
-    minWords: toBoundInt(fileCfg.minWords, DEFAULT_CONFIG.minWords, 0, 200),
-    overrideMarker:
-      typeof fileCfg.overrideMarker === 'string' && fileCfg.overrideMarker.trim()
-        ? fileCfg.overrideMarker.trim()
-        : DEFAULT_CONFIG.overrideMarker,
+    maxConsecutiveBlocks: parseStrictBoundInt(fileCfg, 'maxConsecutiveBlocks', DEFAULT_CONFIG.maxConsecutiveBlocks, 1, 20, cfgPath),
+    denialCap: parseStrictBoundInt(fileCfg, 'denialCap', DEFAULT_CONFIG.denialCap, 1, 10, cfgPath),
+    window: parseStrictBoundInt(fileCfg, 'window', DEFAULT_CONFIG.window, 1, 200, cfgPath),
+    turnWindowMax: parseStrictBoundInt(fileCfg, 'turnWindowMax', DEFAULT_CONFIG.turnWindowMax, 10, 500, cfgPath),
+    minWords: parseStrictBoundInt(fileCfg, 'minWords', DEFAULT_CONFIG.minWords, 0, 200, cfgPath),
+    overrideMarker,
     stateDir,
+    projectRoot,
   };
 }
 
-function sessionRepo(cwd) {
-  if (typeof cwd !== 'string' || !cwd) return null;
-  const g = spawnSync('git', ['-C', cwd, 'config', '--get', 'remote.origin.url'], {
-    encoding: 'utf8', timeout: 5000, windowsHide: true,
-  });
-  return g.status === 0 ? repoFromRemote(g.stdout) : null;
+const REPO_CACHE = new Map();
+
+function parseOriginUrlFromGitConfig(text) {
+  let inOriginRemote = false;
+  for (const line of String(text ?? '').split(/\r?\n/)) {
+    const sec = /^\s*\[([^\]]+)\]\s*(?:[#;].*)?$/.exec(line);
+    if (sec) {
+      const hdr = sec[1].trim().replace(/^([A-Za-z]+)/, (s) => s.toLowerCase());
+      inOriginRemote = /^remote\s+"origin"$/.test(hdr);
+      continue;
+    }
+    if (!inOriginRemote) continue;
+    const kv = /^\s*url\s*=\s*(.+?)\s*$/i.exec(line);
+    if (kv) {
+      const rawUrl = kv[1].replace(/^"(.*)"$/, '$1').trim();
+      const repo = repoFromRemote(rawUrl);
+      if (repo) return repo;
+    }
+  }
+  return null;
+}
+
+function resolveGitConfigPaths(projectRoot) {
+  if (!projectRoot) return [];
+  const dotGit = path.join(projectRoot, '.git');
+  let st;
+  try {
+    st = fs.statSync(dotGit);
+  } catch {
+    return [];
+  }
+  if (st.isDirectory()) return [path.join(dotGit, 'config')];
+  if (!st.isFile()) return [];
+  let pointer;
+  try {
+    pointer = fs.readFileSync(dotGit, 'utf8');
+  } catch {
+    return [];
+  }
+  const m = /^gitdir:\s*(.+)$/m.exec(pointer);
+  if (!m) return [];
+  const gitDir = path.resolve(projectRoot, m[1].trim());
+  const paths = [path.join(gitDir, 'config')];
+  try {
+    const commonRaw = fs.readFileSync(path.join(gitDir, 'commondir'), 'utf8').trim();
+    if (commonRaw) {
+      const commonDir = path.resolve(gitDir, commonRaw);
+      const commonCfg = path.join(commonDir, 'config');
+      if (!samePath(commonCfg, paths[0])) paths.push(commonCfg);
+    }
+  } catch { /* no commondir */ }
+  return paths;
+}
+
+export function sessionRepo(cwd) {
+  const projectRoot = resolveProjectRoot(cwd);
+  if (!projectRoot) return null;
+  for (const cfgPath of resolveGitConfigPaths(projectRoot)) {
+    let st;
+    try {
+      st = fs.statSync(cfgPath);
+    } catch {
+      continue;
+    }
+    if (!st.isFile()) continue;
+    const cached = REPO_CACHE.get(cfgPath);
+    let repo;
+    if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+      repo = cached.repo;
+    } else {
+      try {
+        repo = parseOriginUrlFromGitConfig(fs.readFileSync(cfgPath, 'utf8'));
+      } catch {
+        repo = null;
+      }
+      REPO_CACHE.set(cfgPath, { mtimeMs: st.mtimeMs, size: st.size, repo });
+    }
+    if (repo) return repo;
+  }
+  return null;
 }
 
 function readTail(file) {
@@ -230,7 +381,7 @@ export function handleStopPayload(payload, { env = process.env } = {}) {
   const finalText = typeof payload.last_assistant_message === 'string' && payload.last_assistant_message.trim()
     ? payload.last_assistant_message
     : finalTextFromEntries(entries);
-  const defaultRepo = sessionRepo(payload.cwd);
+  const defaultRepo = () => sessionRepo(cfg.projectRoot);
 
   const unbound = evaluateStop(finalText, entries, {
     defaultRepo,

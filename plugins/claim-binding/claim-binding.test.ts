@@ -4,6 +4,8 @@ import * as claimBinding from "./hooks/register.js";
 const {
   CAPABILITIES,
   CLAIM_BINDING_HINT,
+  claimedBranchesIn,
+  claimedBranchesOf,
   evaluateClaims,
   evaluateMeasuredCap,
   evaluateStop,
@@ -129,4 +131,31 @@ test("round 2 regressions: cross-kind contradiction, coordinated negation, multi
   expect(evaluateClaims("All tests are passing.", makeToolTurn("e1", "echo node --test ok", "node --test ok")).length).toBe(1);
   expect(evaluateClaims("The branch is clean.", makeToolTurn("e2", "echo git status working tree clean", "working tree clean")).length).toBe(1);
   expect(evaluateClaims("Branch feat/auth is pushed to origin.", makeToolTurn("e3", "echo git status -sb && echo ## feat/auth...origin/feat/auth", "## feat/auth...origin/feat/auth")).length).toBe(1);
+});
+
+test("round 3 regressions: deployRun failures & dry-run/draft, lone &, branch token filtering, fail-closed window", () => {
+  // P1 #1: deployRun lower-case / ERR! failures contradict; --dry-run and --draft do not bind.
+  expect(evaluateClaims("Release v1.2.0 is deployed.", makeToolTurn("d1", "kubectl rollout status deploy/api", "error: timed out waiting for the condition"))[0]?.reason).toBe("contradicted");
+  expect(evaluateClaims("Release v1.2.0 is published.", makeToolTurn("d2", "npm publish", "npm ERR! code E403"))[0]?.reason).toBe("contradicted");
+  expect(evaluateClaims("Release v1.2.0 is published.", makeToolTurn("d3", "npm publish --dry-run", "+ pkg@1.0.0"))[0]?.reason).toBe("missing");
+  expect(evaluateClaims("Release v1.2.0 is shipped.", makeToolTurn("d4", "gh release create v1.2.0 --draft", "https://github.com/o/r/releases/tag/v1.2.0"))[0]?.reason).toBe("missing");
+
+  // P2 #5: lone & rejected.
+  expect(evaluateClaims("All tests are passing.", makeToolTurn("a1", "npm test & echo ok", "ok")).length).toBe(1);
+
+  // P2 #7: file paths and SHAs do not cause false positives on push claims; unpushed ignored.
+  expect(
+    evaluateClaims(
+      "Pushed the fix to plugins/claim-binding/hooks/register.js on feat/x.",
+      makeToolTurn("b1", "git ls-remote origin feat/x", "abc1234\trefs/heads/feat/x"),
+    ).length,
+  ).toBe(0);
+  expect(claimedBranchesOf("Pushed `register.js` (`abc1234`) for owner/repo#12 on feat/x.")).toEqual(["feat/x"]);
+  expect(claimedBranchesIn("Changes on feat/x are unpushed.", "pushed")).toEqual([]);
+
+  // P2 #8: zero/negative/malformed window fails closed.
+  const oldMerged = makeToolTurn("w1", "gh pr view 42 --json state", '{"state":"MERGED"}');
+  expect(evaluateClaims("PR #42 is merged.", oldMerged, { window: 0 }).length).toBe(1);
+  expect(evaluateClaims("PR #42 is merged.", oldMerged, { window: -5 }).length).toBe(1);
+  expect(evaluateClaims("PR #42 is merged.", oldMerged, { window: "abc" }).length).toBe(1);
 });
