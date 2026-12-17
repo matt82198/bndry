@@ -39,7 +39,7 @@ function formatClaimCommand(rawPath, sessionId) {
  */
 export function evaluatePreToolUse(input, options = {}) {
   const env = options.env ?? process.env;
-  if (!input || typeof input !== 'object') {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) {
     return {
       decision: 'deny',
       reason: 'File lease guard received invalid hook payload (fail-closed).',

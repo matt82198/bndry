@@ -765,3 +765,17 @@ test('F4: register.js tool.check fails closed when injected clock returns NaN', 
     assert.match(verdict.reason, /clock|non-finite|fail-closed/i);
   });
 });
+
+test('F5: evaluatePreToolUse and pre-tool-use.mjs deny JSON array payloads fail-closed', () => {
+  const verdict = evaluatePreToolUse([]);
+  assert.equal(verdict.decision, 'deny');
+  assert.match(verdict.reason, /invalid|fail-closed/i);
+
+  const proc = spawnSync(process.execPath, [HOOK_PATH], {
+    input: '[]',
+    encoding: 'utf8',
+  });
+  assert.equal(proc.status, 0);
+  const out = JSON.parse(proc.stdout);
+  assert.equal(out.hookSpecificOutput.permissionDecision, 'deny');
+});
