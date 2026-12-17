@@ -1,0 +1,378 @@
+import assert from "node:assert/strict";
+import { execFileSync, spawnSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
+
+import { checkGateInventory } from "./bin/gate-inventory.mjs";
+import { CAPABILITIES, GATE_INVENTORY_HINT, register } from "./hooks/register.js";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const CLI_PATH = path.join(__dirname, "bin", "gate-inventory.mjs");
+
+function makeTempRepo(files = {}) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bndry-gate-inv-"));
+  for (const [rel, content] of Object.entries(files)) {
+    const abs = path.join(dir, rel);
+    fs.mkdirSync(path.dirname(abs), { recursive: true });
+    fs.writeFileSync(abs, content, "utf8");
+  }
+  return dir;
+}
+
+function runCliProc(args, cwd) {
+  return spawnSync(process.execPath, [CLI_PATH, ...args], {
+    cwd,
+    encoding: "utf8",
+  });
+}
+
+function cleanGitEnv(emptyGitConfigPath) {
+  const env = { ...process.env };
+  delete env.GIT_DIR;
+  delete env.GIT_WORK_TREE;
+  delete env.GIT_COMMON_DIR;
+  delete env.GIT_PREFIX;
+  delete env.GIT_INDEX_FILE;
+  env.GIT_CONFIG_NOSYSTEM = "1";
+  env.GIT_CONFIG_GLOBAL = emptyGitConfigPath;
+  return env;
+}
+
+describe("@bndry.dev/gate-inventory", () => {
+  it("passes when gates are wired via GitHub Actions workflow (single-line and multiline run:)", () => {
+    const dir = makeTempRepo({
+      ".bndry-gate-inventory.json": JSON.stringify({ gateGlobs: ["gates/**/*.mjs"] }),
+      "gates/lint-gate.mjs": "console.log('ok');\n",
+      "gates/sec-gate.mjs": "console.log('ok');\n",
+      ".github/workflows/ci.yml": [
+        "name: CI",
+        "on: [push]",
+        "jobs:",
+        "  check:",
+        "    runs-on: ubuntu-latest",
+        "    steps:",
+        "      - run: node gates/lint-gate.mjs",
+        "      - name: Security",
+        "        run: |",
+        "          node gates/sec-gate.mjs",
+      ].join("\n"),
+    });
+    try {
+      const res = runCliProc(["--root", dir], dir);
+      assert.equal(res.status, 0, res.stderr + res.stdout);
+      assert.match(res.stdout, /LIVE\s+gates\/lint-gate\.mjs/);
+      assert.match(res.stdout, /LIVE\s+gates\/sec-gate\.mjs/);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("fails on an orphan gate and names the dead file", () => {
+    const dir = makeTempRepo({
+      ".bndry-gate-inventory.json": JSON.stringify({ gateGlobs: ["gates/*.py"] }),
+      "gates/wired.py": "print('wired')\n",
+      "gates/orphan.py": "print('orphan')\n",
+      "package.json": JSON.stringify({ name: "demo", scripts: { test: "python gates/wired.py" } }),
+    });
+    try {
+      const res = runCliProc(["--root", dir], dir);
+      assert.equal(res.status, 1, res.stderr + res.stdout);
+      assert.match(res.stdout, /DEAD\s+gates\/orphan\.py/);
+      assert.match(res.stdout, /LIVE\s+gates\/wired\.py/);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("fails when a gate is mentioned only in a commented-out workflow line or doc", () => {
+    const dir = makeTempRepo({
+      ".bndry-gate-inventory.json": JSON.stringify({ gateGlobs: ["gates/*.mjs"] }),
+      "gates/commented-single.mjs": "console.log('dead');\n",
+      "gates/commented-block.mjs": "console.log('dead');\n",
+      "gates/doc-only.mjs": "console.log('dead');\n",
+      "gates/real.mjs": "console.log('live');\n",
+      "README.md": "We enforce `gates/doc-only.mjs` on every PR.\n",
+      ".github/workflows/ci.yml": [
+        "name: CI",
+        "jobs:",
+        "  check:",
+        "    steps:",
+        "      # - run: node gates/commented-single.mjs",
+        "      - run: |",
+        "          # node gates/commented-block.mjs",
+        "          echo done # gates/commented-block.mjs",
+        "          node gates/real.mjs",
+      ].join("\n"),
+    });
+    try {
+      const report = checkGateInventory({ root: dir });
+      assert.equal(report.ok, false);
+      assert.equal(report.exitCode, 1);
+      assert.deepEqual(report.liveGates, ["gates/real.mjs"]);
+      assert.deepEqual(
+        report.deadGates.sort(),
+        ["gates/commented-block.mjs", "gates/commented-single.mjs", "gates/doc-only.mjs"]
+      );
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("handles transitive wiring: live -> gateA -> gateB passes, deadA -> deadB and cycles fail", () => {
+    const dir = makeTempRepo({
+      ".bndry-gate-inventory.json": JSON.stringify({ gateGlobs: ["gates/*.mjs"] }),
+      "gates/live-a.mjs": "import './live-b.mjs';\n",
+      "gates/live-b.mjs": "export const ok = true;\n",
+      "gates/dead-a.mjs": "import './dead-b.mjs';\n",
+      "gates/dead-b.mjs": "export const dead = true;\n",
+      "gates/cyc-a.mjs": "import './cyc-b.mjs';\n",
+      "gates/cyc-b.mjs": "import './cyc-a.mjs';\n",
+      "package.json": JSON.stringify({ scripts: { check: "node gates/live-a.mjs" } }),
+    });
+    try {
+      const report = checkGateInventory({ root: dir });
+      assert.equal(report.ok, false);
+      assert.equal(report.exitCode, 1);
+      assert.deepEqual(report.liveGates.sort(), ["gates/live-a.mjs", "gates/live-b.mjs"]);
+      assert.deepEqual(report.deadGates.sort(), ["gates/cyc-a.mjs", "gates/cyc-b.mjs", "gates/dead-a.mjs", "gates/dead-b.mjs"]);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("wires gates via .git/hooks (ignoring .sample) and core.hooksPath", () => {
+    const dir = makeTempRepo({
+      ".bndry-gate-inventory.json": JSON.stringify({ gateGlobs: ["gates/*.sh"] }),
+      "gates/pre-push-check.sh": "#!/bin/sh\nexit 0\n",
+      "gates/sample-only.sh": "#!/bin/sh\nexit 0\n",
+      ".git/hooks/pre-push": "#!/bin/sh\nsh gates/pre-push-check.sh\n",
+      ".git/hooks/pre-commit.sample": "#!/bin/sh\nsh gates/sample-only.sh\n",
+    });
+    try {
+      const report = checkGateInventory({ root: dir });
+      assert.equal(report.ok, false);
+      assert.deepEqual(report.liveGates, ["gates/pre-push-check.sh"]);
+      assert.deepEqual(report.deadGates, ["gates/sample-only.sh"]);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+
+    // Now test core.hooksPath override in a real temp git repo.
+    const gitDir = makeTempRepo({
+      ".bndry-gate-inventory.json": JSON.stringify({ gateGlobs: ["gates/*.sh"] }),
+      "gates/custom-hook-gate.sh": "#!/bin/sh\nexit 0\n",
+      ".githooks/pre-commit": "#!/bin/sh\nsh gates/custom-hook-gate.sh\n",
+      "empty.gitconfig": "",
+    });
+    try {
+      const env = cleanGitEnv(path.join(gitDir, "empty.gitconfig"));
+      execFileSync("git", ["init"], { cwd: gitDir, env, stdio: "ignore" });
+      execFileSync("git", ["config", "core.hooksPath", ".githooks"], { cwd: gitDir, env, stdio: "ignore" });
+      const report = checkGateInventory({ root: gitDir });
+      assert.equal(report.ok, true);
+      assert.deepEqual(report.liveGates, ["gates/custom-hook-gate.sh"]);
+    } finally {
+      fs.rmSync(gitDir, { recursive: true, force: true });
+    }
+  });
+
+  it("wires gates via Claude Code settings.json commands and hooks/hooks.json modules", () => {
+    const dir = makeTempRepo({
+      ".bndry-gate-inventory.json": JSON.stringify({ gateGlobs: ["hooks/*.js", "gates/*.py"] }),
+      "hooks/guard.js": "export function register() {}\n",
+      "hooks/hooks.json": JSON.stringify({ modules: ["./guard.js"] }),
+      "gates/claude-gate.py": "print('ok')\n",
+      ".claude/settings.json": JSON.stringify({
+        hooks: {
+          PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: "python gates/claude-gate.py" }] }],
+        },
+      }),
+    });
+    try {
+      const report = checkGateInventory({ root: dir });
+      assert.equal(report.ok, true);
+      assert.deepEqual(report.liveGates.sort(), ["gates/claude-gate.py", "hooks/guard.js"]);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("enforces word-boundary matching so substrings do not falsely wire a gate", () => {
+    const dir = makeTempRepo({
+      ".bndry-gate-inventory.json": JSON.stringify({ gateGlobs: ["gates/*.js"] }),
+      "gates/check.js": "console.log('orphan');\n",
+      "gates/my-check.js": "console.log('live');\n",
+      "package.json": JSON.stringify({ scripts: { lint: "node gates/my-check.js" } }),
+    });
+    try {
+      const report = checkGateInventory({ root: dir });
+      assert.equal(report.ok, false);
+      assert.deepEqual(report.liveGates, ["gates/my-check.js"]);
+      assert.deepEqual(report.deadGates, ["gates/check.js"]);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("allowlist: passes with reason, fails without reason, fails on stale entry, fails closed on malformed JSON", () => {
+    const dirValid = makeTempRepo({
+      ".bndry-gate-inventory.json": JSON.stringify({
+        gateGlobs: ["gates/*.mjs"],
+        allowlist: ".bndry-gate-allowlist.json",
+      }),
+      "gates/manual.mjs": "console.log('manual');\n",
+      ".bndry-gate-allowlist.json": JSON.stringify({
+        entries: { "gates/manual.mjs": { reason: "Invoked manually during release prep." } },
+      }),
+    });
+    try {
+      const res = runCliProc(["--root", dirValid], dirValid);
+      assert.equal(res.status, 0, res.stderr + res.stdout);
+      assert.match(res.stdout, /ALLOWLISTED\s+gates\/manual\.mjs/);
+    } finally {
+      fs.rmSync(dirValid, { recursive: true, force: true });
+    }
+
+    const dirNoReason = makeTempRepo({
+      ".bndry-gate-inventory.json": JSON.stringify({
+        gateGlobs: ["gates/*.mjs"],
+        allowlist: { entries: { "gates/manual.mjs": { reason: "   " } } },
+      }),
+      "gates/manual.mjs": "console.log('manual');\n",
+    });
+    try {
+      const res = runCliProc(["--root", dirNoReason], dirNoReason);
+      assert.equal(res.status, 1);
+      assert.match(res.stderr, /missing a non-empty reason/i);
+    } finally {
+      fs.rmSync(dirNoReason, { recursive: true, force: true });
+    }
+
+    const dirStale = makeTempRepo({
+      ".bndry-gate-inventory.json": JSON.stringify({
+        gateGlobs: ["gates/*.mjs"],
+        allowlist: { entries: { "gates/deleted.mjs": { reason: "Old gate." } } },
+      }),
+      "gates/live.mjs": "console.log('live');\n",
+      "package.json": JSON.stringify({ scripts: { check: "node gates/live.mjs" } }),
+    });
+    try {
+      const res = runCliProc(["--root", dirStale], dirStale);
+      assert.equal(res.status, 1);
+      assert.match(res.stderr, /does not exist.*gates\/deleted\.mjs/i);
+    } finally {
+      fs.rmSync(dirStale, { recursive: true, force: true });
+    }
+
+    const dirBadJson = makeTempRepo({
+      ".bndry-gate-inventory.json": JSON.stringify({
+        gateGlobs: ["gates/*.mjs"],
+        allowlist: "bad-allowlist.json",
+      }),
+      "gates/live.mjs": "console.log('live');\n",
+      "bad-allowlist.json": "{ not valid json",
+    });
+    try {
+      const res = runCliProc(["--root", dirBadJson], dirBadJson);
+      assert.equal(res.status, 2);
+      assert.match(res.stderr, /FATAL:.*Invalid JSON/i);
+    } finally {
+      fs.rmSync(dirBadJson, { recursive: true, force: true });
+    }
+  });
+
+  it("enforces documentedGates and fails when a documented gate is dead or missing", () => {
+    const dir = makeTempRepo({
+      ".bndry-gate-inventory.json": JSON.stringify({
+        gateGlobs: ["gates/*.mjs"],
+        documentedGates: ["gates/live.mjs", "gates/ghost.mjs"],
+      }),
+      "gates/live.mjs": "console.log('live');\n",
+      "package.json": JSON.stringify({ scripts: { check: "node gates/live.mjs" } }),
+    });
+    try {
+      const res = runCliProc(["--root", dir], dir);
+      assert.equal(res.status, 1);
+      assert.match(res.stderr, /documented gate is not wired.*gates\/ghost\.mjs/i);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("fails closed (exit 2) on missing config, malformed config, empty gateGlobs, 0 matched gates, or unknown CLI flag", () => {
+    const dirMissing = makeTempRepo({});
+    try {
+      assert.equal(runCliProc(["--root", dirMissing], dirMissing).status, 2);
+    } finally {
+      fs.rmSync(dirMissing, { recursive: true, force: true });
+    }
+
+    const dirEmptyGlobs = makeTempRepo({
+      ".bndry-gate-inventory.json": JSON.stringify({ gateGlobs: [] }),
+    });
+    try {
+      assert.equal(runCliProc(["--root", dirEmptyGlobs], dirEmptyGlobs).status, 2);
+    } finally {
+      fs.rmSync(dirEmptyGlobs, { recursive: true, force: true });
+    }
+
+    const dirZeroMatches = makeTempRepo({
+      ".bndry-gate-inventory.json": JSON.stringify({ gateGlobs: ["nonexistent/*.mjs"] }),
+    });
+    try {
+      assert.equal(runCliProc(["--root", dirZeroMatches], dirZeroMatches).status, 2);
+    } finally {
+      fs.rmSync(dirZeroMatches, { recursive: true, force: true });
+    }
+
+    const dirBadFlag = makeTempRepo({
+      ".bndry-gate-inventory.json": JSON.stringify({ gateGlobs: ["gates/*.mjs"] }),
+      "gates/live.mjs": "console.log('live');\n",
+      "package.json": JSON.stringify({ scripts: { check: "node gates/live.mjs" } }),
+    });
+    try {
+      assert.equal(runCliProc(["--root", dirBadFlag, "--unknown-flag"], dirBadFlag).status, 2);
+    } finally {
+      fs.rmSync(dirBadFlag, { recursive: true, force: true });
+    }
+  });
+
+  it("exports frozen CAPABILITIES and registers an idempotent tool.describe hook", async () => {
+    assert.ok(Array.isArray(CAPABILITIES) && CAPABILITIES.length > 0);
+    assert.ok(Object.isFrozen(CAPABILITIES));
+    const handlers = [];
+    register((eventName, filter, handler) => handlers.push({ eventName, filter, handler }));
+    assert.ok(handlers.some((h) => h.eventName === "tool.describe" && h.filter?.tool === "Bash"));
+
+    const bashHandler = handlers.find((h) => h.eventName === "tool.describe" && h.filter?.tool === "Bash").handler;
+    const base = { description: "Run shell commands." };
+    const first = await bashHandler({}, { provider: { plugin: "engine", tier: "core" } }, async () => base);
+    assert.ok(first.description.includes(GATE_INVENTORY_HINT));
+    const second = await bashHandler({}, { provider: { plugin: "engine", tier: "core" } }, async () => first);
+    assert.equal(second.description, first.description);
+
+    const nonCore = await bashHandler({}, { provider: { plugin: "third-party", tier: "ext" } }, async () => base);
+    assert.equal(nonCore, base);
+  });
+
+  it("contains zero local paths or internal identifiers in package files", () => {
+    const forbidden = [/C:\\Users\\/i, /\/Users\/[A-Za-z0-9._-]+\//, /\/home\/[A-Za-z0-9._-]+\//, /\bconductor3\b/i, /\bui-inbox\b/i, /\baesop\b/i];
+    const filesToCheck = [
+      path.join(__dirname, "README.md"),
+      path.join(__dirname, "package.json"),
+      path.join(__dirname, ".claude-plugin", "plugin.json"),
+      path.join(__dirname, "hooks", "hooks.json"),
+      path.join(__dirname, "hooks", "register.js"),
+      path.join(__dirname, "bin", "gate-inventory.mjs"),
+    ];
+    for (const file of filesToCheck) {
+      const text = fs.readFileSync(file, "utf8");
+      for (const re of forbidden) {
+        assert.equal(re.test(text), false, `Forbidden pattern ${re} matched in ${path.basename(file)}`);
+      }
+    }
+  });
+});
