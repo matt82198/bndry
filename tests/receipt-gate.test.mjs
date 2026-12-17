@@ -825,3 +825,103 @@ test("verify-receipt.yml never interpolates ${{ }} expressions inside any run: b
     "Fetch base branch ref step must pass BASE_REF: ${{ github.base_ref || 'main' }} via env:",
   );
 });
+
+test("verify enforces command_sha256 against committed .receipt-gate.json with base-ref trust anchor and fails closed on corrupt config", () => {
+  withTempDir((dir) => {
+    const repo = makeTempRepo(dir, "cmd-digest-repo");
+    const secret = randomBytes(24).toString("hex");
+    const cfgPath = join(repo, ".receipt-gate.json");
+
+    writeFileSync(
+      cfgPath,
+      JSON.stringify({ testCommand: [PY, "-B", "-c", "print('Ran 2 tests')"] }),
+      "utf8",
+    );
+    runGit(repo, ["add", ".receipt-gate.json"]);
+    runGit(repo, ["commit", "-m", "commit trusted .receipt-gate.json on main"]);
+
+    // 1. Key holder overriding command via -- <argv> fails verify with command_sha256 mismatch.
+    const spoofedReceipt = join(dir, "spoofed-receipt.json");
+    const emitSpoofed = runCli(
+      ["emit", "--repo", repo, "--out", spoofedReceipt, "--scheme", "hmac-sha256", "--base-ref", "main", "--", PY, "-B", "-c", "print('Ran 1 test')"],
+      { RECEIPT_GATE_HMAC_SECRET: secret },
+    );
+    assert.equal(emitSpoofed.status, 0, `spoofed emit failed:\n${emitSpoofed.stdout}\n${emitSpoofed.stderr}`);
+    const verSpoofed = runCli(
+      ["verify", "--receipt", spoofedReceipt, "--repo", repo, "--head", "HEAD", "--base-ref", "main", "--required", "test"],
+      { RECEIPT_GATE_HMAC_SECRET: secret },
+    );
+    assert.equal(
+      verSpoofed.status,
+      1,
+      `verify MUST reject receipt from overridden command with status 1, got ${verSpoofed.status}\nstdout=${verSpoofed.stdout}\nstderr=${verSpoofed.stderr}`,
+    );
+    assert.match(verSpoofed.stdout || "", /command_sha256 mismatch/);
+
+    // 2. Genuine emit from committed main:.receipt-gate.json passes verify.
+    const genuineReceipt = join(dir, "genuine-receipt.json");
+    const emitGenuine = runCli(
+      ["emit", "--repo", repo, "--out", genuineReceipt, "--scheme", "hmac-sha256", "--base-ref", "main"],
+      { RECEIPT_GATE_HMAC_SECRET: secret },
+    );
+    assert.equal(emitGenuine.status, 0, `genuine emit failed:\n${emitGenuine.stdout}\n${emitGenuine.stderr}`);
+    const verGenuine = runCli(
+      ["verify", "--receipt", genuineReceipt, "--repo", repo, "--head", "HEAD", "--base-ref", "main", "--required", "test"],
+      { RECEIPT_GATE_HMAC_SECRET: secret },
+    );
+    assert.equal(
+      verGenuine.status,
+      0,
+      `verify MUST pass for genuine committed-config receipt, got ${verGenuine.status}\nstdout=${verGenuine.stdout}\nstderr=${verGenuine.stderr}`,
+    );
+
+    // 3. Feature branch modifying .receipt-gate.json to a weakened command fails verify --base-ref main
+    // because main:.receipt-gate.json is the trust anchor.
+    runGit(repo, ["checkout", "-b", "feat-weaken-cfg"]);
+    writeFileSync(
+      cfgPath,
+      JSON.stringify({ testCommand: [PY, "-B", "-c", "print('weakened')"] }),
+      "utf8",
+    );
+    runGit(repo, ["add", ".receipt-gate.json"]);
+    runGit(repo, ["commit", "-m", "weaken .receipt-gate.json on feature branch"]);
+    const weakenedReceipt = join(dir, "weakened-receipt.json");
+    const emitWeakened = runCli(
+      ["emit", "--repo", repo, "--out", weakenedReceipt, "--scheme", "hmac-sha256", "--base-ref", "main"],
+      { RECEIPT_GATE_HMAC_SECRET: secret },
+    );
+    assert.equal(emitWeakened.status, 0, `weakened emit failed:\n${emitWeakened.stdout}\n${emitWeakened.stderr}`);
+    const verWeakened = runCli(
+      ["verify", "--receipt", weakenedReceipt, "--repo", repo, "--head", "HEAD", "--base-ref", "main", "--required", "test"],
+      { RECEIPT_GATE_HMAC_SECRET: secret },
+    );
+    assert.equal(
+      verWeakened.status,
+      1,
+      `verify MUST reject receipt from PR-weakened .receipt-gate.json with status 1, got ${verWeakened.status}\nstdout=${verWeakened.stdout}\nstderr=${verWeakened.stderr}`,
+    );
+    assert.match(verWeakened.stdout || "", /command_sha256 mismatch/);
+
+    // 4. Corrupt committed .receipt-gate.json fails closed (exit 2, CANNOT EVALUATE).
+    const corruptRepo = makeTempRepo(dir, "corrupt-cfg-repo");
+    writeFileSync(join(corruptRepo, ".receipt-gate.json"), "{not-valid-json\n", "utf8");
+    runGit(corruptRepo, ["add", ".receipt-gate.json"]);
+    runGit(corruptRepo, ["commit", "-m", "commit corrupt .receipt-gate.json"]);
+    const corruptReceipt = join(dir, "corrupt-cfg-receipt.json");
+    const emitCorrupt = runCli(
+      ["emit", "--repo", corruptRepo, "--out", corruptReceipt, "--scheme", "hmac-sha256", "--base-ref", "main", "--", PY, "-B", "-c", "print('Ran 1 test')"],
+      { RECEIPT_GATE_HMAC_SECRET: secret },
+    );
+    assert.equal(emitCorrupt.status, 0, `emit on corrupt-cfg repo failed:\n${emitCorrupt.stdout}\n${emitCorrupt.stderr}`);
+    const verCorrupt = runCli(
+      ["verify", "--receipt", corruptReceipt, "--repo", corruptRepo, "--head", "HEAD", "--base-ref", "main", "--required", "test"],
+      { RECEIPT_GATE_HMAC_SECRET: secret },
+    );
+    assert.equal(
+      verCorrupt.status,
+      2,
+      `verify MUST fail closed (exit 2) on corrupt committed .receipt-gate.json, got ${verCorrupt.status}\nstdout=${verCorrupt.stdout}\nstderr=${verCorrupt.stderr}`,
+    );
+    assert.match(verCorrupt.stdout || "", /CANNOT EVALUATE/);
+  });
+});

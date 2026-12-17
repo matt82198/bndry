@@ -74,7 +74,7 @@ def _check_shape(envelope):
     ):
         raise CannotEvaluate("envelope must be {receipt:{...}, sig:{...}}")
     r = envelope["receipt"]
-    if r.get("schema") != 1:
+    if type(r.get("schema")) is not int or r.get("schema") != 1:
         raise CannotEvaluate("unsupported receipt schema: %r" % (r.get("schema"),))
     for key in ("head_sha", "base_sha", "tree_hash"):
         if not isinstance(r.get(key), str) or not _SHA_RE.match(r[key]):
@@ -115,6 +115,8 @@ def verify(
     hmac_secret=None,
     require_head_match: bool = False,
     allow_no_required: bool = False,
+    config_path: str = rc.DEFAULT_CONFIG_REL,
+    require_config: bool = False,
 ):
     """Return (exit_code, reasons). 0=VALID, 1=INVALID, 2=CANNOT EVALUATE."""
     try:
@@ -171,6 +173,28 @@ def verify(
                     "base_sha: %d commits behind %s (max %d) -- stale receipt" % (behind, base_ref, max_behind)
                 )
 
+        try:
+            cfg_data = rc.read_committed_config(repo, base_tip, config_path)
+            cfg_label = "%s:%s" % (base_ref, config_path)
+            if cfg_data is None:
+                cfg_data = rc.read_committed_config(repo, head_full, config_path)
+                cfg_label = "%s:%s" % (head, config_path)
+        except rc.ReceiptError as exc:
+            raise CannotEvaluate(str(exc))
+
+        if cfg_data is None:
+            if require_config or config_path != rc.DEFAULT_CONFIG_REL:
+                raise CannotEvaluate("committed config %s not found on %s or %s" % (config_path, base_ref, head))
+            expected_digests = None
+        else:
+            try:
+                expected_digests = {
+                    name: rc.command_digest(rc.canonical_command(argv))
+                    for name, argv in rc.parse_config_parts(cfg_data, cfg_label)
+                }
+            except rc.ReceiptError as exc:
+                raise CannotEvaluate(str(exc))
+
         by_name = {}
         for p in receipt["parts"]:
             if isinstance(p, dict) and isinstance(p.get("name"), str):
@@ -179,8 +203,18 @@ def verify(
             p = by_name.get(name)
             if p is None:
                 reasons.append("required part missing: %s" % name)
-            elif p.get("exit_code") != 0:
-                reasons.append("required part %s exit_code=%r" % (name, p.get("exit_code")))
+                continue
+            ec = p.get("exit_code")
+            if type(ec) is not int or ec != 0:
+                reasons.append("required part %s exit_code=%r" % (name, ec))
+            if expected_digests is not None:
+                if name not in expected_digests:
+                    reasons.append("required part %s not defined in committed config (%s)" % (name, cfg_label))
+                elif p.get("command_sha256") != expected_digests[name]:
+                    reasons.append(
+                        "required part %s command_sha256 mismatch: receipt %s != expected %s"
+                        % (name, str(p.get("command_sha256", "?"))[:12], expected_digests[name][:12])
+                    )
 
         return (1 if reasons else 0), reasons
     except CannotEvaluate as exc:
@@ -205,6 +239,16 @@ def build_parser():
     )
     p.add_argument("--require-head-match", action="store_true", help="also require receipt.head_sha == --head")
     p.add_argument("--allow-no-required-parts", action="store_true", help="permit empty --required list")
+    p.add_argument(
+        "--config-path",
+        default=rc.DEFAULT_CONFIG_REL,
+        help="committed config path inside --base-ref (or --head) tree (default: %s)" % rc.DEFAULT_CONFIG_REL,
+    )
+    p.add_argument(
+        "--require-config",
+        action="store_true",
+        help="fail closed (exit 2) if committed config is missing on both --base-ref and --head",
+    )
     return p
 
 
@@ -235,6 +279,8 @@ def main(argv=None, environ=None) -> int:
         hmac_secret=environ.get(rc.HMAC_ENV),
         require_head_match=args.require_head_match,
         allow_no_required=args.allow_no_required_parts,
+        config_path=args.config_path,
+        require_config=args.require_config,
     )
     label = {0: "VALID", 1: "INVALID", 2: "CANNOT EVALUATE"}[code]
     raw_receipt = envelope.get("receipt") if isinstance(envelope, dict) else None

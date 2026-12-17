@@ -14,6 +14,7 @@ import hmac
 import json
 import os
 import shlex
+import subprocess
 import sys
 from pathlib import Path
 
@@ -22,6 +23,7 @@ HMAC_ENV = "RECEIPT_GATE_HMAC_SECRET"
 SCHEMES = ("ed25519", "hmac-sha256")
 DEFAULT_KEYRING_REL = ".bndry/receipt-gate/keyring"
 DEFAULT_PART_NAME = "test"
+DEFAULT_CONFIG_REL = ".receipt-gate.json"
 
 GIT_ENV_VARS = (
     "GIT_DIR",
@@ -62,6 +64,74 @@ def canonical_command(argv) -> str:
 def command_digest(command: str) -> str:
     """Hex SHA-256 of a canonicalized command string."""
     return hashlib.sha256(command.encode("utf-8")).hexdigest()
+
+
+def parse_config_parts(data, label: str, part_name: str = DEFAULT_PART_NAME) -> list[tuple[str, list[str]]]:
+    """Validate and normalize a receipt-gate config dict into [(part_name, argv)]."""
+    if not isinstance(data, dict):
+        raise ReceiptError("config %s must be a JSON object" % label)
+    if "parts" in data:
+        parts_obj = data["parts"]
+        if not isinstance(parts_obj, dict) or not parts_obj:
+            raise ReceiptError("config.parts must be a non-empty object")
+        out = []
+        for name, argv in parts_obj.items():
+            if not isinstance(name, str) or not name.strip():
+                raise ReceiptError("config.parts keys must be non-empty strings")
+            if not isinstance(argv, list) or not argv or not all(isinstance(x, str) and x for x in argv):
+                raise ReceiptError("config.parts[%r] must be a non-empty list of strings" % (name,))
+            out.append((name.strip(), list(argv)))
+        return out
+    if "testCommand" in data:
+        argv = data["testCommand"]
+        if not isinstance(argv, list) or not argv or not all(isinstance(x, str) and x for x in argv):
+            raise ReceiptError("config.testCommand must be a non-empty list of strings")
+        return [(part_name, list(argv))]
+    raise ReceiptError("config %s must define 'testCommand' or 'parts'" % label)
+
+
+def read_committed_config(repo: Path, ref: str, config_rel: str = DEFAULT_CONFIG_REL):
+    """Read committed <ref>:<config_rel> strictly from git, or return None if absent."""
+    norm = config_rel.replace("\\", "/").strip("/")
+    if not norm or ".." in norm.split("/"):
+        raise ReceiptError("invalid config path: %r" % (config_rel,))
+    ls_res = subprocess.run(
+        ["git", "-C", str(repo), "ls-tree", ref, "--", norm],
+        env=scrub_git_env(),
+        capture_output=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=60,
+    )
+    if ls_res.returncode != 0:
+        raise ReceiptError("git ls-tree %s -- %s failed: %s" % (ref, norm, (ls_res.stderr or "").strip()))
+    listing = (ls_res.stdout or "").strip()
+    if not listing:
+        return None
+    line = listing.splitlines()[0]
+    meta, _, _path = line.partition("\t")
+    fields = meta.split()
+    if len(fields) != 3:
+        raise ReceiptError("unexpected git ls-tree output for %s:%s: %r" % (ref, norm, line))
+    mode, obj_type, _oid = fields
+    if obj_type != "blob" or mode not in ("100644", "100755"):
+        raise ReceiptError(
+            "%s:%s must be a regular committed file (got mode=%s type=%s)" % (ref, norm, mode, obj_type)
+        )
+    show_res = subprocess.run(
+        ["git", "-C", str(repo), "show", "%s:%s" % (ref, norm)],
+        env=scrub_git_env(),
+        capture_output=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=60,
+    )
+    if show_res.returncode != 0:
+        raise ReceiptError("git show %s:%s failed: %s" % (ref, norm, (show_res.stderr or "").strip()))
+    try:
+        return json.loads(show_res.stdout or "")
+    except ValueError as exc:
+        raise ReceiptError("cannot read config %s:%s: %s" % (ref, norm, exc))
 
 
 def _crypto():

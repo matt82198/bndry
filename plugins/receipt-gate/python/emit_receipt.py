@@ -141,51 +141,6 @@ def _split_cmd(cmd_str: str) -> list[str]:
     return [_unquote_windows_token(tok) for tok in tokens]
 
 
-def _parse_config_data(data, label: str, part_name: str):
-    if not isinstance(data, dict):
-        raise ReceiptError("config %s must be a JSON object" % label)
-    if "parts" in data:
-        parts_obj = data["parts"]
-        if not isinstance(parts_obj, dict) or not parts_obj:
-            raise ReceiptError("config.parts must be a non-empty object")
-        out = []
-        for name, argv in parts_obj.items():
-            if not isinstance(name, str) or not name.strip():
-                raise ReceiptError("config.parts keys must be non-empty strings")
-            if not isinstance(argv, list) or not argv or not all(isinstance(x, str) and x for x in argv):
-                raise ReceiptError("config.parts[%r] must be a non-empty list of strings" % (name,))
-            out.append((name.strip(), list(argv)))
-        return out
-    if "testCommand" in data:
-        argv = data["testCommand"]
-        if not isinstance(argv, list) or not argv or not all(isinstance(x, str) and x for x in argv):
-            raise ReceiptError("config.testCommand must be a non-empty list of strings")
-        return [(part_name, list(argv))]
-    raise ReceiptError("config %s must define 'testCommand' or 'parts'" % label)
-
-
-def _read_head_config(repo: Path):
-    """Read committed HEAD:.receipt-gate.json strictly from git, or return None if absent."""
-    listing = _git(repo, "ls-tree", "HEAD", "--", ".receipt-gate.json")
-    if not listing:
-        return None
-    line = listing.splitlines()[0]
-    meta, _, _path = line.partition("\t")
-    fields = meta.split()
-    if len(fields) != 3:
-        raise ReceiptError("unexpected git ls-tree output for HEAD:.receipt-gate.json: %r" % (line,))
-    mode, obj_type, _oid = fields
-    if obj_type != "blob" or mode not in ("100644", "100755"):
-        raise ReceiptError(
-            "HEAD:.receipt-gate.json must be a regular committed file (got mode=%s type=%s)" % (mode, obj_type)
-        )
-    raw = _git(repo, "show", "HEAD:.receipt-gate.json")
-    try:
-        return json.loads(raw)
-    except ValueError as exc:
-        raise ReceiptError("cannot read config HEAD:.receipt-gate.json: %s" % exc)
-
-
 def load_parts(repo: Path, part_name: str, cmd_str, trailing_argv, config_path):
     """Resolve configured test command(s) as list[(name, argv)]. Fails closed if none."""
     if trailing_argv:
@@ -209,11 +164,11 @@ def load_parts(repo: Path, part_name: str, cmd_str, trailing_argv, config_path):
                 data = json.loads(cfg_file.read_text(encoding="utf-8"))
             except (OSError, ValueError) as exc:
                 raise ReceiptError("cannot read config %s: %s" % (cfg_file, exc))
-            return _parse_config_data(data, str(cfg_file), part_name)
+            return rc.parse_config_parts(data, str(cfg_file), part_name)
     else:
-        data = _read_head_config(repo)
+        data = rc.read_committed_config(repo, "HEAD")
         if data is not None:
-            return _parse_config_data(data, "HEAD:.receipt-gate.json", part_name)
+            return rc.parse_config_parts(data, "HEAD:%s" % rc.DEFAULT_CONFIG_REL, part_name)
 
     raise ReceiptError(
         "no test command configured: pass -- <argv...>, --cmd <command>, or commit .receipt-gate.json on HEAD"
