@@ -622,3 +622,25 @@ test("verify scrubs GIT_DIR and GIT_WORK_TREE so a receipt for repo A cannot val
     );
   });
 });
+
+test("verify-receipt.yml keeps persist-credentials: false and authenticates base-branch fetch transiently via GITHUB_TOKEN", () => {
+  const workflowPath = join(PLUGIN_DIR, "templates", "verify-receipt.yml");
+  const yaml = readFileSync(workflowPath, "utf8");
+
+  assert.match(yaml, /persist-credentials:\s*false/, "checkout must keep persist-credentials: false");
+
+  const fetchStepMatch = yaml.match(/- name:\s*Fetch base branch ref[\s\S]*?(?=\n\s*- name:|$)/);
+  assert.ok(fetchStepMatch, "verify-receipt.yml must contain a 'Fetch base branch ref' step");
+  const fetchStep = fetchStepMatch[0];
+
+  assert.match(
+    fetchStep,
+    /env:\s*[\r\n]+\s+GITHUB_TOKEN:\s*\$\{\{\s*github\.token\s*\}\}/,
+    "Fetch base branch ref step must pass GITHUB_TOKEN: ${{ github.token }} in env",
+  );
+  assert.match(
+    fetchStep,
+    /git\s+-c\s+"http\.https:\/\/github\.com\/\.extraheader=AUTHORIZATION:\s*basic\s+\$\{AUTH_B64\}"[\s\S]*?fetch\s+--no-tags\s+origin/,
+    "Fetch base branch ref step must pass transient http.https://github.com/.extraheader to git -c ... fetch",
+  );
+});
