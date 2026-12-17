@@ -23,6 +23,11 @@
       "name": "review-workflow",
       "source": "./plugins/review-workflow",
       "description": "Opt-in workflow hints for Claude Code: independent in-context and blind PR review, and subagent dispatch conventions."
+    },
+    {
+      "name": "output-cap",
+      "source": "./plugins/output-cap",
+      "description": "Lossless PostToolUse shell output capping with SHA-256 verified disk archives, PreToolUse Read size guard, and deterministic session A/B bucketing."
     }
   ],
   "metadata": {
