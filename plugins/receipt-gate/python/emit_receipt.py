@@ -233,10 +233,15 @@ def choose_scheme(requested: str, key_path, environ) -> str:
     )
 
 
-def _resolve_exec_argv(argv, path_env):
+def _resolve_exec_argv(argv, path_env, cwd=None):
     """Resolve argv[0] via PATHEXT on Windows so .cmd/.bat shims run with shell=False."""
     if os.name == "nt" and argv:
-        resolved = shutil.which(argv[0], path=path_env)
+        cmd = argv[0]
+        if (os.path.sep in cmd or "/" in cmd) and not os.path.isabs(cmd) and cwd is not None:
+            candidate = str(Path(cwd) / cmd)
+            resolved = shutil.which(candidate, path=path_env)
+        else:
+            resolved = shutil.which(cmd, path=path_env)
         if resolved:
             return [resolved] + list(argv[1:])
     return list(argv)
@@ -272,7 +277,7 @@ def run_parts(repo: Path, specs, environ):
             with tempfile.TemporaryDirectory(prefix="receipt-part-") as part_tmp:
                 run_env = dict(child_env)
                 run_env["TMPDIR"] = part_tmp
-                exec_argv = _resolve_exec_argv(argv, run_env.get("PATH") or run_env.get("Path"))
+                exec_argv = _resolve_exec_argv(argv, run_env.get("PATH") or run_env.get("Path"), cwd=wt)
                 try:
                     proc = subprocess.run(
                         exec_argv,

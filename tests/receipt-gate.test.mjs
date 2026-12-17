@@ -21,7 +21,7 @@ function runGit(repo, args) {
   return (res.stdout || "").trim();
 }
 
-function runCli(args, extraEnv = {}) {
+function runCli(args, extraEnv = {}, opts = {}) {
   const env = { ...process.env };
   // Never inherit any real machine receipt keys into tests.
   for (const k of Object.keys(env)) {
@@ -31,6 +31,7 @@ function runCli(args, extraEnv = {}) {
   return spawnSync(process.execPath, [LAUNCHER, ...args], {
     encoding: "utf8",
     env,
+    ...(opts.cwd ? { cwd: opts.cwd } : {}),
     windowsHide: true,
     timeout: 60000,
   });
@@ -699,5 +700,38 @@ test("emit scrubs GIT_DIR and GIT_WORK_TREE so emit --repo B binds to repo B's t
       { RECEIPT_GATE_HMAC_SECRET: secret },
     );
     assert.equal(verB.status, 0, `verify --repo B failed:\n${verB.stdout}\n${verB.stderr}`);
+  });
+});
+
+test("emit resolves relative repo-local test shim (./run-tests) against throwaway worktree when caller cwd != repo", () => {
+  withTempDir((dir) => {
+    const repo = makeTempRepo(dir);
+    const outsideDir = join(dir, "outside");
+    mkdirSync(outsideDir, { recursive: true });
+    const secret = randomBytes(24).toString("hex");
+    const out = join(dir, "relative-shim-receipt.json");
+
+    if (process.platform === "win32") {
+      writeFileSync(join(repo, "run-tests.cmd"), "@echo off\r\necho Ran 1 test\r\nexit /b 0\r\n", "utf8");
+      runGit(repo, ["add", "run-tests.cmd"]);
+    } else {
+      writeFileSync(join(repo, "run-tests"), '#!/bin/sh\necho "Ran 1 test"\n', { encoding: "utf8", mode: 0o755 });
+      runGit(repo, ["add", "run-tests"]);
+    }
+    runGit(repo, ["commit", "-m", "add relative test shim"]);
+
+    const emitRes = runCli(
+      ["emit", "--repo", repo, "--out", out, "--scheme", "hmac-sha256", "--base-ref", "main", "--", "./run-tests"],
+      { RECEIPT_GATE_HMAC_SECRET: secret },
+      { cwd: outsideDir },
+    );
+    assert.equal(emitRes.status, 0, `emit with ./run-tests from outside cwd failed:\n${emitRes.stdout}\n${emitRes.stderr}`);
+    assert.equal(existsSync(out), true, "emit must write receipt when relative repo-local shim exits 0");
+
+    const verRes = runCli(
+      ["verify", "--receipt", out, "--repo", repo, "--head", "HEAD", "--base-ref", "main", "--required", "test"],
+      { RECEIPT_GATE_HMAC_SECRET: secret },
+    );
+    assert.equal(verRes.status, 0, `verify failed for relative-shim receipt:\n${verRes.stdout}\n${verRes.stderr}`);
   });
 });
