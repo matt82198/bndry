@@ -26,17 +26,20 @@ const hasFailFlag = (r) =>
   (r.success !== undefined && r.success !== true) ||
   (r.status !== undefined && r.status !== "ok" && r.status !== "success");
 
-function stripQuoted(cmd) {
-  return String(cmd ?? "").replace(/'[^']*'|"(?:\\.|[^"\\])*"/g, " ");
+// Unwrap shell quotes instead of blanking quoted text: a quoted flag such as
+// "--no-verify" is still the flag git receives. Blanking hid it from the matchers.
+function unquoteWords(cmd) {
+  return String(cmd ?? "").replace(/["']/g, "");
 }
 
 export function detectGitHookBypass(command) {
   if (typeof command !== "string" || !command.trim()) return null;
-  const unquoted = stripQuoted(command);
+  const unquoted = unquoteWords(command);
   if (/\bgit(?:\.exe)?\b[^\n;|&]*\b(?:commit|push)\b[^\n;|&]*--no-verify\b/i.test(unquoted)) {
     return "Blocked by @bndry.dev/secret-scanner: --no-verify bypasses secret scanning hooks.";
   }
-  if (/\bgit(?:\.exe)?\b[^\n;|&]*\bcommit\b[^\n;|&]*(?:\s|^)-n(?:\s|$)/i.test(unquoted)) {
+  // Short-flag clusters of up to three letters (-n, -nm, -an, -anm) containing n.
+  if (/\bgit(?:\.exe)?\b[^\n;|&]*\bcommit\b[^\n;|&]*(?:\s|^)-(?=[a-zA-Z]{1,3}(?:\s|$))[a-zA-Z]*n[a-zA-Z]*(?=\s|$)/i.test(unquoted)) {
     return "Blocked by @bndry.dev/secret-scanner: git commit -n is shorthand for --no-verify and bypasses secret scanning.";
   }
   if (
@@ -88,7 +91,11 @@ export function register(on) {
         return { decision: "deny", reason: FAIL_DENY };
       }
       const args = getEventArgs(event);
-      const bypassReason = args && typeof args.command === "string" ? detectGitHookBypass(args.command) : null;
+      // Conflicting or unreadable args/input: the command cannot be checked, so deny.
+      if (args === null) {
+        return { decision: "deny", reason: FAIL_DENY };
+      }
+      const bypassReason = typeof args.command === "string" ? detectGitHookBypass(args.command) : null;
       const local = bypassReason ? { decision: "deny", reason: bypassReason } : null;
       const base = await next(event);
       const validBase =

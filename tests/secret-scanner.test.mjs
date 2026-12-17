@@ -543,6 +543,26 @@ test("item 1 regression: initial push with no remote base scans the full history
   });
 });
 
+test("item 6 regression: hook-bypass detector sees quoted and combined -n/--no-verify forms", async () => {
+  const reg = await import(new URL("../plugins/secret-scanner/hooks/register.js", import.meta.url).href);
+  assert.ok(reg.detectGitHookBypass('git commit "--no-verify" -m x'), "quoted --no-verify must be detected");
+  assert.ok(reg.detectGitHookBypass("git commit -nm x"), "combined -nm must be detected");
+  assert.ok(reg.detectGitHookBypass("git commit -am x -n"), "trailing -n must be detected");
+});
+
+test("item 6 regression: tool.check denies fail-closed when args and input conflict", async () => {
+  const reg = await import(new URL("../plugins/secret-scanner/hooks/register.js", import.meta.url).href);
+  const handlers = [];
+  reg.register((name, _filter, fn) => handlers.push({ name, fn }));
+  const check = handlers.find((h) => h.name === "tool.check").fn;
+  const out = await check(
+    {},
+    { tool: "Bash", args: { command: "git status" }, input: { command: "git commit --no-verify -m x" } },
+    async () => ({ decision: "allow" }),
+  );
+  assert.equal(out.decision, "deny", `conflicting args/input must fail closed; got ${JSON.stringify(out)}`);
+});
+
 test("item 5 regression: a scan that inspects 0 files fails closed instead of CLEAN", () => {
   withTempDir((dir) => {
     const stdinRes = runLauncher(["scan", "--from-stdin"], { cwd: dir, input: "" });
