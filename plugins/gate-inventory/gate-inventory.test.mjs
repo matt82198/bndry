@@ -6,11 +6,11 @@ import path from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { checkGateInventory } from "./bin/gate-inventory.mjs";
+import { checkGateInventory } from "./cli/gate-inventory.mjs";
 import { CAPABILITIES, GATE_INVENTORY_HINT, register } from "./hooks/register.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const CLI_PATH = path.join(__dirname, "bin", "gate-inventory.mjs");
+const CLI_PATH = path.join(__dirname, "cli", "gate-inventory.mjs");
 
 function makeTempRepo(files = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bndry-gate-inv-"));
@@ -310,6 +310,17 @@ describe("@bndry.dev/gate-inventory", () => {
       fs.rmSync(dirMissing, { recursive: true, force: true });
     }
 
+    const dirMalformed = makeTempRepo({
+      ".bndry-gate-inventory.json": "{ not valid json",
+    });
+    try {
+      const res = runCliProc(["--root", dirMalformed], dirMalformed);
+      assert.equal(res.status, 2);
+      assert.match(res.stderr, /FATAL:.*Invalid JSON/i);
+    } finally {
+      fs.rmSync(dirMalformed, { recursive: true, force: true });
+    }
+
     const dirEmptyGlobs = makeTempRepo({
       ".bndry-gate-inventory.json": JSON.stringify({ gateGlobs: [] }),
     });
@@ -366,13 +377,103 @@ describe("@bndry.dev/gate-inventory", () => {
       path.join(__dirname, ".claude-plugin", "plugin.json"),
       path.join(__dirname, "hooks", "hooks.json"),
       path.join(__dirname, "hooks", "register.js"),
-      path.join(__dirname, "bin", "gate-inventory.mjs"),
+      path.join(__dirname, "cli", "gate-inventory.mjs"),
     ];
     for (const file of filesToCheck) {
       const text = fs.readFileSync(file, "utf8");
       for (const re of forbidden) {
         assert.equal(re.test(text), false, `Forbidden pattern ${re} matched in ${path.basename(file)}`);
       }
+    }
+  });
+
+  it("resolves linked worktree hooks via <gitdir>/commondir", () => {
+    const base = makeTempRepo({
+      "main-repo/.git/hooks/pre-commit": "#!/bin/sh\nsh gates/wt-gate.sh\n",
+      "main-repo/.git/worktrees/wt1/commondir": "../..\n",
+      "wt1/.bndry-gate-inventory.json": JSON.stringify({ gateGlobs: ["gates/*.sh"] }),
+      "wt1/gates/wt-gate.sh": "#!/bin/sh\nexit 0\n",
+    });
+    try {
+      const wtGitDir = path.join(base, "main-repo", ".git", "worktrees", "wt1");
+      fs.writeFileSync(path.join(base, "wt1", ".git"), `gitdir: ${wtGitDir}\n`, "utf8");
+      const report = checkGateInventory({ root: path.join(base, "wt1") });
+      assert.equal(report.ok, true);
+      assert.deepEqual(report.liveGates, ["gates/wt-gate.sh"]);
+    } finally {
+      fs.rmSync(base, { recursive: true, force: true });
+    }
+  });
+
+  it("does not falsely mark a gate LIVE when a different file shares the same basename or path tail", () => {
+    const dir = makeTempRepo({
+      ".bndry-gate-inventory.json": JSON.stringify({ gateGlobs: ["gates/*.mjs", "scripts/*.sh"] }),
+      "gates/check.mjs": "console.log('orphan');\n",
+      "tools/check.mjs": "console.log('other tool');\n",
+      "scripts/gate.sh": "#!/bin/sh\nexit 0\n",
+      "other/scripts/gate.sh": "#!/bin/sh\nexit 0\n",
+      ".github/workflows/ci.yml": [
+        "name: CI",
+        "jobs:",
+        "  check:",
+        "    steps:",
+        "      - run: node tools/check.mjs",
+        "      - run: sh other/scripts/gate.sh",
+      ].join("\n"),
+    });
+    try {
+      const report = checkGateInventory({ root: dir });
+      assert.equal(report.ok, false);
+      assert.deepEqual(report.liveGates, []);
+      assert.deepEqual(report.deadGates.sort(), ["gates/check.mjs", "scripts/gate.sh"]);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("strips PowerShell <# ... #> block comments and handles backslash-ending double-quoted strings", () => {
+    const dir = makeTempRepo({
+      ".bndry-gate-inventory.json": JSON.stringify({ gateGlobs: ["gates/*.ps1"] }),
+      "gates/live.ps1": [
+        "<#",
+        "  ./dead-block.ps1",
+        "#>",
+        '$toolsDir = "C:\\tools\\"',
+        "# ./dead-after-bs.ps1",
+        "Write-Output 'ok'",
+      ].join("\n"),
+      "gates/dead-block.ps1": "Write-Output 'dead'\n",
+      "gates/dead-after-bs.ps1": "Write-Output 'dead'\n",
+      "package.json": JSON.stringify({ scripts: { check: "pwsh gates/live.ps1" } }),
+    });
+    try {
+      const report = checkGateInventory({ root: dir });
+      assert.equal(report.ok, false);
+      assert.deepEqual(report.liveGates, ["gates/live.ps1"]);
+      assert.deepEqual(report.deadGates.sort(), ["gates/dead-after-bs.ps1", "gates/dead-block.ps1"]);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("expands leading '~/' in git core.hooksPath via git config --path", () => {
+    const base = makeTempRepo({
+      "fakehome/.myhooks/pre-commit": "#!/bin/sh\nsh gates/tilde-gate.sh\n",
+      "repo/.bndry-gate-inventory.json": JSON.stringify({ gateGlobs: ["gates/*.sh"] }),
+      "repo/gates/tilde-gate.sh": "#!/bin/sh\nexit 0\n",
+      "empty.gitconfig": "",
+    });
+    try {
+      const fakeHome = path.join(base, "fakehome");
+      const repoDir = path.join(base, "repo");
+      const env = { ...cleanGitEnv(path.join(base, "empty.gitconfig")), HOME: fakeHome, USERPROFILE: fakeHome };
+      execFileSync("git", ["init"], { cwd: repoDir, env, stdio: "ignore" });
+      execFileSync("git", ["config", "core.hooksPath", "~/.myhooks"], { cwd: repoDir, env, stdio: "ignore" });
+      const res = spawnSync(process.execPath, [CLI_PATH, "--root", repoDir], { cwd: repoDir, env, encoding: "utf8" });
+      assert.equal(res.status, 0, res.stderr + res.stdout);
+      assert.match(res.stdout, /LIVE\s+gates\/tilde-gate\.sh/);
+    } finally {
+      fs.rmSync(base, { recursive: true, force: true });
     }
   });
 });

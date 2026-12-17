@@ -289,6 +289,65 @@ export function stripPythonComments(text) {
   return out;
 }
 
+export function stripPowerShellComments(text) {
+  let out = "";
+  let inSingle = false;
+  let inDouble = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    const next = text[i + 1];
+    if (inSingle) {
+      out += ch;
+      if (ch === "'" && next === "'") {
+        out += text[++i];
+      } else if (ch === "'") {
+        inSingle = false;
+      }
+      continue;
+    }
+    if (inDouble) {
+      out += ch;
+      if (ch === "`" && i + 1 < text.length) {
+        out += text[++i];
+      } else if (ch === '"') {
+        inDouble = false;
+      }
+      continue;
+    }
+    if (ch === "<" && next === "#") {
+      i += 2;
+      while (i < text.length && !(text[i] === "#" && text[i + 1] === ">")) {
+        if (text[i] === "\n") out += "\n";
+        i += 1;
+      }
+      i += 1;
+      out += " ";
+      continue;
+    }
+    if (ch === "'") {
+      inSingle = true;
+      out += ch;
+      continue;
+    }
+    if (ch === '"') {
+      inDouble = true;
+      out += ch;
+      continue;
+    }
+    if (ch === "`" && i + 1 < text.length) {
+      out += ch + text[++i];
+      continue;
+    }
+    if (ch === "#") {
+      while (i < text.length && text[i] !== "\n") i += 1;
+      if (i < text.length) out += "\n";
+      continue;
+    }
+    out += ch;
+  }
+  return out;
+}
+
 function stripCommentsForFile(filePath, text) {
   const ext = path.extname(filePath).toLowerCase();
   if (ext === ".js" || ext === ".mjs" || ext === ".cjs" || ext === ".ts" || ext === ".mts" || ext === ".cts") {
@@ -297,7 +356,10 @@ function stripCommentsForFile(filePath, text) {
   if (ext === ".py") {
     return stripPythonComments(text);
   }
-  if (ext === ".sh" || ext === ".bash" || ext === ".zsh" || ext === ".ps1" || ext === ".yml" || ext === ".yaml") {
+  if (ext === ".ps1" || ext === ".psm1" || ext === ".psd1") {
+    return stripPowerShellComments(text);
+  }
+  if (ext === ".sh" || ext === ".bash" || ext === ".zsh" || ext === ".yml" || ext === ".yaml") {
     return stripShellComments(text);
   }
   const firstLine = text.split(/\r?\n/, 1)[0] || "";
@@ -306,6 +368,9 @@ function stripCommentsForFile(filePath, text) {
   }
   if (/^#!.*\bpython/i.test(firstLine)) {
     return stripPythonComments(text);
+  }
+  if (/^#!.*\b(pwsh|powershell)\b/i.test(firstLine)) {
+    return stripPowerShellComments(text);
   }
   return stripJsComments(stripShellComments(text));
 }
@@ -381,7 +446,7 @@ function cleanGitEnv() {
 
 function resolveGitHooksDir(root) {
   try {
-    const out = execFileSync("git", ["config", "--get", "core.hooksPath"], {
+    const out = execFileSync("git", ["config", "--path", "--get", "core.hooksPath"], {
       cwd: root,
       env: cleanGitEnv(),
       encoding: "utf8",
@@ -405,6 +470,18 @@ function resolveGitHooksDir(root) {
       const m = content.match(/^gitdir:\s*(.+)$/m);
       if (m) {
         const gitDir = path.resolve(root, m[1].trim());
+        const commonDirFile = path.join(gitDir, "commondir");
+        if (fs.existsSync(commonDirFile)) {
+          try {
+            const commonRel = fs.readFileSync(commonDirFile, "utf8").trim();
+            if (commonRel) {
+              const commonDir = path.resolve(gitDir, commonRel);
+              return { dir: path.join(commonDir, "hooks"), label: ".git/hooks" };
+            }
+          } catch {
+            // Fall through to gitDir/hooks if commondir is unreadable.
+          }
+        }
         return { dir: path.join(gitDir, "hooks"), label: ".git/hooks" };
       }
     }
@@ -663,35 +740,45 @@ function collectRootInvokers(root, allFiles) {
   return { textInvokers, directModuleInvokers };
 }
 
-function findReferencedGates(text, sourceRelPath, gates, uniqueBases) {
+function findReferencedGates(text, sourceRelPath, gateSet, { isRootInvoker = false, rootPosix = "" } = {}) {
   const matched = new Set();
   const normalizedText = text.replace(/\\/g, "/");
+  const rootPrefix = rootPosix ? (rootPosix.endsWith("/") ? rootPosix : `${rootPosix}/`) : "";
+  const rootPrefixLow = process.platform === "win32" ? rootPrefix.toLowerCase() : rootPrefix;
+  const sourceDir = sourceRelPath ? path.posix.dirname(sourceRelPath) : ".";
 
-  // Resolve explicit relative path tokens (e.g. ./helper.mjs, ../gates/check.py) against sourceRelPath.
-  if (sourceRelPath) {
-    const sourceDir = path.posix.dirname(sourceRelPath);
-    const relTokenRe = /(?:^|[\s"'`(\[=:,;|&])(\.\.?\/[A-Za-z0-9._/@-]+)(?=$|[\s"'`)\],;:&|><])/g;
-    let m;
-    while ((m = relTokenRe.exec(normalizedText)) !== null) {
-      const joined = sourceDir === "." ? m[1] : path.posix.join(sourceDir, m[1]);
-      const resolved = normalizeRelPath(path.posix.normalize(joined));
-      if (resolved && resolved !== sourceRelPath) {
-        for (const g of gates) {
-          if (g.relPath === resolved) matched.add(g.relPath);
-        }
+  // Extract tokens bounded strictly by non-path delimiters (never '/').
+  const tokenRe = /(?:^|[\s"'`(\[=:,;|&])([^\s"'`()[\]=:,;|&<>]+)(?=$|[\s"'`)\],;:&|><])/g;
+  let m;
+  while ((m = tokenRe.exec(normalizedText)) !== null) {
+    let tok = m[1];
+    // Strip known repo-root variable prefixes (e.g. ${CLAUDE_PLUGIN_ROOT}/..., $GITHUB_WORKSPACE/...)
+    tok = tok.replace(
+      /^(?:\$\{(?:CLAUDE_PLUGIN_ROOT|GITHUB_WORKSPACE|REPO_ROOT|ROOT)\}|\$(?:CLAUDE_PLUGIN_ROOT|GITHUB_WORKSPACE|REPO_ROOT|ROOT))\//,
+      ""
+    );
+    // Strip exact absolute repo root prefix if present
+    if (rootPrefix) {
+      const cmp = process.platform === "win32" ? tok.toLowerCase() : tok;
+      if (cmp.startsWith(rootPrefixLow)) {
+        tok = tok.slice(rootPrefix.length);
       }
     }
-  }
 
-  for (const g of gates) {
-    if (g.relPath === sourceRelPath) continue;
-    if (matched.has(g.relPath)) continue;
-    if (g.relPathRe.test(normalizedText)) {
-      matched.add(g.relPath);
-      continue;
+    let resolved = null;
+    if (tok.startsWith("./") || tok.startsWith("../")) {
+      if (isRootInvoker) {
+        resolved = normalizeRelPath(path.posix.normalize(tok));
+      } else if (sourceRelPath) {
+        const joined = sourceDir === "." ? tok : path.posix.join(sourceDir, tok);
+        resolved = normalizeRelPath(path.posix.normalize(joined));
+      }
+    } else {
+      resolved = normalizeRelPath(path.posix.normalize(tok));
     }
-    if (uniqueBases.has(g.base) && g.baseRe.test(normalizedText)) {
-      matched.add(g.relPath);
+
+    if (resolved && resolved !== sourceRelPath && gateSet.has(resolved)) {
+      matched.add(resolved);
     }
   }
 
@@ -720,19 +807,8 @@ export function checkGateInventory({ root = process.cwd(), configPath, allowlist
     throw new ConfigError(`No gate files matched gateGlobs: ${JSON.stringify(config.gateGlobs)}`);
   }
 
-  const baseCounts = new Map();
-  const gates = gateRelPaths.map((relPath) => {
-    const base = path.posix.basename(relPath);
-    baseCounts.set(base, (baseCounts.get(base) || 0) + 1);
-    return {
-      relPath,
-      base,
-      relPathRe: new RegExp(`(?:^|[\\s"'\`(\\[=:,;|&/\\\\]|\\.\\/)${escapeRe(relPath)}(?:$|[\\s"'\`)\\],;:&|><])`),
-      baseRe: new RegExp(`(?:^|[\\s"'\`(\\[=:,;|&/\\\\])${escapeRe(base)}(?:$|[\\s"'\`)\\],;:&|><])`),
-    };
-  });
-  const uniqueBases = new Set([...baseCounts.entries()].filter(([, c]) => c === 1).map(([b]) => b));
   const gateSet = new Set(gateRelPaths);
+  const rootPosix = rootReal.replace(/\\/g, "/");
 
   const { textInvokers, directModuleInvokers } = collectRootInvokers(absRoot, allFiles);
 
@@ -751,7 +827,7 @@ export function checkGateInventory({ root = process.cwd(), configPath, allowlist
   }
 
   for (const inv of textInvokers) {
-    const refs = findReferencedGates(inv.text, inv.sourceRelPath, gates, uniqueBases);
+    const refs = findReferencedGates(inv.text, inv.sourceRelPath, gateSet, { isRootInvoker: true, rootPosix });
     for (const target of refs) {
       invokersByGate.get(target).push(inv.label);
       if (!liveSet.has(target)) {
@@ -773,7 +849,7 @@ export function checkGateInventory({ root = process.cwd(), configPath, allowlist
       continue;
     }
     const stripped = stripCommentsForFile(absCurrent, content);
-    const refs = findReferencedGates(stripped, current, gates, uniqueBases);
+    const refs = findReferencedGates(stripped, current, gateSet, { isRootInvoker: false, rootPosix });
     for (const target of refs) {
       if (!invokersByGate.get(target).includes(`transitive:${current}`)) {
         invokersByGate.get(target).push(`transitive:${current}`);

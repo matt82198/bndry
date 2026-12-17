@@ -5,11 +5,11 @@
   "license": "MIT",
   "type": "module",
   "exports": {
-    ".": "./bin/gate-inventory.mjs",
+    ".": "./cli/gate-inventory.mjs",
     "./hooks/register.js": "./hooks/register.js"
   },
   "bin": {
-    "bndry-gate-inventory": "./bin/gate-inventory.mjs"
+    "bndry-gate-inventory": "./cli/gate-inventory.mjs"
   },
   "author": "Matt Culliton",
   "homepage": "https://bndry.dev/registry",
@@ -35,7 +35,7 @@
     ".claude-plugin/plugin.json",
     "hooks/hooks.json",
     "hooks/register.js",
-    "bin/gate-inventory.mjs"
+    "cli/gate-inventory.mjs"
   ],
   "publishConfig": {
     "access": "public",
