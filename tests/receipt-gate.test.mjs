@@ -552,3 +552,28 @@ test("emit resolves .cmd/.bat shims on Windows (e.g. npm) without shell=True and
     }
   });
 });
+
+test("verify-receipt workflow template installs pinned @bndry.dev/receipt-gate outside PR checkout and never runs npx from workspace", () => {
+  const workflowPath = join(PLUGIN_DIR, "templates", "verify-receipt.yml");
+  const yml = readFileSync(workflowPath, "utf8");
+
+  assert.doesNotMatch(
+    yml,
+    /\bnpx\s+--no-install\b/,
+    "verify-receipt.yml must not run npx --no-install from the untrusted PR checkout",
+  );
+  assert.doesNotMatch(
+    yml,
+    /\bnpx\s+receipt-gate\b/,
+    "verify-receipt.yml must not run bare npx receipt-gate from the untrusted PR checkout",
+  );
+  assert.match(
+    yml,
+    /npm\s+--prefix\s+"\$\{RUNNER_TEMP\}\/receipt-gate"\s+install\s+(?:[^\r\n]*\s)?--ignore-scripts\s+@bndry\.dev\/receipt-gate@0\.1\.0\b/,
+    "verify-receipt.yml must install pinned @bndry.dev/receipt-gate@0.1.0 into ${RUNNER_TEMP}/receipt-gate with --ignore-scripts",
+  );
+  assert.ok(
+    yml.includes('"${RUNNER_TEMP}/receipt-gate/node_modules/.bin/receipt-gate" verify'),
+    'verify-receipt.yml must invoke "${RUNNER_TEMP}/receipt-gate/node_modules/.bin/receipt-gate" verify',
+  );
+});

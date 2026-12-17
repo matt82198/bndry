@@ -52,6 +52,11 @@ jobs:
           BASE_REF="${{ github.base_ref || 'main' }}"
           git fetch --no-tags origin "${BASE_REF}:refs/remotes/origin/${BASE_REF}"
 
+      - name: Install @bndry.dev/receipt-gate outside pull request checkout
+        run: |
+          set -euo pipefail
+          npm --prefix "${RUNNER_TEMP}/receipt-gate" install --no-save --ignore-scripts @bndry.dev/receipt-gate@0.1.0
+
       - name: Verify signed receipt offline against base-branch keyring
         env:
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
@@ -61,7 +66,7 @@ jobs:
         run: |
           set -euo pipefail
           # Keyring is read strictly from git objects at origin/${BASE_REF}, never HEAD.
-          npx --no-install receipt-gate verify \
+          "${RUNNER_TEMP}/receipt-gate/node_modules/.bin/receipt-gate" verify \
             --receipt "${RECEIPT_FILE}" \
             --repo . \
             --head "${HEAD_SHA}" \
