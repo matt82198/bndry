@@ -127,17 +127,18 @@ export class LeaseStoreError extends Error {
 
 function validateTtl(ttlSeconds) {
   const n = Number(ttlSeconds);
-  if (!Number.isFinite(n) || n <= 0) {
-    throw new RangeError(`ttlSeconds must be a positive finite number, got ${JSON.stringify(ttlSeconds)}`);
+  if (!Number.isFinite(n) || n <= 0 || Math.round(n * 1000) < 1) {
+    throw new RangeError(`ttlSeconds must be a positive finite number (>= 0.001s), got ${JSON.stringify(ttlSeconds)}`);
   }
   return n;
 }
 
 function computeExpiresAtMs(nowMs, validTtl) {
-  const expiresAtMs = nowMs + Math.round(validTtl * 1000);
-  if (!Number.isFinite(expiresAtMs) || Math.abs(expiresAtMs) > MAX_DATE_MS) {
+  const deltaMs = Math.round(validTtl * 1000);
+  const expiresAtMs = nowMs + deltaMs;
+  if (!Number.isFinite(expiresAtMs) || expiresAtMs <= nowMs || Math.abs(expiresAtMs) > MAX_DATE_MS) {
     throw new RangeError(
-      `ttlSeconds ${validTtl} produces out-of-range expiry timestamp (${expiresAtMs})`,
+      `ttlSeconds ${validTtl} produces invalid or out-of-range expiry timestamp (${expiresAtMs})`,
     );
   }
   formatIso(expiresAtMs);

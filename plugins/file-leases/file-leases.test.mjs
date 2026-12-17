@@ -779,3 +779,18 @@ test('F5: evaluatePreToolUse and pre-tool-use.mjs deny JSON array payloads fail-
   const out = JSON.parse(proc.stdout);
   assert.equal(out.hookSpecificOutput.permissionDecision, 'deny');
 });
+
+test('F6: sub-millisecond positive TTLs that round to 0ms are rejected with RangeError', () => {
+  withTempDir((dir) => {
+    const now = 1_700_000_000_000;
+    const store = new FsClaimStore(dir, { clock: () => now });
+    assert.throws(() => store.claim(['src/a.ts'], 'sess-1', 0.0001), RangeError);
+    assert.deepEqual(store.list({ includeExpired: true }), []);
+
+    const cliRes = captureCli(
+      ['claim', 'src/a.ts', '--owner', 'sess-1', '--ttl', '0.0001', '--store', dir, '--json'],
+      { clock: () => now },
+    );
+    assert.equal(cliRes.code, 2);
+  });
+});
