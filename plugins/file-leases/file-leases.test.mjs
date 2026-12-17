@@ -1,0 +1,548 @@
+import assert from 'node:assert/strict';
+import { spawn, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+
+import { runCli } from './cli/bndry-lease.mjs';
+import * as plugin from './hooks/register.js';
+import { evaluatePreToolUse } from './lib/hook.mjs';
+import {
+  ClaimConflict,
+  FsClaimStore,
+  LeaseExpiredError,
+  LeaseNotFoundError,
+  LeaseOwnershipError,
+  LeaseStoreError,
+} from './lib/lease-store.mjs';
+import { canonicalClaimPath, leaseKeyForPath } from './lib/paths.mjs';
+
+const PLUGIN_DIR = path.dirname(fileURLToPath(import.meta.url));
+const CLI_PATH = path.join(PLUGIN_DIR, 'cli', 'bndry-lease.mjs');
+const HOOK_PATH = path.join(PLUGIN_DIR, 'hooks', 'pre-tool-use.mjs');
+
+function withTempDir(fn) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bndry-file-leases-'));
+  try {
+    return fn(dir);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
+  }
+}
+
+async function withTempDirAsync(fn) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bndry-file-leases-'));
+  try {
+    return await fn(dir);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
+  }
+}
+
+function spawnCliAsync(args, env = {}) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [CLI_PATH, ...args], {
+      env: { ...process.env, ...env },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (chunk) => { stdout += chunk.toString('utf8'); });
+    child.stderr.on('data', (chunk) => { stderr += chunk.toString('utf8'); });
+    child.on('error', reject);
+    child.on('close', (code) => resolve({ code, stdout, stderr }));
+  });
+}
+
+function captureCli(argv, opts = {}) {
+  let stdout = '';
+  let stderr = '';
+  const code = runCli(argv, {
+    ...opts,
+    stdout: { write: (s) => { stdout += s; } },
+    stderr: { write: (s) => { stderr += s; } },
+  });
+  return { code, stdout, stderr };
+}
+
+/**
+ * Shared ClaimBackend contract assertions. Any broken store that grants every
+ * claim MUST fail this suite.
+ */
+function assertLeaseStoreContract(createStore) {
+  let now = 1_700_000_000_000;
+  const store = createStore(() => now);
+
+  const first = store.claim(['C:\\Repo\\A.ts'], 'owner-a', 60);
+  assert.equal(first.owner, 'owner-a');
+  assert.equal(store.holder(['c:/repo/a.ts']), 'owner-a');
+
+  // Second claim on colliding spelling while live must conflict.
+  let conflictErr = null;
+  try {
+    store.claim(['c:/repo/a.ts'], 'owner-b', 60);
+  } catch (err) {
+    conflictErr = err;
+  }
+  assert.ok(conflictErr instanceof ClaimConflict, 'live lease must reject second claimant with ClaimConflict');
+  assert.equal(conflictErr.holder, 'owner-a');
+  assert.equal(conflictErr.expiresAtMs, first.expiresAtMs);
+
+  // Renew by non-owner must be refused.
+  assert.throws(() => store.renew(first.leaseId, 'owner-b', 60), LeaseOwnershipError);
+
+  // Advance clock past expiry -> steal succeeds.
+  now += 60_000;
+  const stolen = store.claim(['c:/repo/a.ts'], 'owner-b', 60);
+  assert.equal(stolen.owner, 'owner-b');
+  assert.notEqual(stolen.leaseId, first.leaseId);
+  assert.equal(store.holder(['C:\\Repo\\A.ts']), 'owner-b');
+}
+
+test('path canonicalization collapses Windows and POSIX spellings to one key', () => {
+  const win = canonicalClaimPath('C:\\Repo\\A.ts');
+  const posix = canonicalClaimPath('c:/repo/a.ts');
+  const dotdot = canonicalClaimPath('C:\\Repo\\sub\\..\\A.ts');
+  const dupSlash = canonicalClaimPath('c:/repo//a.ts');
+
+  assert.equal(win, 'c:/repo/a.ts');
+  assert.equal(posix, 'c:/repo/a.ts');
+  assert.equal(dotdot, 'c:/repo/a.ts');
+  assert.equal(dupSlash, 'c:/repo/a.ts');
+  assert.equal(leaseKeyForPath(win), leaseKeyForPath(posix));
+
+  // Unicode NFC normalization.
+  const nfd = canonicalClaimPath('src/cafe\u0301.ts');
+  const nfc = canonicalClaimPath('src/caf\u00e9.ts');
+  assert.equal(nfd, nfc);
+
+  // repoRoot strips prefix identically regardless of separator or case.
+  assert.equal(canonicalClaimPath('C:\\Repo\\A.ts', { repoRoot: 'c:/repo' }), 'a.ts');
+  assert.equal(canonicalClaimPath('c:/repo/a.ts', { repoRoot: 'C:\\Repo' }), 'a.ts');
+
+  // Unknown casePolicy fails closed.
+  assert.throws(() => canonicalClaimPath('a.ts', { casePolicy: 'bogus' }), RangeError);
+
+  // Pure-JS SHA-256 matches node:crypto bit-for-bit across ASCII, Windows, and Unicode inputs.
+  for (const sample of ['', 'c:/repo/a.ts', 'src/caf\u00e9.ts', 'a'.repeat(128)]) {
+    const expected = createHash('sha256').update(sample, 'utf8').digest('hex');
+    assert.equal(leaseKeyForPath(sample), expected, `sha256 mismatch for ${JSON.stringify(sample)}`);
+  }
+});
+
+test('C:\\Repo\\A.ts and c:/repo/a.ts collide as one lease', () => {
+  withTempDir((dir) => {
+    const store = new FsClaimStore(dir, { clock: () => 1_700_000_000_000 });
+    const lease = store.claim(['C:\\Repo\\A.ts'], 'sess-1', 120);
+    assert.deepEqual(lease.paths, ['c:/repo/a.ts']);
+
+    assert.throws(
+      () => store.claim(['c:/repo/a.ts'], 'sess-2', 120),
+      (err) => err instanceof ClaimConflict && err.holder === 'sess-1' && err.expiresAt === lease.expiresAt,
+    );
+  });
+});
+
+test('8 OS processes racing for one path produce exactly one winner', async () => {
+  await withTempDirAsync(async (dir) => {
+    const storeDir = path.join(dir, 'store');
+    const racers = 8;
+    const promises = Array.from({ length: racers }, (_, i) =>
+      spawnCliAsync([
+        'claim',
+        i % 2 === 0 ? 'C:\\Repo\\Race.ts' : 'c:/repo/race.ts',
+        '--owner',
+        `worker-${i}`,
+        '--ttl',
+        '60',
+        '--store',
+        storeDir,
+        '--json',
+      ]),
+    );
+
+    const results = await Promise.all(promises);
+    const winners = results.filter((r) => r.code === 0);
+    const conflicts = results.filter((r) => r.code === 1);
+
+    assert.equal(winners.length, 1, `expected exactly 1 winner, got ${winners.length}: ${JSON.stringify(results)}`);
+    assert.equal(conflicts.length, racers - 1, `expected ${racers - 1} conflicts, got ${conflicts.length}`);
+
+    const winnerPayload = JSON.parse(winners[0].stdout);
+    assert.equal(winnerPayload.ok, true);
+    const winnerOwner = winnerPayload.lease.owner;
+    const winnerExpiry = winnerPayload.lease.expiresAt;
+
+    for (const loser of conflicts) {
+      const payload = JSON.parse(loser.stdout);
+      assert.equal(payload.ok, false);
+      assert.equal(payload.error, 'conflict');
+      assert.equal(payload.holder, winnerOwner);
+      assert.equal(payload.expiresAt, winnerExpiry);
+    }
+
+    const store = new FsClaimStore(storeDir);
+    const active = store.list();
+    assert.equal(active.length, 1);
+    assert.equal(active[0].owner, winnerOwner);
+  });
+});
+
+test('8 OS processes racing to steal an expired lease produce exactly one winner', async () => {
+  await withTempDirAsync(async (dir) => {
+    const storeDir = path.join(dir, 'store');
+    // Seed an already-expired lease using an injected past clock.
+    const pastClock = () => Date.now() - 120_000;
+    const seeder = new FsClaimStore(storeDir, { clock: pastClock });
+    seeder.claim(['c:/repo/stale.ts'], 'dead-worker', 10);
+
+    const racers = 8;
+    const results = await Promise.all(
+      Array.from({ length: racers }, (_, i) =>
+        spawnCliAsync([
+          'claim',
+          'C:\\Repo\\Stale.ts',
+          '--owner',
+          `stealer-${i}`,
+          '--ttl',
+          '60',
+          '--store',
+          storeDir,
+          '--json',
+        ]),
+      ),
+    );
+
+    const winners = results.filter((r) => r.code === 0);
+    const conflicts = results.filter((r) => r.code === 1);
+    assert.equal(winners.length, 1, `expected 1 stealer winner, got ${winners.length}: ${JSON.stringify(results)}`);
+    assert.equal(conflicts.length, racers - 1);
+
+    const winnerOwner = JSON.parse(winners[0].stdout).lease.owner;
+    assert.match(winnerOwner, /^stealer-\d+$/);
+    for (const loser of conflicts) {
+      const payload = JSON.parse(loser.stdout);
+      assert.equal(payload.holder, winnerOwner);
+      assert.ok(payload.expiresAt);
+    }
+  });
+});
+
+test('expiry, steal, renew, and release with injected clock (no sleeping)', () => {
+  withTempDir((dir) => {
+    let now = 1_700_000_000_000;
+    const store = new FsClaimStore(dir, { clock: () => now });
+
+    const lease = store.claim(['src/app.ts'], 'owner-a', 60);
+    assert.equal(lease.expiresAtMs, now + 60_000);
+
+    // 1ms before expiry: still live, steal refused.
+    now += 59_999;
+    assert.throws(() => store.claim(['src/app.ts'], 'owner-b', 60), ClaimConflict);
+
+    // Non-owner renew refused (by leaseId and by path).
+    assert.throws(() => store.renew(lease.leaseId, 'owner-b', 60), LeaseOwnershipError);
+    assert.throws(() => store.renew('src/app.ts', 'owner-b', 60), LeaseOwnershipError);
+
+    // Owner renew extends expiry by 60s from current injected clock.
+    const renewed = store.renew(lease.leaseId, 'owner-a', 60);
+    assert.equal(renewed.expiresAtMs, now + 60_000);
+
+    // Past original expiry (+2s), lease is still live because of renew.
+    now += 2_000;
+    assert.throws(() => store.claim(['src/app.ts'], 'owner-b', 60), ClaimConflict);
+
+    // Non-owner release refused.
+    assert.throws(() => store.release(lease.leaseId, 'owner-b'), LeaseOwnershipError);
+
+    // Advance past renewed expiry -> renew refused as expired, steal succeeds.
+    now = renewed.expiresAtMs;
+    assert.throws(() => store.renew(lease.leaseId, 'owner-a', 60), LeaseExpiredError);
+
+    const stolen = store.claim(['src/app.ts'], 'owner-b', 30);
+    assert.equal(stolen.owner, 'owner-b');
+    assert.notEqual(stolen.leaseId, lease.leaseId);
+
+    // Owner release frees path immediately.
+    store.release(stolen.leaseId, 'owner-b');
+    assert.equal(store.holder(['src/app.ts']), null);
+    assert.throws(() => store.release(stolen.leaseId, 'owner-b'), LeaseNotFoundError);
+
+    const reclaimed = store.claim(['src/app.ts'], 'owner-c', 30);
+    assert.equal(reclaimed.owner, 'owner-c');
+  });
+});
+
+test('multi-path claim rolls back partial acquisitions on conflict', () => {
+  withTempDir((dir) => {
+    const store = new FsClaimStore(dir, { clock: () => 1_700_000_000_000 });
+    store.claim(['src/b.ts'], 'owner-a', 60);
+
+    assert.throws(() => store.claim(['src/a.ts', 'src/b.ts'], 'owner-b', 60), ClaimConflict);
+    // src/a.ts must not remain leaked to owner-b.
+    assert.equal(store.holder(['src/a.ts']), null);
+    assert.equal(store.holder(['src/b.ts']), 'owner-a');
+  });
+});
+
+test('CLI claim, renew, release, list with --owner, --ttl, --json and conflict details', () => {
+  withTempDir((dir) => {
+    let now = 1_700_000_000_000;
+    const clock = () => now;
+    const storeDir = path.join(dir, 'store');
+
+    const c1 = captureCli(['claim', 'C:\\Repo\\A.ts', '--owner', 'sess-1', '--ttl', '60', '--store', storeDir, '--json'], { clock });
+    assert.equal(c1.code, 0);
+    const p1 = JSON.parse(c1.stdout);
+    assert.equal(p1.lease.owner, 'sess-1');
+
+    // Text-mode conflict exits non-zero and names holder + expiry.
+    const c2 = captureCli(['claim', 'c:/repo/a.ts', '--owner', 'sess-2', '--ttl', '60', '--store', storeDir], { clock });
+    assert.equal(c2.code, 1);
+    assert.match(c2.stderr, /sess-1/);
+    assert.ok(c2.stderr.includes(p1.lease.expiresAt), `expected expiry ${p1.lease.expiresAt} in: ${c2.stderr}`);
+
+    // Non-owner renew refused via CLI.
+    const badRenew = captureCli(['renew', 'c:/repo/a.ts', '--owner', 'sess-2', '--ttl', '60', '--store', storeDir, '--json'], { clock });
+    assert.equal(badRenew.code, 2);
+    assert.equal(JSON.parse(badRenew.stdout).ok, false);
+
+    // Owner renew succeeds via CLI.
+    now += 30_000;
+    const okRenew = captureCli(['renew', p1.lease.leaseId, '--owner', 'sess-1', '--ttl', '60', '--store', storeDir, '--json'], { clock });
+    assert.equal(okRenew.code, 0);
+
+    // List shows active lease.
+    const listed = captureCli(['list', '--store', storeDir, '--json'], { clock });
+    assert.equal(listed.code, 0);
+    const listPayload = JSON.parse(listed.stdout);
+    assert.equal(listPayload.leases.length, 1);
+    assert.equal(listPayload.leases[0].owner, 'sess-1');
+
+    // Release frees lease.
+    const rel = captureCli(['release', 'c:/repo/a.ts', '--owner', 'sess-1', '--store', storeDir, '--json'], { clock });
+    assert.equal(rel.code, 0);
+    const listedAfter = captureCli(['list', '--store', storeDir, '--json'], { clock });
+    assert.equal(JSON.parse(listedAfter.stdout).leases.length, 0);
+  });
+});
+
+test('Claude Code PreToolUse hook denies cross-session Edit/Write, allows owner/Read/expired, and fails closed on unreadable store', () => {
+  withTempDir((dir) => {
+    let now = 1_700_000_000_000;
+    const storeDir = path.join(dir, 'store');
+    const store = new FsClaimStore(storeDir, { clock: () => now });
+    const lease = store.claim(['C:\\Repo\\A.ts'], 'sess-owner', 60);
+
+    // Cross-session Edit denied with holder, expiry, and claim command.
+    const editDenied = evaluatePreToolUse(
+      { session_id: 'sess-other', tool_name: 'Edit', tool_input: { file_path: 'c:/repo/a.ts' }, cwd: 'C:\\Repo' },
+      { storeDir, clock: () => now },
+    );
+    assert.equal(editDenied.decision, 'deny');
+    assert.match(editDenied.reason, /sess-owner/);
+    assert.ok(editDenied.reason.includes(lease.expiresAt));
+    assert.match(editDenied.reason, /bndry-lease claim/);
+
+    // Cross-session Write also denied.
+    const writeDenied = evaluatePreToolUse(
+      { session_id: 'sess-other', tool_name: 'Write', tool_input: { file_path: 'c:/repo/a.ts' }, cwd: 'C:\\Repo' },
+      { storeDir, clock: () => now },
+    );
+    assert.equal(writeDenied.decision, 'deny');
+
+    // Owner session Edit allowed.
+    const ownerAllowed = evaluatePreToolUse(
+      { session_id: 'sess-owner', tool_name: 'Edit', tool_input: { file_path: 'c:/repo/a.ts' }, cwd: 'C:\\Repo' },
+      { storeDir, clock: () => now },
+    );
+    assert.equal(ownerAllowed.decision, 'allow');
+
+    // Read by another session is allowed.
+    const readAllowed = evaluatePreToolUse(
+      { session_id: 'sess-other', tool_name: 'Read', tool_input: { file_path: 'c:/repo/a.ts' }, cwd: 'C:\\Repo' },
+      { storeDir, clock: () => now },
+    );
+    assert.equal(readAllowed.decision, 'allow');
+
+    // Expired lease allows Edit by another session.
+    now += 60_000;
+    const expiredAllowed = evaluatePreToolUse(
+      { session_id: 'sess-other', tool_name: 'Edit', tool_input: { file_path: 'c:/repo/a.ts' }, cwd: 'C:\\Repo' },
+      { storeDir, clock: () => now },
+    );
+    assert.equal(expiredAllowed.decision, 'allow');
+
+    // Unreadable store (regular file instead of directory) denies fail-closed.
+    const fileAsStore = path.join(dir, 'not-a-dir');
+    fs.writeFileSync(fileAsStore, 'not a directory\n', 'utf8');
+    const unreadable = evaluatePreToolUse(
+      { session_id: 'sess-other', tool_name: 'Edit', tool_input: { file_path: 'c:/repo/a.ts' }, cwd: 'C:\\Repo' },
+      { storeDir: fileAsStore, clock: () => now },
+    );
+    assert.equal(unreadable.decision, 'deny');
+    assert.match(unreadable.reason, /unreadable|fail-closed/i);
+
+    // Corrupt lease file denies fail-closed.
+    const corruptStore = path.join(dir, 'corrupt-store');
+    fs.mkdirSync(path.join(corruptStore, 'leases'), { recursive: true });
+    fs.writeFileSync(
+      path.join(corruptStore, 'leases', `${leaseKeyForPath('c:/repo/a.ts')}.lease.json`),
+      '{truncated-json',
+      'utf8',
+    );
+    const corruptVerdict = evaluatePreToolUse(
+      { session_id: 'sess-other', tool_name: 'Edit', tool_input: { file_path: 'c:/repo/a.ts' }, cwd: 'C:\\Repo' },
+      { storeDir: corruptStore, clock: () => now },
+    );
+    assert.equal(corruptVerdict.decision, 'deny');
+    assert.match(corruptVerdict.reason, /unreadable|corrupt|fail-closed/i);
+
+    // End-to-end subprocess check of hooks/pre-tool-use.mjs.
+    const liveStore = path.join(dir, 'live-hook-store');
+    new FsClaimStore(liveStore).claim(['C:\\Repo\\Live.ts'], 'sess-live', 300);
+    const procDeny = spawnSync(process.execPath, [HOOK_PATH], {
+      input: JSON.stringify({
+        session_id: 'sess-intruder',
+        tool_name: 'Edit',
+        tool_input: { file_path: 'c:/repo/live.ts' },
+        cwd: 'C:\\Repo',
+      }),
+      env: { ...process.env, BNDRY_LEASE_DIR: liveStore },
+      encoding: 'utf8',
+    });
+    assert.equal(procDeny.status, 0);
+    const out = JSON.parse(procDeny.stdout);
+    assert.equal(out.hookSpecificOutput.hookEventName, 'PreToolUse');
+    assert.equal(out.hookSpecificOutput.permissionDecision, 'deny');
+    assert.match(out.hookSpecificOutput.permissionDecisionReason, /sess-live/);
+    assert.match(out.hookSpecificOutput.permissionDecisionReason, /bndry-lease claim/);
+
+    // Malformed stdin JSON to pre-tool-use.mjs fails closed.
+    const procBadJson = spawnSync(process.execPath, [HOOK_PATH], {
+      input: '{not-valid-json',
+      env: { ...process.env, BNDRY_LEASE_DIR: liveStore },
+      encoding: 'utf8',
+    });
+    assert.equal(procBadJson.status, 0);
+    const badOut = JSON.parse(procBadJson.stdout);
+    assert.equal(badOut.hookSpecificOutput.permissionDecision, 'deny');
+  });
+});
+
+test('plugin register.js exposes frozen CAPABILITIES and wires tool.describe + fail-closed tool.check', async () => {
+  await withTempDirAsync(async (dir) => {
+    assert.ok(Object.isFrozen(plugin.CAPABILITIES) && plugin.CAPABILITIES.length > 0);
+    const events = [];
+    const storeDir = path.join(dir, 'store');
+    const lease = new FsClaimStore(storeDir).claim(['c:/repo/locked.ts'], 'sess-1', 300);
+
+    const mockApi = {
+      session: { cwd: async () => ({ value: 'C:\\Repo' }) },
+      fs: {
+        stat: async (p) => {
+          try {
+            const st = fs.statSync(p);
+            return { value: { kind: st.isDirectory() ? 'dir' : 'file' } };
+          } catch (err) {
+            if (err && err.code === 'ENOENT') return { value: undefined };
+            return { deny: err.message };
+          }
+        },
+        read: async (p) => {
+          try {
+            return { value: fs.readFileSync(p, 'utf8') };
+          } catch (err) {
+            if (err && err.code === 'ENOENT') return { value: undefined };
+            return { deny: err.message };
+          }
+        },
+      },
+    };
+
+    plugin.register((event, ...rest) => events.push({ event, handler: rest.at(-1) }), { storeDir });
+    assert.ok(events.some((e) => e.event === 'tool.describe'));
+    assert.ok(events.some((e) => e.event === 'tool.check'));
+
+    const checkHandler = events.find((e) => e.event === 'tool.check').handler;
+
+    // Cross-session Edit denied with holder, expiry, and claim command.
+    const denied = await checkHandler(
+      mockApi,
+      { tool: 'Edit', args: { file_path: 'C:\\Repo\\Locked.ts' }, session_id: 'sess-2', cwd: 'C:\\Repo' },
+      async () => ({ decision: 'allow' }),
+    );
+    assert.equal(denied.decision, 'deny');
+    assert.match(denied.reason, /sess-1/);
+    assert.ok(denied.reason.includes(lease.expiresAt));
+    assert.match(denied.reason, /bndry-lease claim/);
+
+    // Owner session Edit allowed.
+    const allowed = await checkHandler(
+      mockApi,
+      { tool: 'Edit', args: { file_path: 'C:\\Repo\\Locked.ts' }, session_id: 'sess-1', cwd: 'C:\\Repo' },
+      async () => ({ decision: 'allow' }),
+    );
+    assert.equal(allowed.decision, 'allow');
+
+    // Unreadable store (fs.stat denies) fails closed.
+    const unreadable = await checkHandler(
+      { ...mockApi, fs: { ...mockApi.fs, stat: async () => ({ deny: 'EACCES' }) } },
+      { tool: 'Edit', args: { file_path: 'C:\\Repo\\Locked.ts' }, session_id: 'sess-1', cwd: 'C:\\Repo' },
+      async () => ({ decision: 'allow' }),
+    );
+    assert.equal(unreadable.decision, 'deny');
+    assert.match(unreadable.reason, /unreadable|fail-closed/i);
+  });
+});
+
+test('contract suite passes on FsClaimStore and FAILS on a rubber-stamp store that grants every claim', () => {
+  withTempDir((dir) => {
+    // Real store passes.
+    assertLeaseStoreContract((clock) => new FsClaimStore(path.join(dir, 'real'), { clock }));
+
+    // Broken store that grants every claim MUST fail the contract suite.
+    class AlwaysGrantStore {
+      constructor(clock) {
+        this._clock = clock;
+        this._seq = 0;
+        this._owners = new Map();
+      }
+      claim(paths, owner, ttl) {
+        const now = this._clock();
+        const leaseId = `fake-${++this._seq}`;
+        for (const p of paths) this._owners.set(canonicalClaimPath(p), owner);
+        return { leaseId, owner, paths, expiresAtMs: now + ttl * 1000, expiresAt: new Date(now + ttl * 1000).toISOString() };
+      }
+      renew() {}
+      holder(paths) {
+        return this._owners.get(canonicalClaimPath(paths[0])) ?? null;
+      }
+    }
+
+    assert.throws(
+      () => assertLeaseStoreContract((clock) => new AlwaysGrantStore(clock)),
+      /ClaimConflict|AssertionError/,
+    );
+  });
+});
+
+test('package files contain zero aesop-specific or personal-path references', () => {
+  const forbidden = /\b(aesop|conductor3|ui-inbox|lane-holdings|OUTCOMES-LEDGER)\b/i;
+  const walk = (dir) => {
+    const out = [];
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) out.push(...walk(full));
+      else if (entry.name !== 'file-leases.test.mjs') out.push(full);
+    }
+    return out;
+  };
+  for (const file of walk(PLUGIN_DIR)) {
+    const text = fs.readFileSync(file, 'utf8');
+    assert.doesNotMatch(text, forbidden, `Forbidden repo-specific reference found in ${file}`);
+  }
+});

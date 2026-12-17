@@ -1,0 +1,89 @@
+# `@bndry.dev/file-leases`
+
+Atomic filesystem file-path leases for parallel coding agents. Zero runtime dependencies, Node-only, no network.
+
+Two concurrent sessions claiming the same file race on a single atomic exclusive create (`O_CREAT | O_EXCL`), so at most one session can win. Path identities are canonicalized to a single host-independent form (forward slashes, NFC Unicode, case-folded by default), so `C:\Repo\A.ts` and `c:/repo/a.ts` map to the same lease on Windows and Linux.
+
+## Install
+
+```bash
+npm install --save-dev @bndry.dev/file-leases
+```
+
+Or load the Claude Code plugin directly:
+
+```bash
+claude --plugin-dir ./node_modules/@bndry.dev/file-leases
+```
+
+## CLI (`bndry-lease`)
+
+```bash
+# Claim one or more paths (default TTL: 300s)
+bndry-lease claim src/app.ts --owner session-1 --ttl 300 --json
+
+# Extend a live lease you own (by path or leaseId)
+bndry-lease renew src/app.ts --owner session-1 --ttl 300 --json
+
+# Release a lease you own (by path or leaseId)
+bndry-lease release src/app.ts --owner session-1 --json
+
+# List live leases (pass --all to include expired)
+bndry-lease list --json
+```
+
+Environment variables:
+
+- `BNDRY_LEASE_DIR`: directory for the filesystem lease store (default: `<cwd>/.bndry/leases`).
+- `BNDRY_REPO_ROOT`: optional repository root used to normalize absolute paths to repo-relative keys.
+- `BNDRY_LEASE_OWNER`: default `--owner` value if omitted on the command line.
+
+Exit codes:
+
+- `0`: success
+- `1`: lease conflict (prints the current holder and ISO expiry timestamp)
+- `2`: usage, ownership mismatch, unknown lease, or expired lease on `renew`
+- `3`: fail-closed store error (unreadable directory or corrupt lease record)
+
+## Claude Code `PreToolUse` Hook
+
+`@bndry.dev/file-leases` ships both a Claude Code plugin module (`hooks/register.js`) and a standalone `PreToolUse` command hook (`hooks/pre-tool-use.mjs`).
+
+To wire the standalone `PreToolUse` hook in `.claude/settings.json`:
+
+```json
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Edit|Write",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ./node_modules/@bndry.dev/file-leases/hooks/pre-tool-use.mjs"
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+Behavior:
+
+- `Edit` and `Write` on a path leased by another session are denied with the holder, the ISO expiry timestamp, and the `bndry-lease claim` command.
+- The caller's owner ID is taken from Claude Code's `session_id`.
+- `Edit` and `Write` by the lease owner, or on unleased / expired paths, are allowed.
+- An unreadable or corrupt lease store denies (fail closed).
+
+## Out of scope in v0.1
+
+- **SQLite backend**: intentionally omitted from v0.1. Copying a live SQLite database file without its WAL sidecar previously caused data loss; a SQLite backend belongs in a later version with dedicated WAL-safety tests.
+- **Multi-box coordination, failover, and MCP server**: omitted from v0.1 to keep the initial package small, zero-dependency, and focused on the atomic filesystem claim log.
+
+## Validate and test
+
+```bash
+node --test plugins/file-leases/file-leases.test.mjs
+claude plugin validate plugins/file-leases
+```
