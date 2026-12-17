@@ -780,3 +780,48 @@ test("verify handles malformed receipt envelopes (non-dict receipt/sig, non-list
     }
   });
 });
+
+test("verify-receipt.yml never interpolates ${{ }} expressions inside any run: block", () => {
+  const workflowPath = join(PLUGIN_DIR, "templates", "verify-receipt.yml");
+  const lines = readFileSync(workflowPath, "utf8").split(/\r?\n/);
+
+  const runBlocks = [];
+  for (let i = 0; i < lines.length; i++) {
+    const m = lines[i].match(/^(\s*)(?:-\s+)?run:\s*(.*)$/);
+    if (!m) continue;
+    const indent = m[1].length + (lines[i].slice(m[1].length).startsWith("-") ? 2 : 0);
+    const value = m[2];
+    const blockLines = [{ line: i + 1, text: value }];
+    if (/^[|>][+-]?\d*(?:\s+#.*)?$/.test(value.trim()) || value.trim() === "") {
+      for (let j = i + 1; j < lines.length; j++) {
+        const next = lines[j];
+        if (next.trim() === "") continue;
+        const nextIndent = next.match(/^(\s*)/)[1].length;
+        if (nextIndent <= indent) break;
+        blockLines.push({ line: j + 1, text: next });
+        i = j;
+      }
+    }
+    runBlocks.push(blockLines);
+  }
+
+  assert.ok(runBlocks.length >= 4, `expected at least 4 run: blocks in verify-receipt.yml, found ${runBlocks.length}`);
+  for (const block of runBlocks) {
+    for (const { line, text } of block) {
+      assert.equal(
+        text.includes("${{"),
+        false,
+        `verify-receipt.yml:${line} must not interpolate GitHub Actions expressions (\${{) inside a run: block: ${text.trim()}`,
+      );
+    }
+  }
+
+  const yaml = lines.join("\n");
+  const fetchStepMatch = yaml.match(/- name:\s*Fetch base branch ref[\s\S]*?(?=\n\s*- name:|$)/);
+  assert.ok(fetchStepMatch, "verify-receipt.yml must contain a 'Fetch base branch ref' step");
+  assert.match(
+    fetchStepMatch[0],
+    /env:\s*[\r\n]+[\s\S]*?\n\s+BASE_REF:\s*\$\{\{\s*github\.base_ref\s*\|\|\s*'main'\s*\}\}/,
+    "Fetch base branch ref step must pass BASE_REF: ${{ github.base_ref || 'main' }} via env:",
+  );
+});
