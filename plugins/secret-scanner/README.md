@@ -4,13 +4,14 @@ Fail-closed secret and credential scanner for Claude Code and git hooks. Zero ru
 
 ## Upstream provenance
 
-`vendor/secret_scan.py` is vendored byte-for-byte from `matt82198/aesop`:
+`vendor/secret_scan.py` is based on `matt82198/aesop`:
 
 - **Commit SHA:** `ab5526afb23f94c89d92d0ef740eb76d75c68954` (`origin/main`)
 - **Source path:** `tools/secret_scan.py`
-- **File SHA-256:** `541f65bf4162a5b3f7774ae39e8978ebe6afe51eb540504ebafce88c483589ea`
+- **Upstream SHA-256:** `541f65bf4162a5b3f7774ae39e8978ebe6afe51eb540504ebafce88c483589ea`
+- **Patched SHA-256:** `128ea21b3ca043c27f48f12503e47629a13a4137f358367e47b84e5bd471da19`
 
-No JavaScript port is shipped in `v0.1.0`. A thin Python runner (`bin/scan-runner.py`) imports `vendor/secret_scan.py` untouched, clears its upstream repo-specific redaction exemption at runtime, applies optional consumer repo config, and enforces pre-push zero-file fail-closed checks.
+The local patches read history by blob ID, count allowed findings, preserve filesystem names and limit placeholder checks to credential values. The Python runner (`bin/scan-runner.py`) clears the upstream redaction exemption, applies consumer configuration and enforces file counts.
 
 ## Prerequisites
 
@@ -28,28 +29,29 @@ Restart Claude Code afterwards. Plugin modules load once at process start.
 
 `@bndry.dev/secret-scanner` is built by CI and not published to npm yet. Use the marketplace or run the local launcher directly until it is.
 
-## Three entry points
+### Enable content scanning in each repository
 
-1. **Claude Code `PreToolUse` hook (`hooks/hooks.json` + `hooks/register.js`)**
-   - Intercepts `Bash` and `PowerShell` calls invoking `git commit` or `git push`.
-   - Blocks hook-bypass flags (`--no-verify`, `git commit -n`, `core.hooksPath`, `HUSKY=0`).
-   - Runs `--staged` before `git commit` (and also scans modified tracked files for `git commit -a`/`-am`, or requires splitting `git add ... && git commit` into separate commands) and `--range` before `git push`.
-2. **Git `pre-commit` hook**
-   ```bash
-   bndry-secret-scanner pre-commit
-   ```
-   Scans staged git index blobs (`git show :<path>`), catching edit-after-stage bypasses. Fails closed on `0` staged files (`EMPTY-INDEX`), unreadable blobs, over-cap blobs, or findings.
-3. **Git `pre-push` hook**
-   ```bash
-   bndry-secret-scanner pre-push
-   ```
-   Reads git pre-push ref tuples from stdin, computes `<remote-sha>..<local-sha>` (or merge-base against the remote default branch `origin/HEAD`, `origin/main`, `origin/master` for new branches), and scans every blob introduced by every commit in range (`git cat-file blob`), catching edit-after-commit and add-then-remove bypasses. Fails closed when a range has commits but `0` files scanned, on TTY/malformed stdin, or on any scan error.
-
-To install both git hooks into the current repository (worktree-aware, refuses to overwrite non-bndry hooks without `--force`):
+The marketplace install enables the command guard. **Install both Git hooks in each repository to scan content.** Set `PLUGIN_DIR` to the absolute path of the installed plugin or a local copy of `plugins/secret-scanner`. Keep that directory available after installation.
 
 ```bash
-bndry-secret-scanner install-hooks
+node "$PLUGIN_DIR/bin/bndry-secret-scanner.mjs" install-hooks
 ```
+
+The installer supports worktrees and refuses to overwrite other hooks without `--force`. Run it again if you move the plugin.
+
+## What runs and when
+
+- **Claude Code** loads `hooks/register.js` in process. The Bash and PowerShell guard checks Git arguments, blocks hook overrides and unknown aliases, and requires separate staging and commit commands. It runs no subprocesses. In a Windows Node 24 test, 100 calls to `tool.check` averaged under 0.1 ms per call with a stub downstream decision.
+- **Git pre-commit** scans the staged index blobs. An empty index, unreadable or oversized objects, and findings block the commit. To check the current index manually, run
+  ```bash
+  node "$PLUGIN_DIR/bin/bndry-secret-scanner.mjs" pre-commit
+  ```
+- **Git pre-push** supplies ref tuples on stdin. The hook checks each introduced blob across all commits in each range, including content removed by a later commit. New branches use a remote merge base when available. Malformed tuples, scan errors, and nonempty ranges with zero files scanned block the push. To replay saved tuples, run
+  ```bash
+  node "$PLUGIN_DIR/bin/bndry-secret-scanner.mjs" pre-push < ref-tuples.txt
+  ```
+
+The optional `pretooluse` CLI accepts a JSON event on stdin for a full preflight scan. It emits a denial on failure and no decision on success or unrelated calls. It can take longer than a command hook timeout, so the plugin leaves automatic content scanning to Git, which waits for the hooks to finish.
 
 ## Optional consumer config
 

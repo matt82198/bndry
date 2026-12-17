@@ -6,15 +6,128 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { detectGitHookBypass, register } from "../plugins/secret-scanner/hooks/register.js";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const PLUGIN_DIR = join(ROOT, "plugins", "secret-scanner");
 const LAUNCHER = join(PLUGIN_DIR, "bin", "bndry-secret-scanner.mjs");
 const VENDOR_PY = join(PLUGIN_DIR, "vendor", "secret_scan.py");
 const README_MD = join(PLUGIN_DIR, "README.md");
-const EXPECTED_VENDOR_SHA256 = "541f65bf4162a5b3f7774ae39e8978ebe6afe51eb540504ebafce88c483589ea";
+const EXPECTED_VENDOR_SHA256 = "128ea21b3ca043c27f48f12503e47629a13a4137f358367e47b84e5bd471da19";
 const EXPECTED_AESOP_COMMIT = "ab5526afb23f94c89d92d0ef740eb76d75c68954";
 const ZERO_SHA = "0000000000000000000000000000000000000000";
+
+function preflight(command, tool_name = "Bash", cwd = PLUGIN_DIR) {
+  const result = runLauncher(["pretooluse"], {
+    cwd, input: JSON.stringify({ tool_name, tool_input: { command }, cwd }),
+  });
+  assert.equal(result.status, 0, result.stderr);
+  return result.stdout;
+}
+
+const longFlags = [
+  'git commit -m "fix; done" --no-verify',
+  "git commit --no-veri", "git push --no-verif", 'git push "--no-verify"',
+];
+const shortFlags = ['git commit -m "a|b" -n', "git commit -asvn", "git commit -avnm msg", "git commit -nmfix"];
+const configForms = [
+  "git --config-env=core.hooksPath=EMPTY commit -m x",
+  "git --config-env core.hooksPath=EMPTY push",
+  `GIT_CONFIG_PARAMETERS="'core.hooksPath=/dev/null'" git commit`,
+  "git -ccore.hooksPath=/dev/null commit",
+  "GIT_CONFIG_KEY_0=core.hooksPath git push origin feat",
+];
+
+test("review 2 and 18: registered guard runs in-process without a timed command scan", async () => {
+  const manifest = JSON.parse(readFileSync(join(PLUGIN_DIR, "hooks/hooks.json"), "utf8"));
+  assert.deepEqual(manifest.modules, ["./register.js"]);
+  const handlers = {};
+  register((name, filter, fn) => { handlers[name] = fn; });
+  const check = handlers["tool.check"];
+  const next = async () => ({ decision: "ask" });
+  const event = { tool: "Bash", input: { command: "git commit -m x" } };
+  const start = performance.now();
+  for (let i = 0; i < 100; i++) assert.equal((await check({}, event, next)).decision, "ask");
+  const mean = (performance.now() - start) / 100;
+  console.log(`tool.check mean ${mean.toFixed(3)} ms`);
+  assert.ok(mean < 5);
+  assert.deepEqual(manifest.hooks?.PreToolUse ?? [], []);
+});
+
+for (const [item, cases, pattern] of [
+  [3, longFlags, /--no-verify/],
+  [4, shortFlags, /commit -n/],
+  [5, configForms, /core\.hooksPath/],
+  [7, ["stage .env", "apply --cached x", "update-index --add a", "checkout HEAD -- a"]
+    .map(cmd => `git ${cmd}; git commit -m x`), /separate commands/],
+  [8, ["git ci -m x", "git p", "git -c alias.x=commit x"], /alias/i],
+]) {
+  test(`review ${item}: CLI denies for the policy reason before scanning`, () => {
+    for (const command of cases) {
+      const out = JSON.parse(preflight(command)).hookSpecificOutput;
+      assert.equal(out.permissionDecision, "deny", command);
+      assert.match(out.permissionDecisionReason, pattern, command);
+    }
+  });
+}
+
+test("review 6: unrelated tools and empty shell inputs leave permissions alone", () => {
+  assert.equal(preflight("x", "Write"), "");
+  assert.equal(preflight("", "PowerShell"), "");
+});
+
+test("review 10: module rejects alternate flags and unknown git aliases", () => {
+  for (const cmd of [...longFlags, ...shortFlags, "git ci -n", "git p", "git -c alias.x=commit x"]) {
+    assert.ok(detectGitHookBypass(cmd), cmd);
+  }
+});
+
+test("review 11: module rejects hook path overrides", () => {
+  for (const cmd of configForms) assert.match(detectGitHookBypass(cmd) ?? "", /core\.hooksPath/, cmd);
+});
+
+test("review 12: a message, option value or path is not a bypass flag", () => {
+  for (const cmd of [
+    'git commit -m "mentions --no-verify and core.hooksPath in quotes"',
+    'git commit -m "HUSKY=0 and GIT_CONFIG_KEY_0=core.hooksPath"',
+    "git commit -m --no-verify", "git commit -mnormal", "git commit -- -n",
+    "git config --get core.hooksPath", "git push -n origin feat",
+  ]) assert.equal(detectGitHookBypass(cmd), null, cmd);
+});
+
+test("review 15: git status emits no permission decision", () => {
+  assert.equal(preflight("git status"), "");
+});
+
+test("review 16: documented Node launcher works from a consumer repository", () => {
+  const examples = readFileSync(README_MD, "utf8").matchAll(
+    /^\s*node "\$PLUGIN_DIR\/bin\/bndry-secret-scanner\.mjs" (install-hooks|pre-commit|pre-push)\b/gm,
+  );
+  const commands = Array.from(examples, match => match[1]);
+  assert.deepEqual(commands.sort(), ["install-hooks", "pre-commit", "pre-push"]);
+  withTempDir(repo => {
+    initTempRepo(repo);
+    writeFileSync(join(repo, "app.txt"), "safe\n");
+    git(repo, ["add", "app.txt"]);
+    for (const command of commands) {
+      const result = runLauncher([command], { cwd: repo, input: "" });
+      assert.equal(result.status, 0, result.stderr);
+    }
+    // Repeat the documented index check with a finding.
+    writeFileSync(join(repo, "app.txt"), historyDummy);
+    git(repo, ["add", "app.txt"]);
+    const blocked = runLauncher(["pre-commit"], { cwd: repo });
+    assert.equal(blocked.status, 1, blocked.stderr);
+    assert.match(blocked.stdout, /github_token/);
+  });
+});
+
+test("review 17: ordinary git arguments do not change the verb", () => {
+  for (const cmd of ["git checkout feature/push-fix", "git log --grep=commit", "git show HEAD:docs/push.md"]) {
+    assert.equal(preflight(cmd), "");
+    assert.equal(detectGitHookBypass(cmd), null);
+  }
+});
 
 function cleanGitEnv(extra = {}) {
   const env = {};
@@ -76,6 +189,71 @@ function initTempRepo(dir) {
   const head = git(dir, ["rev-parse", "HEAD"]);
   git(dir, ["update-ref", "refs/remotes/origin/main", head]);
   git(dir, ["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main"]);
+}
+
+const historyDummy = ["gh", "p_", "A1b2C3d4E5f6", "G7h8I9j0K1l2M3n4"].join("");
+
+function checkHistory(repo, filename) {
+  const result = runLauncher(["scan", "--history", "--repo", repo], { cwd: repo });
+  assert.equal(result.status, 1, result.stdout + result.stderr);
+  assert.ok(result.stdout.includes(filename + ":1 github_token"), result.stdout);
+  assert.ok(!result.stdout.includes(historyDummy));
+}
+
+test("review 13: history catches content added only by a merge", () => {
+  withTempDir(repo => {
+    initTempRepo(repo);
+    git(repo, ["switch", "-c", "side"]);
+    git(repo, ["commit", "--allow-empty", "-m", "side"]);
+    git(repo, ["switch", "main"]);
+    git(repo, ["merge", "--no-ff", "--no-commit", "side"]);
+    writeFileSync(join(repo, "merge.txt"), historyDummy);
+    git(repo, ["add", "merge.txt"]);
+    git(repo, ["commit", "-m", "merge"]);
+    checkHistory(repo, "merge.txt");
+  });
+});
+
+for (const [item, filename, content] of [
+  [13, "data.bin", "\0" + historyDummy],
+  [14, "café.txt", historyDummy],
+  [14, "plain.txt", historyDummy],
+]) {
+  test(`review ${item}: history scans raw blobs for ${filename}`, () => {
+    withTempDir(repo => {
+      initTempRepo(repo);
+      if (filename === "plain.txt") git(repo, ["config", "diff.noprefix", "true"]);
+      git(repo, ["config", "core.quotePath", "true"]);
+      writeFileSync(join(repo, filename), content);
+      git(repo, ["add", filename]);
+      git(repo, ["commit", "-m", "add fixture"]);
+      checkHistory(repo, filename);
+    });
+  });
+}
+
+for (const doc of [false, true]) {
+  test(`review 22: standalone history counts allowed ${doc ? "documentation" : "redaction"} findings`, () => {
+    withTempDir(repo => {
+      initTempRepo(repo);
+      mkdirSync(join(repo, "bench"));
+      writeFileSync(join(repo, "doc.js"), doc ? frag("// secretscan: allow-pattern-docs\n", "process.env['MY_API_", "TOKEN']\n") : "");
+      writeFileSync(join(repo, "bench/sample_transcripts_judgment.py"),
+        frag("postgres", "://user:", "Mixed", "9821P4ss", "@db.prod/app\n"));
+      git(repo, ["add", "doc.js", "bench"]);
+      git(repo, ["commit", "-m", "allowed"]);
+      const result = spawnSync(findPythonForTest(), ["-B", VENDOR_PY, "--history"], {
+        cwd: repo, env: cleanGitEnv(), encoding: "utf8", windowsHide: true,
+      });
+      assert.equal(result.status, 0, result.stdout + result.stderr);
+      if (doc) {
+        assert.match(result.stdout, /ALLOWED-DOC/);
+        assert.match(result.stdout, /CLEAN: .*1 allowed-doc findings in 1 pragma files/);
+      }
+      assert.match(result.stdout, /ALLOWED-REDACTION-SOURCE/);
+      assert.match(result.stdout, /CLEAN: .*1 allowed-redaction-source findings/);
+    });
+  });
 }
 
 function findPythonForTest() {
@@ -376,13 +554,13 @@ test("Claude Code PreToolUse entry point gates git commit and git push fail-clos
         input: typeof payload === "string" ? payload : JSON.stringify(payload),
       });
       assert.equal(res.status, 0);
-      return JSON.parse(res.stdout).hookSpecificOutput;
+      return res.stdout ? JSON.parse(res.stdout).hookSpecificOutput : {};
     };
 
     assert.equal(callHook("{not-json").permissionDecision, "deny");
     assert.equal(
       callHook({ tool_name: "Bash", tool_input: { command: "git status" }, cwd: repo }).permissionDecision,
-      "allow",
+      undefined,
     );
     assert.equal(
       callHook({ tool_name: "Bash", tool_input: { command: "git commit --no-verify -m x" }, cwd: repo }).permissionDecision,
@@ -402,12 +580,12 @@ test("Claude Code PreToolUse entry point gates git commit and git push fail-clos
     assert.ok(dirtyCommit.permissionDecisionReason.includes("slack_token"));
     assert.ok(!dirtyCommit.permissionDecisionReason.includes(secret));
 
-    // Clean staged commit -> allow.
+    // Clean staged commit -> no decision.
     writeFileSync(join(repo, "leak.txt"), "safe content\n", "utf8");
     git(repo, ["add", "leak.txt"]);
     assert.equal(
       callHook({ tool_name: "Bash", tool_input: { command: 'git commit -m "clean"' }, cwd: repo }).permissionDecision,
-      "allow",
+      undefined,
     );
     git(repo, ["commit", "-m", "clean"]);
 
@@ -418,7 +596,7 @@ test("Claude Code PreToolUse entry point gates git commit and git push fail-clos
       "deny",
     );
 
-    // Clean git push -> allow; dirty unpushed commit -> deny.
+    // Clean git push -> no decision; dirty unpushed commit -> deny.
     writeFileSync(join(repo, "leak.txt"), "safe content\n", "utf8");
     git(repo, ["checkout", "-b", "feat/hook-push"]);
     writeFileSync(join(repo, "ok.txt"), "all good\n", "utf8");
@@ -427,7 +605,7 @@ test("Claude Code PreToolUse entry point gates git commit and git push fail-clos
     assert.equal(
       callHook({ tool_name: "Bash", tool_input: { command: "git push -u origin feat/hook-push" }, cwd: repo })
         .permissionDecision,
-      "allow",
+      undefined,
     );
 
     writeFileSync(join(repo, "ok.txt"), `bot ${secret}\n`, "utf8");

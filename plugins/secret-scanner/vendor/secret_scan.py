@@ -35,7 +35,7 @@ every git call. This closes two bypasses that existed when these modes read
 $repo/<path> off disk: (1) stage a secret, then edit the on-disk file without
 re-staging -- the dirty blob is still what gets committed/pushed; (2) commit a secret,
 then edit it away in the worktree without a new commit -- the dirty blob is still what
-the pushed commit carries. --history is unaffected (it already walks committed diffs).
+the pushed commit carries. --history uses the same blob scan across all refs.
 Any git command needed to enumerate the files-to-scan that itself fails (bad ref,
 unresolvable range, git error) is NOT treated as "zero files changed" -- it raises
 GitScanError and the caller fails CLOSED (non-zero exit), so an unresolvable range can
@@ -83,7 +83,9 @@ PATTERNS = {
         # lookahead exempts only a COMPLETE subscript (closing `]` present, no
         # whitespace inside); an unclosed `name[` stays flagged. No bracket or
         # colon is added to the value class.
-        r"\b(password|passwd|secret|api[_-]?key|token|authorization)\b\s*(?::=|=)\s*(?:[\"'](?!.*(?:xxx|changeme|your-|<|$\{|example)\b).{8,}[\"']|(?!['\"]|xxx|changeme|your-|example)(?![A-Za-z_]\w*\[[^\s\]]*\])[^\s\$\<\{\n\(\)\.\"']{8,}(?=\s|$))",
+        r"\b(password|passwd|secret|api[_-]?key|token|authorization)\b\s*(?::=|=)\s*"
+        r"(?:(?P<quote>[\"'])(?P<value>(?:(?!(?P=quote)).){8,})(?P=quote)"
+        r"|(?!['\"]|xxx|changeme|your-|example)(?![A-Za-z_]\w*\[[^\s\]]*\])[^\s\$\<\{\n\(\)\.\"']{8,}(?=\s|$))",
         re.IGNORECASE,
     ),
     # F-01 (audit 2026-10-14-r1): KEY_NAME=value / KEY_NAME: value /
@@ -112,7 +114,7 @@ PATTERNS = {
     # password is clean via _dsn_password_is_placeholder on every host.
     "connection_string": (
         (r"://"
-         r"[^:]+:[^@/\s]+@"
+         r"[^:@/\s]*:[^@\s]+@"
          r"(?!"
             r"localhost(?:[:/]|$)|"
             r"127\.0\.0\.1(?:[:/]|$)|"
@@ -513,7 +515,7 @@ def _content_views(raw):
     return views, nul_tagged
 
 
-_CONNECTION_PASSWORD = re.compile(r"//[^:/\s]+:([^@/\s]+)@")
+_CONNECTION_PASSWORD = re.compile(r"//[^:@/\s]*:([^@\s]+)@")
 
 
 def _connection_password_is_placeholder(url):
@@ -521,7 +523,7 @@ def _connection_password_is_placeholder(url):
     and host are never checked (tracker b0937071216e: `.../test` is a DB name)."""
     match = _CONNECTION_PASSWORD.search(url)
     if not match:
-        return is_placeholder(url)
+        return False
     return _dsn_password_is_placeholder(match.group(1))
 
 
@@ -565,7 +567,10 @@ def _scan_views(label, views, env_file, has_file_pragma, scan_path):
                     continue
                 for match in compiled.finditer(line):
                     match_str = match.group(0)
-                    if rule_name == "generic_credential_assignment":
+                    if rule_name == "generic_secret_assignment" and match.group("value") is not None:
+                        if _credential_value_is_placeholder(match.group("value")):
+                            continue
+                    elif rule_name == "generic_credential_assignment":
                         if match.group("v") is not None:
                             value = match.group("v")
                         else:
@@ -919,51 +924,9 @@ def get_range_files(repo_path, commit_range):
 
 
 def get_history_files(repo_path):
-    """Get all file contents from git history via git log -p.
-
-    Raises GitScanError if git log fails (corrupt repo, git crash, etc.).
-    This mirrors get_range_files() and get_staged_files() which already
-    fail closed on git errors."""
-    files_content = []
-    try:
-        # Use git log -p to get full diff history
-        result = subprocess.run(
-            ["git", "log", "--all", "-p", "--reverse"],
-            cwd=repo_path,
-            env=_git_repo_env(),
-            capture_output=True,
-            text=True,
-            encoding='utf-8',
-            errors='replace',
-            timeout=60,
-        )
-    except Exception as e:
-        raise GitScanError(f"git log raised {e!r}")
-
-    if result.returncode != 0:
-        raise GitScanError(
-            f"git log failed (rc={result.returncode}): {result.stderr.strip()}"
-        )
-
-    # Parse the git log output: each file appears as +++ b/path/to/file followed by its content
-    current_file = None
-    current_content = []
-    for line in result.stdout.split("\n"):
-        if line.startswith("+++ b/"):
-            if current_file and current_content:
-                files_content.append((current_file, "\n".join(current_content)))
-            current_file = line[6:]  # Remove "+++ b/"
-            current_content = []
-        elif current_file and line.startswith("+") and not line.startswith("+++"):
-            # Content line (added), strip the leading +
-            current_content.append(line[1:])
-        elif current_file and line.startswith(" "):
-            # Context line, keep it as-is (strip leading space)
-            current_content.append(line[1:])
-    if current_file and current_content:
-        files_content.append((current_file, "\n".join(current_content)))
-
-    return files_content
+    """Yield raw blobs across all refs, including merge resolutions and binary files."""
+    for blob_id, path in get_range_blobs(repo_path, "--all"):
+        yield path, get_blob_by_id(repo_path, blob_id)
 
 
 def _git_committable_set(dir_path):
@@ -982,25 +945,21 @@ def _git_committable_set(dir_path):
     try:
         top = subprocess.run(
             ["git", "rev-parse", "--show-toplevel"],
-            cwd=str(dir_path), env=_git_repo_env(), capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=10,
+            cwd=str(dir_path), env=_git_repo_env(), capture_output=True, timeout=10,
         )
         if top.returncode != 0:
             return None
-        toplevel = Path(top.stdout.strip())
+        toplevel = Path(os.fsdecode(top.stdout.rstrip(b"\r\n")))
         listing = subprocess.run(
             ["git", "ls-files", "--cached", "--others", "--exclude-standard", "-z"],
-            cwd=str(toplevel), env=_git_repo_env(), capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=60,
+            cwd=str(toplevel), env=_git_repo_env(), capture_output=True, timeout=60,
         )
         if listing.returncode != 0:
             return None
+        return {(toplevel / os.fsdecode(rel)).resolve()
+                for rel in listing.stdout.split(b"\0") if rel}
     except Exception:
         return None
-
-    committable = set()
-    for rel in listing.stdout.split("\0"):
-        if rel:
-            committable.add((toplevel / rel).resolve())
-    return committable
 
 
 def scan_paths(paths):
@@ -1036,7 +995,7 @@ def scan_paths(paths):
 
 
 def scan_content(content, scan_path=None):
-    """Scan raw content for secrets (used by history scanning). scan_path
+    """Scan raw text for secrets. scan_path
     (the blob's repo-relative path, when known) feeds the REDACTION_SOURCE_FILES
     exemption so committed redaction-regex source does not turn every future
     --history / prepublish scan permanently red."""
@@ -1217,22 +1176,20 @@ def main():
                         allowed_doc_count += 1
 
     elif args.history:
-        # History scanning mode: unaffected by the blob-scan fix above, since
-        # it already walks committed diff content via `git log -p`.
         try:
-            history_files = get_history_files(args.repo)
-        except GitScanError as e:
+            for filepath, content in get_history_files(args.repo):
+                findings = scan_blob(filepath, content)
+                for line_num, rule, match_str, is_fatal in findings:
+                    all_findings.append((filepath, line_num, rule, match_str, is_fatal))
+                    if is_fatal:
+                        fatal_findings.append((filepath, line_num, rule, match_str))
+                    elif rule == "connection_string":
+                        allowed_redaction_count += 1
+                    else:
+                        allowed_doc_count += 1
+        except (GitScanError, ScanError) as e:
             print(f"FATAL: could not scan git history: {e}", file=sys.stderr)
-            print("Failing CLOSED: refusing to report CLEAN when git history cannot be read.", file=sys.stderr)
             sys.exit(2)
-
-        file_count = len(set(f for f, _ in history_files))
-        for filepath, content in history_files:
-            findings = scan_content(content, scan_path=filepath)
-            for line_num, rule, match_str, is_fatal in findings:
-                all_findings.append((filepath, line_num, rule, match_str, is_fatal))
-                if is_fatal:
-                    fatal_findings.append((filepath, line_num, rule, match_str))
 
     elif args.from_stdin:
         # Read newline-delimited file paths from stdin and scan directly
@@ -1312,7 +1269,7 @@ def main():
             else:
                 print(f"CLEAN: {file_count} files scanned")
         else:
-            pragma_file_count = len(set(f for f, _, _, _, is_fatal in all_findings if not is_fatal))
+            pragma_file_count = len({f for f, _, rule, _, fatal in all_findings if not fatal and rule != "connection_string"})
             parts = []
             if allowed_doc_count:
                 parts.append(f"{allowed_doc_count} allowed-doc findings in {pragma_file_count} pragma files")

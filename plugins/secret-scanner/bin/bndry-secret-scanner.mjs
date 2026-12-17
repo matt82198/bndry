@@ -11,6 +11,7 @@ import { spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { inspectGitCommand } from "../hooks/register.js";
 
 const BIN_DIR = dirname(fileURLToPath(import.meta.url));
 const RUNNER_PY = join(BIN_DIR, "scan-runner.py");
@@ -64,6 +65,7 @@ function runPythonScanner(pyBin, args, { cwd, stdinText } = {}) {
   return spawnSync(pyBin, ["-B", RUNNER_PY, ...args], {
     cwd: cwd || process.cwd(),
     input: stdinText,
+    env: { ...process.env, PYTHONIOENCODING: "utf-8:backslashreplace" },
     encoding: "utf8",
     shell: false,
     timeout: 120000,
@@ -169,103 +171,6 @@ function parseRepoAndConfigFlags(argv) {
     }
   }
   return { repo: resolve(repo), config, rest };
-}
-
-// Blanking quoted text hid quoted verbs and flags ("commit", "--no-verify") from
-// every matcher. Unwrapping keeps the word, which is what git actually receives.
-function stripQuoted(cmd) {
-  return String(cmd ?? "").replace(/'[^']*'|"(?:\\.|[^"\\])*"/g, " ");
-}
-
-function unquoteWords(cmd) {
-  return String(cmd ?? "").replace(/["']/g, "");
-}
-
-function detectBypassInCommand(command) {
-  const unquoted = unquoteWords(command);
-  if (/\bgit(?:\.exe)?\b[^\n;|&]*\b(?:commit|push)\b[^\n;|&]*--no-verify\b/i.test(unquoted)) {
-    return "Blocked by @bndry.dev/secret-scanner: --no-verify bypasses secret scanning hooks.";
-  }
-  if (/\bgit(?:\.exe)?\b[^\n;|&]*\bcommit\b[^\n;|&]*(?:\s|^)-(?=[a-zA-Z]{1,3}(?:\s|$))[a-zA-Z]*n[a-zA-Z]*(?=\s|$)/i.test(unquoted)) {
-    return "Blocked by @bndry.dev/secret-scanner: git commit -n bypasses secret scanning hooks.";
-  }
-  if (
-    /\bgit(?:\.exe)?\b[^\n;|&]*(?:-c\s*core\.hooksPath\s*=|\bconfig\b[^\n;|&]*\bcore\.hooksPath\s+\S)/i.test(unquoted) ||
-    /\bGIT_CONFIG_KEY_\d+\s*=\s*core\.hooksPath\b/i.test(unquoted)
-  ) {
-    return "Blocked by @bndry.dev/secret-scanner: overriding core.hooksPath disables secret scanning hooks.";
-  }
-  if (
-    /\b(?:HUSKY\s*=\s*0|HUSKY_SKIP_HOOKS\s*=\s*\S+|SKIP_SIMPLE_GIT_HOOKS\s*=\s*\S+)/i.test(unquoted) &&
-    /\bgit(?:\.exe)?\b/i.test(unquoted)
-  ) {
-    return "Blocked by @bndry.dev/secret-scanner: disabling git hooks via environment variables is not permitted.";
-  }
-  return null;
-}
-
-function splitCommandSegments(command) {
-  const segments = [];
-  let cur = "";
-  let quote = "";
-  for (let i = 0; i < command.length; i += 1) {
-    const ch = command[i];
-    if (quote) {
-      cur += ch;
-      if (ch === "\\" && quote === '"' && i + 1 < command.length) {
-        cur += command[++i];
-      } else if (ch === quote) {
-        quote = "";
-      }
-      continue;
-    }
-    if (ch === "'" || ch === '"') {
-      quote = ch;
-      cur += ch;
-      continue;
-    }
-    if (ch === ";" || ch === "\n" || ch === "\r") {
-      if (cur.trim()) segments.push(cur.trim());
-      cur = "";
-      continue;
-    }
-    if ((ch === "&" && command[i + 1] === "&") || (ch === "|" && command[i + 1] === "|")) {
-      if (cur.trim()) segments.push(cur.trim());
-      cur = "";
-      i += 1;
-      continue;
-    }
-    if (ch === "|") {
-      if (cur.trim()) segments.push(cur.trim());
-      cur = "";
-      continue;
-    }
-    cur += ch;
-  }
-  if (cur.trim()) segments.push(cur.trim());
-  return segments;
-}
-
-// Keep quoted paths and option values together. Never evaluate shell input.
-function gitInvocation(segment, powershell) {
-  const tokens = segment.match(/(?:[^\s"'\\]+|\\.|"[^"\\]*(?:\\.[^"\\]*)*"|'[^']*')+/g) || [];
-  const argv = tokens.map((word) => word.replace(/'([^']*)'|"((?:\\.|[^"\\])*)"|\\(.)/g,
-    (raw, single, double, escaped) => single ?? double?.replace(/\\(["\\])/g, "$1") ?? (powershell ? raw : escaped)));
-  const git = argv.findIndex((arg) => /(?:^|[/\\])git(?:\.exe)?$/i.test(arg));
-  if (git < 0) return null;
-  const dirs = [];
-  for (let i = git + 1; i < argv.length; i++) {
-    if (argv[i] === "-C") {
-      dirs.push(argv[++i]);
-    } else if (argv[i].startsWith("-C")) {
-      dirs.push(argv[i].slice(2));
-    } else if (["-c", "--git-dir", "--work-tree", "--namespace", "--config-env"].includes(argv[i])) {
-      i++;
-    } else if (!argv[i].startsWith("-")) {
-      return { verb: argv[i].toLowerCase(), args: argv.slice(i + 1), dirs };
-    }
-  }
-  return null;
 }
 
 function commitTargets(args) {
@@ -388,49 +293,20 @@ function handlePreToolUse() {
   }
   const toolName = String(payload.tool_name || "");
   if (toolName !== "Bash" && toolName !== "PowerShell") {
-    return emitPreToolUse("allow");
+    return 0;
   }
   const command = typeof payload.tool_input?.command === "string" ? payload.tool_input.command : "";
-  if (!command.trim()) return emitPreToolUse("allow");
+  if (!command.trim()) return 0;
 
-  const bypass = detectBypassInCommand(command);
-  if (bypass) return emitPreToolUse("deny", bypass);
+  const { reason, invocations } = inspectGitCommand(command, toolName === "PowerShell");
+  if (reason) return emitPreToolUse("deny", reason);
 
-  const segments = splitCommandSegments(command);
   const actions = [];
-  let sawGitAddBeforeCommit = false;
-  let sawGitAdd = false;
-
-  for (const seg of segments) {
-    const unq = stripQuoted(seg);
-    const words = unquoteWords(seg);
-    if (!/\bgit(?:\.exe)?\b/i.test(words)) continue;
-    if (/\bgit(?:\.exe)?\b[^\n;|&]*\badd\b/i.test(unq)) {
-      sawGitAdd = true;
-    }
-    if (!/\bgit(?:\.exe)?\b[^\n;|&]*\b(?:commit|push)\b/i.test(words)) continue;
-    const invocation = gitInvocation(seg, toolName === "PowerShell");
-    if (invocation?.verb === "commit") {
-      const targets = commitTargets(invocation.args);
-      if (!targets) continue;
-      if (sawGitAdd) sawGitAddBeforeCommit = true;
-      actions.push({ kind: "commit", dirs: invocation.dirs, ...targets });
-    } else if (invocation?.verb === "push") {
-      const targets = pushTargets(invocation.args);
-      if (targets) actions.push({ kind: "push", dirs: invocation.dirs, ...targets });
-    } else {
-      return emitPreToolUse("deny", "Cannot determine git commit or push targets (fail-closed).");
-    }
+  for (const { verb, args, dirs } of invocations) {
+    const targets = verb === "commit" ? commitTargets(args) : pushTargets(args);
+    if (targets) actions.push({ kind: verb, dirs, ...targets });
   }
-
-  if (actions.length === 0) return emitPreToolUse("allow");
-
-  if (sawGitAddBeforeCommit) {
-    return emitPreToolUse(
-      "deny",
-      "Blocked by @bndry.dev/secret-scanner: run `git add` and `git commit` as separate commands so staged index objects can be scanned before committing.",
-    );
-  }
+  if (!actions.length) return 0;
 
   const baseCwd = typeof payload.cwd === "string" && payload.cwd.trim() ? resolve(payload.cwd) : "";
   if (!baseCwd || !existsSync(baseCwd)) {
@@ -516,7 +392,7 @@ function handlePreToolUse() {
     }
   }
 
-  return emitPreToolUse("allow");
+  return 0;
 }
 
 function handleInstallHooks(argv) {

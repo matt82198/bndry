@@ -22,7 +22,7 @@ function fixture(t) {
   function check(command, expected) {
     const input = JSON.stringify({ tool_name: "Bash", cwd, tool_input: { command } });
     const result = execFileSync(process.execPath, [launcher, "pretooluse"], { ...options, input });
-    const out = JSON.parse(result).hookSpecificOutput;
+    const out = result ? JSON.parse(result).hookSpecificOutput : {};
     assert.ok(!result.includes(dummy), "must mask the dummy value");
     assert.equal(out.permissionDecision, expected, command);
     if (expected === "deny") assert.match(out.permissionDecisionReason, /github_token/, command);
@@ -44,10 +44,10 @@ test("item 3: PreToolUse scans the selected worktree paths even with a clean sta
   write("b.txt", dummy);
   check("git commit b.txt -m x", "deny");
   check('git commit -m "message --dry-run" -- b.txt', "deny");
-  check('git commit -m "only staged files"', "allow");
-  check("git commit -m clean -- a.txt", "allow");
+  check('git commit -m "only staged files"', undefined);
+  check("git commit -m clean -- a.txt", undefined);
   git("reset", "--quiet", "--", "a.txt");
-  check("git commit -m clean a.txt", "allow");
+  check("git commit -m clean a.txt", undefined);
   write("two words.txt", dummy);
   check('git commit -m x -- "two words.txt"', "deny");
 });
@@ -63,9 +63,9 @@ test("item 3: PreToolUse scans every pushed source even when HEAD is up to date"
   check("git push origin feat/dirty", "deny");
   check("git push -u origin main +feat/dirty:refs/heads/review", "deny");
   check("git push --all origin", "deny");
-  check("git push origin main", "allow");
+  check("git push origin main", undefined);
   git("tag", "snapshot", "feat/dirty");
   git("branch", "-D", "feat/dirty");
   check("git push origin --mirror", "deny");
-  check("git push origin --all", "allow");
+  check("git push origin --all", undefined);
 });

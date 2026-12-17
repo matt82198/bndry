@@ -1,17 +1,3 @@
 {
-  "modules": ["./register.js"],
-  "hooks": {
-    "PreToolUse": [
-      {
-        "matcher": "Bash|PowerShell",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "node \"${CLAUDE_PLUGIN_ROOT}/bin/bndry-secret-scanner.mjs\" pretooluse",
-            "timeout": 30
-          }
-        ]
-      }
-    ]
-  }
+  "modules": ["./register.js"]
 }

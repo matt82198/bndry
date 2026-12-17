@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Thin fail-closed runner for vendored secret_scan.py (@bndry.dev/secret-scanner).
 
-Imports ../vendor/secret_scan.py byte-for-byte without modifying it, clears any
+Imports the patched ../vendor/secret_scan.py, clears any
 upstream repo-specific redaction exemptions, loads optional consumer config
 (.bndry-secret-scanner.json), and enforces strict scanned-file counts and
 pre-push zero-file fail-closed checks.
@@ -103,17 +103,12 @@ def _load_consumer_config(repo_path: str, explicit_config: str | None) -> dict:
 
 
 def _norm_path_for_ignore(relpath: str, repo_root: Path) -> str:
-    p = Path(relpath)
-    if p.is_absolute():
-        try:
-            rel = p.resolve().relative_to(repo_root.resolve())
-            return rel.as_posix()
-        except Exception:
-            return p.as_posix()
-    s = str(relpath).replace("\\", "/")
-    while s.startswith("./"):
-        s = s[2:]
-    return s
+    root = repo_root.resolve()
+    path = (root / relpath).resolve()
+    try:
+        return path.relative_to(root).as_posix()
+    except ValueError:
+        return path.as_posix()
 
 
 def _count_range_commits(mod, repo_path: str, commit_range: str) -> int:
@@ -211,7 +206,9 @@ def main(argv: list[str] | None = None) -> int:
             print(f"FATAL: could not determine staged files: {exc}", file=sys.stderr)
             return 1
 
-        relpaths = [r for r in relpaths if _norm_path_for_ignore(r, repo_root) not in ignore_paths]
+        # Git already returns canonical repo-relative names. Never follow a
+        # worktree symlink when deciding whether to ignore a Git object.
+        relpaths = [r for r in relpaths if r not in ignore_paths]
         file_count = len(relpaths)
         if file_count == 0 and not args.allow_empty:
             print("EMPTY-INDEX: --staged found 0 staged files; nothing was inspected.", file=sys.stderr)
@@ -243,7 +240,7 @@ def main(argv: list[str] | None = None) -> int:
         blobs = [
             (blob_id, relpath)
             for blob_id, relpath in blobs
-            if _norm_path_for_ignore(relpath, repo_root) not in ignore_paths
+            if relpath not in ignore_paths
         ]
         file_count = len(blobs)
         if args.require_files_when_commits and commit_count > 0 and file_count == 0:
@@ -269,20 +266,18 @@ def main(argv: list[str] | None = None) -> int:
             _record_findings(all_findings, fatal_findings, label, findings, counts)
 
     elif args.history:
+        seen_paths = set()
         try:
-            history_files = mod.get_history_files(args.repo)
-        except mod.GitScanError as exc:
+            for filepath, content in mod.get_history_files(args.repo):
+                if filepath in ignore_paths:
+                    continue
+                seen_paths.add(filepath)
+                findings = mod.scan_blob(filepath, content)
+                _record_findings(all_findings, fatal_findings, filepath, findings, counts)
+        except (mod.GitScanError, mod.ScanError) as exc:
             print(f"FATAL: could not scan git history: {exc}", file=sys.stderr)
             return 2
-        history_files = [
-            (fp, content)
-            for fp, content in history_files
-            if _norm_path_for_ignore(fp, repo_root) not in ignore_paths
-        ]
-        file_count = len({f for f, _ in history_files})
-        for filepath, content in history_files:
-            findings = mod.scan_content(content, scan_path=filepath)
-            _record_findings(all_findings, fatal_findings, filepath, findings, counts)
+        file_count = len(seen_paths)
 
     elif args.from_stdin:
         raw_paths = [line.rstrip("\r\n") for line in sys.stdin if line.rstrip("\r\n")]
@@ -328,7 +323,7 @@ def main(argv: list[str] | None = None) -> int:
     if len(fatal_findings) == 0:
         parts = []
         if counts["allowed_doc"]:
-            pragma_files = len({f for f, _, _, _, is_f in all_findings if not is_f})
+            pragma_files = len({f for f, _, rule, _, fatal in all_findings if not fatal and rule != "connection_string"})
             parts.append(f"{counts['allowed_doc']} allowed-doc findings in {pragma_files} pragma files")
         if counts["allowed_redaction"]:
             parts.append(f"{counts['allowed_redaction']} allowed-redaction-source findings")
