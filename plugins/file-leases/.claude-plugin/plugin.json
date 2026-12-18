@@ -1,0 +1,12 @@
+{
+  "name": "file-leases",
+  "version": "0.1.0",
+  "license": "MIT",
+  "description": "Atomic filesystem file-path leases for parallel coding agents: exclusive-create claims, host-independent path canonicalization, CLI, and fail-closed Claude Code PreToolUse Edit/Write guard.",
+  "network": {
+    "hosts": []
+  },
+  "author": {
+    "name": "Matt Culliton"
+  }
+}

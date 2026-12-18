@@ -25,6 +25,16 @@
       "description": "Opt-in workflow hints for Claude Code: independent in-context and blind PR review, and subagent dispatch conventions."
     },
     {
+      "name": "file-leases",
+      "source": "./plugins/file-leases",
+      "description": "Atomic filesystem file-path leases for parallel coding agents: exclusive-create claims, host-independent path canonicalization, CLI, and fail-closed Edit/Write guard."
+    },
+    {
+      "name": "secret-scanner",
+      "source": "./plugins/secret-scanner",
+      "description": "Fail-closed secret and credential scanner for Claude Code and git hooks: scans staged and committed git objects with masked-only output and blocks hook bypasses."
+    },
+    {
       "name": "claim-binding",
       "source": "./plugins/claim-binding",
       "description": "Stop-time claim-binding enforcement, configurable measured-cap guard, and offline --replay transcript auditor for Claude Code."
