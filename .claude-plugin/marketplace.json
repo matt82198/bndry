@@ -33,6 +33,11 @@
       "name": "secret-scanner",
       "source": "./plugins/secret-scanner",
       "description": "Fail-closed secret and credential scanner for Claude Code and git hooks: scans staged and committed git objects with masked-only output and blocks hook bypasses."
+    },
+    {
+      "name": "test-isolation",
+      "source": "./plugins/test-isolation",
+      "description": "Fail-closed test-runner isolation: throwaway HOME and git config, real-home SHA-256 hash tripwire, and git remote-refs tripwire with explicit SKIPPED reporting."
     }
   ],
   "metadata": {
