@@ -131,16 +131,16 @@ test("T2: home tripwire fails closed and names changed path when child mutates r
     ]);
     assert.equal(clean.status, 0, `clean run should exit 0, stderr:\n${clean.stderr}`);
 
-    // 2b: child creates a file inside real-home stand-in ~/.claude and exits 0 -> wrapper MUST fail non-zero
-    const leakedPath = path.join(fakeHome, ".claude", "leaked.txt");
+    // 2b: child creates a watched config file inside real-home stand-in ~/.claude and exits 0 -> wrapper MUST fail non-zero
+    const leakedPath = path.join(fakeHome, ".claude", "CLAUDE.md");
     const leakCreate = runCli([
       "--profile-dir", fakeHome,
       "--repo", nonGitDir,
       "--",
       process.execPath, "-e", `require('node:fs').writeFileSync(${JSON.stringify(leakedPath)}, 'oops'); process.exit(0);`,
     ]);
-    assert.notEqual(leakCreate.status, 0, "wrapper MUST exit non-zero on ~/.claude leak");
-    assert.match(leakCreate.stderr, /leaked\.txt/, "stderr must name the leaked path");
+    assert.notEqual(leakCreate.status, 0, "wrapper MUST exit non-zero on ~/.claude/CLAUDE.md leak");
+    assert.match(leakCreate.stderr, /CLAUDE\.md/, "stderr must name the leaked path");
 
     // 2c: child modifies ~/.gitconfig and exits 0 -> wrapper MUST fail non-zero
     const gitconfigPath = path.join(fakeHome, ".gitconfig");
@@ -641,6 +641,7 @@ test("T12: home tripwire catches writes through symlinked/junction watch targets
     // Clean run succeeds even with symlinked watch target + nested symlink + cycle
     const clean = runCli([
       "--profile-dir", fakeHome,
+      "--watch", ".claude,.config/git",
       "--repo", nonGitDir,
       "--",
       process.execPath, "-e", "process.exit(0);",
@@ -651,6 +652,7 @@ test("T12: home tripwire catches writes through symlinked/junction watch targets
     const topLeak = path.join(fakeHome, ".claude", "leaked-via-link.txt");
     const resTop = runCli([
       "--profile-dir", fakeHome,
+      "--watch", ".claude,.config/git",
       "--repo", nonGitDir,
       "--",
       process.execPath, "-e", `require('node:fs').writeFileSync(${JSON.stringify(topLeak)}, 'pwn');`,
@@ -662,13 +664,150 @@ test("T12: home tripwire catches writes through symlinked/junction watch targets
     const nestedFile = path.join(nestedTarget, "rules.txt");
     const resNested = runCli([
       "--profile-dir", fakeHome,
+      "--watch", ".claude,.config/git",
       "--repo", nonGitDir,
       "--",
       process.execPath, "-e", `require('node:fs').appendFileSync(${JSON.stringify(nestedFile)}, 'v2\\n');`,
     ]);
     assert.notEqual(resNested.status, 0, "write through nested symlink MUST fail closed");
     assert.match(resNested.stderr, /rules\.txt/, "stderr must name modified nested file");
+
+    // Default watch paths also catch writes to ~/.claude/settings.json through symlinked ~/.claude
+    const linkedSettings = path.join(fakeHome, ".claude", "settings.json");
+    const resDefaultLink = runCli([
+      "--profile-dir", fakeHome,
+      "--repo", nonGitDir,
+      "--",
+      process.execPath, "-e", `require('node:fs').appendFileSync(${JSON.stringify(linkedSettings)}, '// mutated\\n');`,
+    ]);
+    assert.notEqual(resDefaultLink.status, 0, "default watch MUST catch settings.json mutation through symlinked ~/.claude");
+    assert.match(resDefaultLink.stderr, /settings\.json/, "stderr must name settings.json");
   } finally {
     rmDir(tmp);
+  }
+});
+
+test("T13: default watch list ignores live-session writes under ~/.claude while catching durable config clobbers", () => {
+  const tmp = makeTempDir("bndry-iso-t13-");
+  const fakeHome = path.join(tmp, "real-home");
+  const nonGitDir = path.join(tmp, "not-a-repo");
+  fs.mkdirSync(path.join(fakeHome, ".claude", "projects", "proj-1"), { recursive: true });
+  fs.mkdirSync(path.join(fakeHome, ".claude", "todos"), { recursive: true });
+  fs.mkdirSync(path.join(fakeHome, ".claude", "shell-snapshots"), { recursive: true });
+  fs.mkdirSync(path.join(fakeHome, ".config", "git"), { recursive: true });
+  fs.mkdirSync(nonGitDir, { recursive: true });
+
+  const settingsPath = path.join(fakeHome, ".claude", "settings.json");
+  const settingsLocalPath = path.join(fakeHome, ".claude", "settings.local.json");
+  const claudeMdPath = path.join(fakeHome, ".claude", "CLAUDE.md");
+  const transcriptPath = path.join(fakeHome, ".claude", "projects", "proj-1", "transcript.jsonl");
+  const todoPath = path.join(fakeHome, ".claude", "todos", "session-1.json");
+  const snapNewPath = path.join(fakeHome, ".claude", "shell-snapshots", "snap-2.sh");
+  const historyPath = path.join(fakeHome, ".claude", "history.jsonl");
+
+  fs.writeFileSync(settingsPath, '{"ok":true}\n', "utf8");
+  fs.writeFileSync(claudeMdPath, "# rules\n", "utf8");
+  fs.writeFileSync(transcriptPath, '{"turn":1}\n', "utf8");
+  fs.writeFileSync(todoPath, '[{"id":1}]\n', "utf8");
+  fs.writeFileSync(path.join(fakeHome, ".claude", "shell-snapshots", "snap-1.sh"), "# snap 1\n", "utf8");
+  fs.writeFileSync(path.join(fakeHome, ".gitconfig"), "[user]\n\tname = Original\n", "utf8");
+  fs.writeFileSync(path.join(fakeHome, ".config", "git", "ignore"), "*.log\n", "utf8");
+
+  try {
+    // 13a: concurrent live-session writes under ~/.claude do NOT trip the default home tripwire
+    const liveSessionScript = [
+      "const fs = require('node:fs');",
+      `fs.appendFileSync(${JSON.stringify(transcriptPath)}, '{"turn":2}\\n');`,
+      `fs.writeFileSync(${JSON.stringify(todoPath)}, '[{"id":1,"done":true}]\\n');`,
+      `fs.writeFileSync(${JSON.stringify(snapNewPath)}, '# snap 2\\n');`,
+      `fs.appendFileSync(${JSON.stringify(historyPath)}, '{"cmd":"test"}\\n');`,
+    ].join(" ");
+    const liveRes = runCli([
+      "--profile-dir", fakeHome,
+      "--repo", nonGitDir,
+      "--",
+      process.execPath, "-e", liveSessionScript,
+    ]);
+    assert.equal(liveRes.status, 0, `live-session writes under ~/.claude must not trip default watch, stderr:\n${liveRes.stderr}`);
+
+    // 13b: clobbering ~/.claude/settings.json MUST still fail closed
+    const modSettings = runCli([
+      "--profile-dir", fakeHome,
+      "--repo", nonGitDir,
+      "--",
+      process.execPath, "-e", `require('node:fs').appendFileSync(${JSON.stringify(settingsPath)}, '// clobbered\\n');`,
+    ]);
+    assert.notEqual(modSettings.status, 0, "modifying ~/.claude/settings.json MUST fail closed");
+    assert.match(modSettings.stderr, /settings\.json/, "stderr must name settings.json");
+
+    // 13c: creating ~/.claude/settings.local.json MUST fail closed
+    const createLocal = runCli([
+      "--profile-dir", fakeHome,
+      "--repo", nonGitDir,
+      "--",
+      process.execPath, "-e", `require('node:fs').writeFileSync(${JSON.stringify(settingsLocalPath)}, '{"local":true}\\n');`,
+    ]);
+    assert.notEqual(createLocal.status, 0, "creating ~/.claude/settings.local.json MUST fail closed");
+    assert.match(createLocal.stderr, /settings\.local\.json/, "stderr must name settings.local.json");
+
+    // 13d: modifying ~/.claude/CLAUDE.md MUST fail closed
+    const modClaudeMd = runCli([
+      "--profile-dir", fakeHome,
+      "--repo", nonGitDir,
+      "--",
+      process.execPath, "-e", `require('node:fs').appendFileSync(${JSON.stringify(claudeMdPath)}, 'leaked\\n');`,
+    ]);
+    assert.notEqual(modClaudeMd.status, 0, "modifying ~/.claude/CLAUDE.md MUST fail closed");
+    assert.match(modClaudeMd.stderr, /CLAUDE\.md/, "stderr must name CLAUDE.md");
+  } finally {
+    rmDir(tmp);
+  }
+});
+
+test("T14: Windows .cmd/.bat quoting doubles backslashes before injected quotes when escaping % or !", async () => {
+  const { quoteWindowsCmdArg } = await import("./cli/bndry-test-isolation.mjs");
+
+  assert.equal(quoteWindowsCmdArg("C:\\a\\%b"), '"C:\\a\\\\"^%"b"');
+  assert.equal(quoteWindowsCmdArg("C:\\a\\\\%b"), '"C:\\a\\\\\\\\"^%"b"');
+  assert.equal(quoteWindowsCmdArg("C:\\a\\!b"), '"C:\\a\\\\"^!"b"');
+
+  if (process.platform === "win32") {
+    const tmp = makeTempDir("bndry-iso-t14-");
+    const fakeHome = path.join(tmp, "real-home");
+    const nonGitDir = path.join(tmp, "not-a-repo");
+    const binDir = path.join(tmp, "custom-bin");
+    fs.mkdirSync(fakeHome, { recursive: true });
+    fs.mkdirSync(nonGitDir, { recursive: true });
+    fs.mkdirSync(binDir, { recursive: true });
+
+    try {
+      const shimPath = path.join(binDir, "echo-args.cmd");
+      fs.writeFileSync(
+        shimPath,
+        `@echo off\r\n"${process.execPath}" -e "console.log(JSON.stringify(process.argv.slice(1)))" %*\r\n`,
+        "utf8",
+      );
+      const customEnv = { ...process.env, PATH: `${binDir}${path.delimiter}${process.env.PATH || ""}` };
+      const trickyArgs = [
+        "C:\\a\\%b",
+        "C:\\a\\\\%b",
+        "\\% x",
+        "C:\\a\\%PATH%\\b",
+        "C:\\a\\!b",
+        "\\! x",
+      ];
+      const res = runCli([
+        "--profile-dir", fakeHome,
+        "--repo", nonGitDir,
+        "--",
+        "echo-args",
+        ...trickyArgs,
+      ], { env: customEnv });
+      assert.equal(res.status, 0, `expected exit 0, stderr:\n${res.stderr}`);
+      const received = JSON.parse(res.stdout.trim());
+      assert.deepEqual(received, trickyArgs);
+    } finally {
+      rmDir(tmp);
+    }
   }
 });

@@ -8,7 +8,7 @@ export const CAPABILITIES = Object.freeze([
 ]);
 
 export const SHELL_ISOLATION_HINT =
-  "Test isolation: wrap test suites with `bndry-test-isolation -- <test command>` so tests run with a throwaway HOME, XDG_CONFIG_HOME, APPDATA, LOCALAPPDATA, and GIT_CONFIG_GLOBAL, and fail closed if any test mutates watched real-home paths (~/.claude, ~/.gitconfig, ~/.config/git) or pushes/moves a git remote ref.";
+  "Test isolation: wrap test suites with `bndry-test-isolation -- <test command>` so tests run with a throwaway HOME, XDG_CONFIG_HOME, APPDATA, LOCALAPPDATA, and GIT_CONFIG_GLOBAL, and fail closed if any test mutates watched real-home paths (~/.claude/settings.json, ~/.claude/settings.local.json, ~/.claude/CLAUDE.md, ~/.gitconfig, ~/.config/git) or pushes/moves a git remote ref.";
 
 export const DELEGATION_ISOLATION_HINT =
   "Delegation test isolation: instruct subagents running test suites to wrap them with `bndry-test-isolation -- <test command>` and never point tests at the real home directory or live git remotes.";

@@ -5,7 +5,7 @@ Fail-closed test-runner isolation for Claude Code and local/CI test suites. Node
 ## What it does
 
 - **Throwaway home environment.** Creates a fresh temporary directory per run, sets `HOME`, `USERPROFILE`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_STATE_HOME`, `XDG_CACHE_HOME`, `APPDATA`, `LOCALAPPDATA`, `CLAUDE_CONFIG_DIR`, `GIT_CONFIG_GLOBAL` (pointing to an empty gitconfig inside it), `GIT_CONFIG_NOSYSTEM=1`, and Windows `HOMEDRIVE`/`HOMEPATH`, runs your test command, passes its exit code through, and removes the temporary directory on exit.
-- **Home tripwire.** Hashes a configurable list of real-home paths before and after the run (defaults: `~/.claude`, `~/.gitconfig`, `~/.config/git`). Any created, modified, or deleted file or directory fails the run and names the changed path.
+- **Home tripwire.** Hashes a configurable list of real-home paths before and after the run (defaults: `~/.claude/settings.json`, `~/.claude/settings.local.json`, `~/.claude/CLAUDE.md`, `~/.gitconfig`, `~/.config/git`). Volatile live-session state under `~/.claude` (such as `projects/` transcripts and `todos/`) is not watched by default so tests run cleanly inside an active Claude Code session. Any created, modified, or deleted watched file or directory fails the run and names the changed path.
 - **Remote tripwire.** Runs `git ls-remote --refs -- <remote>` (default: `origin`) before and after the run. Any new, moved, or deleted branch or tag ref (`refs/heads/*`, `refs/tags/*`) fails the run and names the ref. When no remote is configured, this check explicitly prints `SKIPPED` rather than silently passing.
 - **Fail closed.** If a tripwire cannot read its own baseline (for example, an unreadable watched file or an unreachable configured remote), the wrapper fails the run before executing the test command.
 - **Prompt guidance (`tool.describe`).** Steers shell and delegation tools to wrap test commands with `bndry-test-isolation -- <command>`.
@@ -15,13 +15,13 @@ Fail-closed test-runner isolation for Claude Code and local/CI test suites. Node
 ```bash
 bndry-test-isolation -- npm test
 bndry-test-isolation -- node --test
-bndry-test-isolation --watch .claude,.gitconfig,.config/git -- pytest
+bndry-test-isolation --watch .npmrc,.gitconfig -- pytest
 ```
 
 Options before `--`:
 
 - `--profile-dir <dir>` — Override the real-home directory watched by the home tripwire (default: `os.homedir()`).
-- `--watch <path>` — Path relative to `--profile-dir` (or absolute) to hash before and after. Repeatable or comma-separated. Defaults: `.claude`, `.gitconfig`, `.config/git`.
+- `--watch <path>` — Path relative to `--profile-dir` (or absolute) to hash before and after. Repeatable or comma-separated. Defaults: `.claude/settings.json`, `.claude/settings.local.json`, `.claude/CLAUDE.md`, `.gitconfig`, `.config/git`.
 - `--repo <dir>` — Git repository directory for the remote tripwire (default: current working directory).
 - `--remote <name>` — Git remote name checked by `git ls-remote --refs` (default: `origin`).
 

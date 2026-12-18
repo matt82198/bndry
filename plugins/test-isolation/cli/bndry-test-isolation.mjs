@@ -14,7 +14,13 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 export const VERSION = "0.1.0";
-export const DEFAULT_WATCH_PATHS = Object.freeze([".claude", ".gitconfig", ".config/git"]);
+export const DEFAULT_WATCH_PATHS = Object.freeze([
+  ".claude/settings.json",
+  ".claude/settings.local.json",
+  ".claude/CLAUDE.md",
+  ".gitconfig",
+  ".config/git",
+]);
 const REMOTE_PROBE_TIMEOUT_MS = 20_000;
 const GIT_REF_LINE_RE = /^[0-9a-f]{40,64}\trefs\/.+$/;
 
@@ -23,7 +29,8 @@ const USAGE = `Usage: bndry-test-isolation [options] -- <command> [args...]
 Options:
   --profile-dir <dir>   Real-home directory watched by the home tripwire (default: os.homedir())
   --watch <path>      Path relative to --profile-dir (or absolute) to hash before/after.
-                      Repeatable or comma-separated. Defaults: .claude, .gitconfig, .config/git
+                      Repeatable or comma-separated. Defaults: .claude/settings.json,
+                      .claude/settings.local.json, .claude/CLAUDE.md, .gitconfig, .config/git
   --repo <dir>        Git repository directory for the remote tripwire (default: cwd)
   --remote <name>     Git remote name to check via ls-remote --heads (default: origin)
   --version           Print version and exit
@@ -491,8 +498,8 @@ export function quoteWindowsCmdArg(arg) {
     throw new Error("Invalid double-quote, control, or newline character in Windows .cmd/.bat argument");
   }
   // Reject embedded double-quotes and control/newline characters (fail closed), neutralize %/!,
-  // double trailing backslashes before the closing quote, and wrap in "..." so cmd.exe /d /s /c
-  // preserves spaces and never executes &, |, <, >, ^, (, ).
+  // double backslashes immediately preceding an injected or closing quote, and wrap in "..." so
+  // cmd.exe /d /s /c preserves spaces and never executes &, |, <, >, ^, (, ).
   let out = '"';
   let backslashes = 0;
   for (let i = 0; i < s.length; i += 1) {
@@ -501,13 +508,17 @@ export function quoteWindowsCmdArg(arg) {
       backslashes += 1;
       continue;
     }
-    if (backslashes > 0) {
-      out += "\\".repeat(backslashes);
-      backslashes = 0;
-    }
     if (ch === "%" || ch === "!") {
+      if (backslashes > 0) {
+        out += "\\".repeat(backslashes * 2);
+        backslashes = 0;
+      }
       out += `"^${ch}"`;
     } else {
+      if (backslashes > 0) {
+        out += "\\".repeat(backslashes);
+        backslashes = 0;
+      }
       out += ch;
     }
   }
