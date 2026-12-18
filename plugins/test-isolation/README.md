@@ -38,12 +38,7 @@ claude plugin install test-isolation@bndry --scope user
 
 Restart Claude Code afterwards. Plugin modules load once at process start.
 
-`@bndry.dev/test-isolation` can also be installed from npm:
-
-```bash
-npm install --save-dev @bndry.dev/test-isolation
-npx bndry-test-isolation -- npm test
-```
+`@bndry.dev/test-isolation` is built by CI and not published to npm yet. Use the marketplace install above or run `node plugins/test-isolation/cli/bndry-test-isolation.mjs -- <command>` from a local checkout until the npm package is published.
 
 ## Validate and test
 
@@ -51,5 +46,6 @@ From the repository root:
 
 ```bash
 claude plugin validate plugins/test-isolation
+claude plugin test plugins/test-isolation
 node --test plugins/test-isolation/test-isolation.test.mjs
 ```
