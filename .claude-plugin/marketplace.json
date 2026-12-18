@@ -25,6 +25,16 @@
       "description": "Opt-in workflow hints for Claude Code: independent in-context and blind PR review, and subagent dispatch conventions."
     },
     {
+      "name": "file-leases",
+      "source": "./plugins/file-leases",
+      "description": "Atomic filesystem file-path leases for parallel coding agents: exclusive-create claims, host-independent path canonicalization, CLI, and fail-closed Edit/Write guard."
+    },
+    {
+      "name": "secret-scanner",
+      "source": "./plugins/secret-scanner",
+      "description": "Fail-closed secret and credential scanner for Claude Code and git hooks: scans staged and committed git objects with masked-only output and blocks hook bypasses."
+    },
+    {
       "name": "gate-inventory",
       "source": "./plugins/gate-inventory",
       "description": "Fail-closed dead-gate detector: verifies every configured gate script is wired to a live invoker (CI workflows, git hooks, package scripts, or Claude Code hooks) and catches transitive dead gates and stale allowlists."
