@@ -15,14 +15,19 @@ import {
   TRUST_BOUNDARY_HINT,
   baseCmdName,
   checkBypassFlags,
+  expandVarsOutsideSingleQuotes,
   extractCommandSubstitutions,
   extractNestedShellCommands,
   extractRedirections,
   foldShellQuotesAndEscapes,
   formatDenial,
+  hasUnexpandedShellVar,
+  parseShellAssignments,
+  shortClusterHas,
   splitSegments,
   stripLeadingWrappers,
   tokenizeSimple,
+  unwrapOuterGroup,
 } from '../hooks/bypass-core.js';
 
 export { CAPABILITIES, TRUST_BOUNDARY_HINT, formatDenial };
@@ -69,17 +74,11 @@ function runGit(dir, args, env = process.env) {
   }
 }
 
-function stripWinNameSuffix(p) {
-  if (!IS_WIN) return p;
-  const parts = p.split(/[\\/]/);
-  const cleaned = parts.map((seg, idx) => {
-    if (idx === 0 && /^[A-Za-z]:$/.test(seg)) return seg;
-    if (!seg || seg === '.' || seg === '..') return seg;
-    // Strip Windows ADS (e.g. ::$DATA, :stream) and trailing dots/spaces from EVERY path component
-    const noAds = seg.replace(/:[^\\/]*$/, '');
-    return noAds.replace(/[. ]+$/, '') || seg;
-  });
-  return cleaned.join(path.sep);
+function stripWinSingleSeg(seg) {
+  if (!IS_WIN || !seg || seg === '.' || seg === '..') return seg;
+  // Strip Windows ADS (e.g. ::$DATA, :stream) and trailing dots/spaces from a path component
+  const noAds = seg.replace(/:[^\\/]*$/, '');
+  return noAds.replace(/[. ]+$/, '') || seg;
 }
 
 function normSlash(p) {
@@ -112,33 +111,113 @@ function expandEnvAndTilde(raw, homeDir, env = process.env) {
   return s;
 }
 
-function realpathNearest(absPath) {
-  const cleaned = stripWinNameSuffix(path.resolve(absPath));
-  const tail = [];
-  let cur = cleaned;
-  for (let i = 0; i < 64; i++) {
-    try {
-      const real = fs.realpathSync.native(cur);
-      return tail.length ? path.join(real, ...tail.reverse()) : real;
-    } catch (err) {
-      if (err && err.code !== 'ENOENT' && err.code !== 'ENOTDIR') {
-        return cleaned;
+function resolvePhysicalPath(rawPath, baseDir = null, realpathFn = fs.realpathSync.native) {
+  const s = String(rawPath ?? '');
+  if (!s) return '';
+  const norm = s.replace(/\\/g, '/');
+
+  let cur = '';
+  let rest = '';
+  const uncM = IS_WIN ? norm.match(/^\/\/([^/]+)\/([^/]+)(?:\/(.*))?$/) : null;
+  if (uncM) {
+    cur = `\\\\${uncM[1]}\\${uncM[2]}`;
+    rest = uncM[3] || '';
+  } else if (/^[A-Za-z]:(?:\/|$)/.test(norm)) {
+    cur = `${norm.slice(0, 2)}${path.sep}`;
+    rest = norm.slice(3);
+  } else if (IS_WIN && /^[A-Za-z]:[^/]/.test(norm)) {
+    const resolvedBase = baseDir ? path.resolve(baseDir) : process.cwd();
+    if (resolvedBase[0] && resolvedBase[0].toLowerCase() === norm[0].toLowerCase()) {
+      cur = baseDir ? resolvePhysicalPath(baseDir, null, realpathFn) : resolvePhysicalPath(resolvedBase, null, realpathFn);
+      if (!cur) return '';
+    } else {
+      cur = `${norm.slice(0, 2)}${path.sep}`;
+    }
+    rest = norm.slice(2);
+  } else if (norm.startsWith('/')) {
+    if (IS_WIN) {
+      const rootBase = baseDir ? path.resolve(baseDir) : process.cwd();
+      cur = path.parse(rootBase).root || path.sep;
+    } else {
+      cur = '/';
+    }
+    rest = norm.replace(/^\/+/, '');
+  } else {
+    if (baseDir) {
+      cur = resolvePhysicalPath(baseDir, null, realpathFn);
+      if (!cur) return '';
+    } else {
+      try {
+        cur = realpathFn(process.cwd());
+      } catch {
+        cur = process.cwd();
       }
-      const parent = path.dirname(cur);
-      if (parent === cur) return cleaned;
-      tail.push(path.basename(cur));
-      cur = parent;
+    }
+    rest = norm;
+  }
+
+  let missingDepth = 0;
+  try {
+    cur = realpathFn(cur);
+  } catch (err) {
+    if (err && err.code === 'ELOOP') throw err;
+    if (err && (err.code === 'ENOENT' || err.code === 'ENOTDIR')) missingDepth = 1;
+  }
+
+  const parts = rest.split('/').filter((seg) => seg.length > 0 && seg !== '.');
+  for (const rawSeg of parts) {
+    if (rawSeg === '..') {
+      cur = path.dirname(cur);
+      if (missingDepth > 0) {
+        missingDepth--;
+      } else {
+        try {
+          cur = realpathFn(cur);
+        } catch (err) {
+          if (err && err.code === 'ELOOP') throw err;
+        }
+      }
+      continue;
+    }
+    const seg = stripWinSingleSeg(rawSeg);
+    const cand = path.join(cur, seg);
+    if (missingDepth === 0) {
+      try {
+        cur = realpathFn(cand);
+      } catch (err) {
+        if (err && err.code === 'ELOOP') throw err;
+        if (err && (err.code === 'ENOENT' || err.code === 'ENOTDIR')) {
+          cur = cand;
+          missingDepth = 1;
+        } else {
+          cur = cand;
+        }
+      }
+    } else {
+      cur = cand;
+      missingDepth++;
     }
   }
-  return cleaned;
+  return cur;
 }
 
-function canonicalizeTarget(raw, cwd, homeDir, env = process.env) {
+function realpathNearest(absPath) {
+  try {
+    return resolvePhysicalPath(absPath, null);
+  } catch {
+    return '';
+  }
+}
+
+export function canonicalizeTarget(raw, cwd, homeDir, env = process.env, realpathFn = fs.realpathSync.native) {
   const expanded = expandEnvAndTilde(raw, homeDir, env);
   if (!expanded) return '';
-  if (/(?:\$[A-Za-z_{]|%[A-Za-z_][A-Za-z0-9_]*%)/.test(expanded)) return '';
-  const abs = path.isAbsolute(expanded) ? path.resolve(expanded) : path.resolve(cwd, expanded);
-  return realpathNearest(abs);
+  if (/[$`]|%[A-Za-z_][A-Za-z0-9_]*%/.test(expanded)) return '';
+  try {
+    return resolvePhysicalPath(expanded, cwd, realpathFn) || '';
+  } catch {
+    return '';
+  }
 }
 
 function isSameOrInside(targetPath, protectedPath) {
@@ -195,6 +274,30 @@ function readGitConfigKeyFs(configFile, section, key) {
 
 function findRepoFs(startDir) {
   let cur = startDir;
+  // Support direct --git-dir paths pointing straight at a gitdir (with HEAD + config/commondir)
+  try {
+    if (
+      fs.existsSync(path.join(cur, 'HEAD')) &&
+      (fs.existsSync(path.join(cur, 'config')) || fs.existsSync(path.join(cur, 'commondir')))
+    ) {
+      const gitDir = realpathNearest(cur);
+      const commonFile = path.join(gitDir, 'commondir');
+      let gitCommonDir = gitDir;
+      if (fs.existsSync(commonFile)) {
+        const rel = fs.readFileSync(commonFile, 'utf8').trim();
+        gitCommonDir = rel ? realpathNearest(path.resolve(gitDir, rel)) : gitDir;
+      }
+      const topLevel = path.basename(gitDir) === '.git' ? realpathNearest(path.dirname(gitDir)) : gitDir;
+      let branch = 'HEAD';
+      try {
+        const headTxt = fs.readFileSync(path.join(gitDir, 'HEAD'), 'utf8').trim();
+        const refM = headTxt.match(/^ref:\s*refs\/heads\/(.+)$/);
+        if (refM) branch = refM[1].trim();
+      } catch {}
+      const isLinkedWorktree = canonKey(gitDir) !== canonKey(gitCommonDir);
+      return { topLevel, gitDir, gitCommonDir, branch, isLinkedWorktree };
+    }
+  } catch {}
   for (let i = 0; i < 64; i++) {
     const dotGit = path.join(cur, '.git');
     try {
@@ -680,18 +783,18 @@ function mentionsProtectedToken(rawText, cfg) {
   return needles.some((n) => n && n.length >= 4 && folded.includes(n));
 }
 
-function globToRegexStr(globStr) {
+function segGlobToRegExp(globSeg) {
   let out = '';
-  for (let i = 0; i < globStr.length; i++) {
-    const ch = globStr[i];
+  for (let i = 0; i < globSeg.length; i++) {
+    const ch = globSeg[i];
     if (ch === '*') {
       out += '.*';
     } else if (ch === '?') {
       out += '.';
     } else if (ch === '[') {
-      const close = globStr.indexOf(']', i + 1);
+      const close = globSeg.indexOf(']', i + 1);
       if (close > i + 1) {
-        let cls = globStr.slice(i + 1, close);
+        let cls = globSeg.slice(i + 1, close);
         if (cls.startsWith('!')) cls = '^' + cls.slice(1);
         out += '[' + cls.replace(/\\/g, '\\\\') + ']';
         i = close;
@@ -704,33 +807,220 @@ function globToRegexStr(globStr) {
       out += ch;
     }
   }
-  return out;
+  return new RegExp(`^${out}$`, IS_WIN || process.platform === 'darwin' ? 'i' : '');
+}
+
+function globSegmentsOverlapProtected(globSegs, protSegs) {
+  const memo = new Map();
+  const match = (gi, pi) => {
+    if (pi === protSegs.length) return true; // glob reaches or enters protected directory/file
+    if (gi === globSegs.length) return true; // glob matches ancestor directory containing protected path
+    const key = `${gi}:${pi}`;
+    if (memo.has(key)) return memo.get(key);
+    let ok = false;
+    if (globSegs[gi] === '**') {
+      ok = match(gi + 1, pi) || match(gi, pi + 1);
+    } else if (segGlobToRegExp(globSegs[gi]).test(protSegs[pi])) {
+      ok = match(gi + 1, pi + 1);
+    }
+    memo.set(key, ok);
+    return ok;
+  };
+  return match(0, 0);
 }
 
 function globMayHitProtected(rawTarget, cwd, cfg, env) {
   const expanded = expandEnvAndTilde(rawTarget, cfg.homeDir, env);
   if (!/[*?[\]]/.test(expanded)) return false;
   const norm = normSlash(expanded);
-  const absNorm = path.isAbsolute(norm) ? norm : normSlash(path.join(cwd, norm));
+
+  // Split at the first segment containing a glob metacharacter so symlinks/.. in static prefix resolve physically
+  const rawParts = norm.split('/');
+  const firstGlobIdx = rawParts.findIndex((seg) => /[*?[\]]/.test(seg));
+  if (firstGlobIdx < 0) return false;
+  const staticPrefixRaw = rawParts.slice(0, firstGlobIdx).join('/');
+  const globTailParts = rawParts.slice(firstGlobIdx).filter((seg) => seg.length > 0 && seg !== '.');
+  if (globTailParts.some((seg) => seg === '..')) return true; // fail closed on .. after wildcard
+
+  let resolvedPrefix = '';
+  try {
+    if (staticPrefixRaw) {
+      resolvedPrefix = resolvePhysicalPath(staticPrefixRaw, cwd);
+    } else if (norm.startsWith('/')) {
+      resolvedPrefix = resolvePhysicalPath('/', cwd);
+    } else {
+      resolvedPrefix = resolvePhysicalPath(cwd, null);
+    }
+  } catch {
+    return true;
+  }
+  if (!resolvedPrefix) return true;
+
+  const globSegs = [
+    ...canonKey(resolvedPrefix).split('/').filter(Boolean),
+    ...globTailParts.map((s) => (IS_WIN || process.platform === 'darwin' ? s.toLowerCase() : s)),
+  ];
   const targetRepo = getRepoInfo(cwd, env);
   const { roots, alwaysDeny } = buildProtectedSet(targetRepo, cfg);
-  const allProtected = [...roots, ...alwaysDeny].map((p) => canonKey(p));
+  const allProtected = [...roots, ...alwaysDeny].map((p) => canonKey(p).split('/').filter(Boolean));
 
-  // Convert glob (including [...] character classes) to regex
-  const esc = globToRegexStr(canonKey(absNorm));
-  const re = new RegExp(`^${esc}(?:/.*)?$`, 'i');
-  const prefix = canonKey(absNorm.replace(/[*?[\]].*$/, '').replace(/\/+$/, '') || '/');
-
-  for (const p of allProtected) {
-    if (re.test(p)) return true;
-    if (p.startsWith(prefix === '/' ? '/' : `${prefix}/`)) {
-      if (re.test(p) || re.test(p.slice(0, p.lastIndexOf('/')))) return true;
-    }
+  for (const protSegs of allProtected) {
+    if (globSegmentsOverlapProtected(globSegs, protSegs)) return true;
   }
   return false;
 }
 
-function checkInterpreterWrite(tokens, cwd, cfg, env) {
+const PLAIN_READONLY_BINS = new Set([
+  'cat', 'head', 'tail', 'wc', 'stat', 'ls', 'dir', 'file',
+  'grep', 'egrep', 'fgrep', 'rg', 'diff', 'cmp', 'md5sum', 'sha256sum', 'shasum',
+  'echo', 'printf', 'test', '[', 'true', 'false', 'pwd', 'whoami', 'which', 'where',
+  'type', 'get-content', 'gc', 'get-item', 'gi', 'get-childitem', 'gci', 'test-path',
+  'select-string', 'get-filehash', 'write-output', 'write-host',
+]);
+
+const SAFE_GIT_READONLY_SUBS = new Set([
+  'status', 'diff', 'log', 'show', 'blame', 'grep', 'ls-files', 'rev-parse',
+  'describe', 'shortlog', 'branch', 'remote', 'tag', 'ls-remote', 'merge-base',
+  'rev-list', 'symbolic-ref', 'help', 'version',
+]);
+
+function extractGitSubcommand(args) {
+  let subIdx = 0;
+  const globalOptsWithArg = new Set(['-C', '-c', '--git-dir', '--work-tree', '--namespace', '--super-prefix', '--config-env']);
+  while (subIdx < args.length) {
+    const a = args[subIdx];
+    if (globalOptsWithArg.has(a)) { subIdx += 2; continue; }
+    if (a.startsWith('-')) { subIdx++; continue; }
+    break;
+  }
+  return (args[subIdx] || '').toLowerCase();
+}
+
+function stepDirectoryState(bin, args, dirState, cfg, env) {
+  if (bin === 'cd' || bin === 'chdir' || bin === 'set-location' || bin === 'sl') {
+    let targetArg;
+    let unknownOpt = false;
+    for (let i = 0; i < args.length; i++) {
+      const a = args[i];
+      if (a === '-') {
+        dirState.unresolvedDir = true;
+        return true;
+      }
+      if (a === '--') {
+        if (i + 1 < args.length) {
+          if (args[i + 1] === '-') {
+            dirState.unresolvedDir = true;
+            return true;
+          }
+          targetArg = args[i + 1];
+        }
+        break;
+      }
+      if (/^-(?:path|literalpath)$/i.test(a) && i + 1 < args.length) {
+        targetArg = args[++i];
+        continue;
+      }
+      const colonM = a.match(/^-(?:path|literalpath):(.*)$/i);
+      if (colonM) {
+        targetArg = colonM[1] || (i + 1 < args.length ? args[++i] : '');
+        continue;
+      }
+      if (/^-[LP]+$/.test(a)) continue;
+      if (a.startsWith('-')) {
+        unknownOpt = true;
+        break;
+      }
+      targetArg = a;
+      break;
+    }
+    if (unknownOpt) {
+      dirState.unresolvedDir = true;
+      return true;
+    }
+    if (targetArg === undefined) {
+      // Bare cd targets homeDir
+      if (cfg.homeDir) {
+        dirState.effCwd = cfg.homeDir;
+        dirState.unresolvedDir = false;
+      } else {
+        dirState.unresolvedDir = true;
+      }
+      return true;
+    }
+    const nextDir = canonicalizeTarget(targetArg, dirState.effCwd, cfg.homeDir, env);
+    if (nextDir) {
+      dirState.effCwd = nextDir;
+      dirState.unresolvedDir = false;
+    } else {
+      dirState.unresolvedDir = true;
+    }
+    return true;
+  }
+
+  if (bin === 'pushd' || bin === 'push-location' || bin === 'pushl') {
+    dirState.dirStack.push({ effCwd: dirState.effCwd, unresolvedDir: dirState.unresolvedDir });
+    let targetArg;
+    for (let i = 0; i < args.length; i++) {
+      const a = args[i];
+      if (a === '-' || /^[+-]\d+$/.test(a)) {
+        dirState.unresolvedDir = true;
+        return true;
+      }
+      if (a === '--') { targetArg = args[i + 1]; break; }
+      if (/^-(?:path|literalpath)$/i.test(a) && i + 1 < args.length) {
+        targetArg = args[++i];
+        continue;
+      }
+      const colonM = a.match(/^-(?:path|literalpath):(.*)$/i);
+      if (colonM) {
+        targetArg = colonM[1] || (i + 1 < args.length ? args[++i] : '');
+        continue;
+      }
+      if (a.startsWith('-')) continue;
+      targetArg = a;
+      break;
+    }
+    if (targetArg === undefined) {
+      if (dirState.dirStack.length >= 2) {
+        const curEntry = dirState.dirStack.pop();
+        const prevEntry = dirState.dirStack.pop();
+        dirState.dirStack.push(curEntry);
+        dirState.effCwd = prevEntry.effCwd;
+        dirState.unresolvedDir = prevEntry.unresolvedDir;
+      } else {
+        dirState.unresolvedDir = true;
+      }
+      return true;
+    }
+    const nextDir = canonicalizeTarget(targetArg, dirState.effCwd, cfg.homeDir, env);
+    if (nextDir) {
+      dirState.effCwd = nextDir;
+      dirState.unresolvedDir = false;
+    } else {
+      dirState.unresolvedDir = true;
+    }
+    return true;
+  }
+
+  if (bin === 'popd' || bin === 'pop-location' || bin === 'popl') {
+    if (args.some((a) => /^[+-]\d+$/.test(a))) {
+      dirState.unresolvedDir = true;
+      return true;
+    }
+    if (dirState.dirStack.length > 0) {
+      const prev = dirState.dirStack.pop();
+      dirState.effCwd = prev.effCwd;
+      dirState.unresolvedDir = prev.unresolvedDir;
+    } else {
+      dirState.unresolvedDir = true;
+    }
+    return true;
+  }
+
+  return false;
+}
+
+function checkInterpreterWrite(tokens, cwd, cfg, env, unresolvedDir = false) {
   if (!tokens.length) return null;
   const bin = path.basename(tokens[0]).toLowerCase().replace(/\.(exe|cmd|bat|ps1|sh)$/, '');
   const codes = [];
@@ -761,6 +1051,15 @@ function checkInterpreterWrite(tokens, cwd, cfg, env) {
   const WRITE_CALL_RE = /\b(?:writeFileSync|appendFileSync|writeFile|appendFile|openSync|createWriteStream|unlinkSync|rmSync|rmdirSync|renameSync|copyFileSync|cpSync|chmodSync|truncateSync|symlinkSync|linkSync|write_text|write_bytes|os\.(?:remove|unlink|replace|rename|rmdir|symlink|link|chmod|truncate)|shutil\.(?:copy|copy2|copyfile|copytree|move|rmtree)|open\s*\([^)]*['"][wax+])|\.(?:rm|unlink|rename|replace|cp|copyFile|chmod|truncate|mkdir|rmdir|symlink|symlink_to|link|open|writeFile|appendFile|write_text|write_bytes|touch)\s*\(/i;
   if (!WRITE_CALL_RE.test(folded)) return null;
 
+  if (unresolvedDir) {
+    return {
+      rule: 'fail-closed',
+      detail: 'interpreter write one-liner follows an unresolvable directory change',
+      why: 'relative file writes in inline scripts cannot be verified when the working directory is unknown',
+      how: 'use literal directory paths before running scripts',
+    };
+  }
+
   // Check for chdir into a protected dir
   let effCwd = cwd;
   const chdirM = folded.match(/(?:process\.chdir|os\.chdir)\s*\(\s*['"]([^'"]+)['"]\s*\)/);
@@ -790,7 +1089,7 @@ function checkInterpreterWrite(tokens, cwd, cfg, env) {
   return null;
 }
 
-function checkShellWrites(rawCmd, cwd, cfg, env, depth = 0) {
+function checkShellWrites(rawCmd, cwd, cfg, env, depth = 0, initialDirState = null, inheritedVars = null) {
   if (depth > 4) {
     return {
       rule: 'fail-closed',
@@ -810,56 +1109,52 @@ function checkShellWrites(rawCmd, cwd, cfg, env, depth = 0) {
     };
   }
 
-  // Recurse into command substitutions $(...) and backticks
-  for (const sub of extractCommandSubstitutions(rawCmd)) {
-    const v = checkShellWrites(sub, cwd, cfg, env, depth + 1);
-    if (v) return v;
-  }
-
-  // Command substitution $(...) or backticks mentioning protected path
-  if (/(?:\$\(|`[^`]+`)/.test(rawCmd) && mentionsProtectedToken(rawCmd, cfg)) {
-    // Allow read-only command substitution? Fail closed if any write verb/redirect appears or mentions protected
-    if (/[>]|(?:\b(?:rm|mv|cp|sed|tee|touch|chmod|ln|dd|Set-Content|Add-Content|Out-File|Remove-Item|Copy-Item|Move-Item)\b)/i.test(rawCmd)) {
-      return {
-        rule: 'guardrail-file-write',
-        detail: 'command substitution combined with write operation referencing a protected guardrail path',
-        why: 'dynamic command substitution cannot be safely verified and fails closed when targeting guardrail paths',
-        how: 'use literal paths and edit guardrail files only in a linked worktree on a feature branch',
-      };
-    }
-  }
-
-  let effCwd = cwd;
-  let unresolvedDir = false;
-  const dirStack = [];
-  const vars = new Map();
+  const dirState = initialDirState || { effCwd: cwd, unresolvedDir: false, dirStack: [] };
+  const vars = inheritedVars || new Map();
 
   for (const rawSeg of segs) {
-    // Track pure variable assignments: VAR=val, export VAR=val, PowerShell $v = "val"
+    // Evaluate command & process substitutions per segment using current effCwd and vars
+    for (const sub of extractCommandSubstitutions(rawSeg)) {
+      const subDirState = { effCwd: dirState.effCwd, unresolvedDir: dirState.unresolvedDir, dirStack: [...dirState.dirStack] };
+      const v = checkShellWrites(sub, dirState.effCwd, cfg, env, depth + 1, subDirState, new Map(vars));
+      if (v) return v;
+    }
+
+    // Track pure variable assignments: PowerShell $v = "val" and quote-aware POSIX VAR="val with space"
     const psAssign = rawSeg.match(/^\$([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.+)$/);
     if (psAssign) {
-      const val = foldConcatLiterals(foldShellQuotesAndEscapes(expandVarsInString(psAssign[2].trim(), vars)));
+      const val = foldConcatLiterals(foldShellQuotesAndEscapes(expandVarsOutsideSingleQuotes(psAssign[2].trim(), vars), IS_WIN));
       vars.set(psAssign[1], expandEnvAndTilde(val, cfg.homeDir, env));
       continue;
     }
-    const shAssignTokens = rawSeg.replace(/^export\s+/, '').split(/\s+/);
-    if (shAssignTokens.length > 0 && shAssignTokens.every((t) => /^[A-Za-z_][A-Za-z0-9_]*=/.test(t))) {
-      for (const t of shAssignTokens) {
-        const eq = t.indexOf('=');
-        const k = t.slice(0, eq);
-        const v = foldShellQuotesAndEscapes(expandVarsInString(t.slice(eq + 1), vars));
-        vars.set(k, expandEnvAndTilde(v, cfg.homeDir, env));
+    const shAssign = parseShellAssignments(rawSeg);
+    if (shAssign) {
+      for (const tok of shAssign.tokens) {
+        const eq = tok.indexOf('=');
+        if (eq > 0) {
+          const k = tok.slice(0, eq);
+          const v = foldShellQuotesAndEscapes(expandVarsOutsideSingleQuotes(tok.slice(eq + 1), vars), IS_WIN);
+          vars.set(k, expandEnvAndTilde(v, cfg.homeDir, env));
+        }
       }
       continue;
     }
 
-    const expandedSeg = foldConcatLiterals(expandVarsInString(rawSeg, vars));
+    const expandedSeg = foldConcatLiterals(expandVarsOutsideSingleQuotes(rawSeg, vars));
 
-    // Check redirections (quote-aware, including zero-whitespace redirects like echo '{}'>.claude/settings.json)
+    // Check redirections (quote-aware, including zero-whitespace redirects and escaped spaces)
     const { targets: redirTargets, withoutRedirs } = extractRedirections(expandedSeg);
     for (const rawRedir of redirTargets) {
-      const rawT = foldShellQuotesAndEscapes(rawRedir);
-      if (globMayHitProtected(rawT, effCwd, cfg, env)) {
+      const rawT = foldShellQuotesAndEscapes(rawRedir, IS_WIN);
+      if (dirState.unresolvedDir && !path.isAbsolute(expandEnvAndTilde(rawT, cfg.homeDir, env))) {
+        return {
+          rule: 'fail-closed',
+          detail: `shell redirect (${rawT}) follows an unresolvable directory change`,
+          why: 'relative redirect targets cannot be verified against guardrail boundaries when the working directory is unknown',
+          how: 'use literal directory paths before redirecting output',
+        };
+      }
+      if (globMayHitProtected(rawT, dirState.effCwd, cfg, env)) {
         return {
           rule: 'guardrail-file-write',
           detail: `shell redirect glob (${rawT}) may write to a protected guardrail path`,
@@ -867,9 +1162,25 @@ function checkShellWrites(rawCmd, cwd, cfg, env, depth = 0) {
           how: 'edit guardrail files in a linked worktree on a feature branch and open a pull request',
         };
       }
-      const canon = canonicalizeTarget(rawT, effCwd, cfg.homeDir, env);
-      const v = checkProtectedFileTarget(canon, effCwd, cfg, env);
+      const canon = canonicalizeTarget(rawT, dirState.effCwd, cfg.homeDir, env);
+      const v = checkProtectedFileTarget(canon, dirState.effCwd, cfg, env);
       if (v) return v;
+    }
+
+    if (!withoutRedirs) continue;
+
+    // Unwrap balanced subshell (...) or brace group { ...; } after redirection extraction
+    const grouped = unwrapOuterGroup(withoutRedirs);
+    if (grouped) {
+      if (grouped.kind === 'subshell') {
+        const subDirState = { effCwd: dirState.effCwd, unresolvedDir: dirState.unresolvedDir, dirStack: [...dirState.dirStack] };
+        const v = checkShellWrites(grouped.inner, dirState.effCwd, cfg, env, depth + 1, subDirState, new Map(vars));
+        if (v) return v;
+      } else {
+        const v = checkShellWrites(grouped.inner, dirState.effCwd, cfg, env, depth + 1, dirState, vars);
+        if (v) return v;
+      }
+      continue;
     }
 
     // Tokenize command + args after stripping redirections
@@ -883,53 +1194,39 @@ function checkShellWrites(rawCmd, cwd, cfg, env, depth = 0) {
     const args = rest.slice(1);
 
     // Track cd / chdir / pushd / popd / Set-Location / Push-Location / Pop-Location
-    if (bin === 'cd' || bin === 'chdir' || bin === 'set-location' || bin === 'sl') {
-      const targetArg = args.find((a) => !a.startsWith('-'));
-      if (targetArg) {
-        const nextDir = canonicalizeTarget(targetArg, effCwd, cfg.homeDir, env);
-        if (nextDir) { effCwd = nextDir; unresolvedDir = false; }
-        else unresolvedDir = true;
-      }
-      continue;
-    }
-    if (bin === 'pushd' || bin === 'push-location' || bin === 'pushl') {
-      dirStack.push(effCwd);
-      const targetArg = args.find((a) => !a.startsWith('-'));
-      if (targetArg) {
-        const nextDir = canonicalizeTarget(targetArg, effCwd, cfg.homeDir, env);
-        if (nextDir) { effCwd = nextDir; unresolvedDir = false; }
-        else unresolvedDir = true;
-      }
-      continue;
-    }
-    if (bin === 'popd' || bin === 'pop-location' || bin === 'popl') {
-      if (dirStack.length > 0) { effCwd = dirStack.pop(); unresolvedDir = false; }
-      else unresolvedDir = true;
-      continue;
-    }
+    if (stepDirectoryState(bin, args, dirState, cfg, env)) continue;
 
     // Nested shells (including PowerShell -EncodedCommand / -Com* and awk system())
     const nested = extractNestedShellCommands(rest);
     if (nested.failClosed) return nested.failClosed;
     for (const inner of nested.commands) {
-      const v = checkShellWrites(inner, effCwd, cfg, env, depth + 1);
+      const subDirState = { effCwd: dirState.effCwd, unresolvedDir: dirState.unresolvedDir, dirStack: [...dirState.dirStack] };
+      const v = checkShellWrites(inner, dirState.effCwd, cfg, env, depth + 1, subDirState, new Map(vars));
       if (v) return v;
     }
 
     // Inline interpreters
-    const interpV = checkInterpreterWrite(rest, effCwd, cfg, env);
+    const interpV = checkInterpreterWrite(rest, dirState.effCwd, cfg, env, dirState.unresolvedDir);
     if (interpV) return interpV;
 
-    // Collect write targets per mutating verb
+    // Collect write targets per modeled mutating verb
     const writeTargets = [];
     const positional = [];
     let hasTargetDirFlag = false;
     const PS_WRITE_CMDS = new Set(['set-content', 'add-content', 'out-file', 'new-item', 'clear-content', 'remove-item', 'rename-item', 'copy-item', 'move-item', 'sc', 'ac', 'ri', 'cpi', 'mi']);
     const PS_NON_PATH_VALUE_FLAGS = new Set(['-value', '-encoding', '-inputobject', '-itemtype', '-type', '-width', '-filter', '-include', '-exclude', '-newname', '-delimiter', '-stream']);
+    const SED_VAL_CHARS = new Set(['e', 'f']);
+
     for (let i = 0; i < args.length; i++) {
       const a = args[i];
       if (a === '--') { positional.push(...args.slice(i + 1)); break; }
       if (a.startsWith('-')) {
+        const psColonPath = a.match(/^-(?:destination|filepath|path|literalpath):(.*)$/i);
+        if (psColonPath) {
+          const val = psColonPath[1] || (i + 1 < args.length ? args[++i] : '');
+          if (val) writeTargets.push(val);
+          continue;
+        }
         if (/^-(?:destination|filepath|path|literalpath)$/i.test(a) && i + 1 < args.length) {
           writeTargets.push(args[++i]);
         } else if (bin === 'cp' || bin === 'mv' || bin === 'install' || bin === 'ln') {
@@ -943,25 +1240,51 @@ function checkShellWrites(rawCmd, cwd, cfg, env, depth = 0) {
             writeTargets.push(a.slice('--target-directory='.length));
             hasTargetDirFlag = true;
           }
-        } else if (bin === 'sed' && (a === '-e' || a === '--expression' || a === '-f' || a === '--file') && i + 1 < args.length) {
-          i++;
-        } else if (PS_WRITE_CMDS.has(bin) && PS_NON_PATH_VALUE_FLAGS.has(a.toLowerCase()) && i + 1 < args.length) {
-          i++;
+        } else if (bin === 'sed') {
+          if ((a === '-e' || a === '--expression' || a === '-f' || a === '--file') && i + 1 < args.length) {
+            i++;
+          } else if (/^-[A-Za-z]+[ef]$/.test(a) && !shortClusterHas(a.slice(0, -1), 'e', new Set(['f'])) && !shortClusterHas(a.slice(0, -1), 'f', new Set(['e'])) && i + 1 < args.length) {
+            i++;
+          }
+        } else if (PS_WRITE_CMDS.has(bin)) {
+          const lowFlag = a.toLowerCase();
+          if (PS_NON_PATH_VALUE_FLAGS.has(lowFlag) && i + 1 < args.length) {
+            i++;
+          }
         }
         continue;
       }
       positional.push(a);
     }
 
+    let sedHasInPlace = false;
+    let sedOnlyPlainReadOnly = false;
     if (bin === 'sed') {
-      const hasInPlace = args.some((a) => a === '-i' || a.startsWith('-i') || a === '--in-place' || a.startsWith('--in-place='));
-      if (hasInPlace) {
+      sedHasInPlace = args.some((a) =>
+        shortClusterHas(a, 'i', SED_VAL_CHARS) ||
+        /^--in-p[a-z-]*(?:=|$)/.test(a),
+      );
+      if (sedHasInPlace) {
         const hasExprOrFileFlag = args.some(
-          (a) => a === '-e' || a.startsWith('-e') || a === '--expression' || a.startsWith('--expression=') ||
-                 a === '-f' || a.startsWith('-f') || a === '--file' || a.startsWith('--file='),
+          (a) =>
+            shortClusterHas(a, 'e', new Set(['f'])) ||
+            shortClusterHas(a, 'f', new Set(['e'])) ||
+            a === '--expression' || a.startsWith('--expression=') ||
+            a === '--file' || a.startsWith('--file='),
         );
         const sedTargets = hasExprOrFileFlag ? positional : positional.slice(1);
         writeTargets.push(...sedTargets);
+      } else {
+        sedOnlyPlainReadOnly = args.every((a) =>
+          !a.startsWith('-') ||
+          a === '--' ||
+          /^-[nEr]+$/.test(a) ||
+          /^-e/.test(a) ||
+          /^-f/.test(a) ||
+          ['--quiet', '--silent', '--regexp-extended', '--expression', '--file'].includes(a) ||
+          a.startsWith('--expression=') ||
+          a.startsWith('--file='),
+        );
       }
     } else if (bin === 'tee') {
       writeTargets.push(...positional);
@@ -982,17 +1305,17 @@ function checkShellWrites(rawCmd, cwd, cfg, env, depth = 0) {
       writeTargets.push(...positional);
     }
 
-    if (unresolvedDir && writeTargets.length > 0) {
+    if (dirState.unresolvedDir && writeTargets.length > 0) {
       return {
         rule: 'fail-closed',
         detail: `write command (${bin}) follows an unresolvable directory change`,
         why: 'target paths cannot be verified against guardrail boundaries when the working directory is unknown',
-        how: 'use literal directory paths instead of dynamic variables or unmatched popd before writing files',
+        how: 'use literal directory paths instead of dynamic variables, cd -, or unmatched popd before writing files',
       };
     }
 
     for (const wt of writeTargets) {
-      if (globMayHitProtected(wt, effCwd, cfg, env)) {
+      if (globMayHitProtected(wt, dirState.effCwd, cfg, env)) {
         return {
           rule: 'guardrail-file-write',
           detail: `shell write/delete glob (${wt}) reaches a protected guardrail path`,
@@ -1000,16 +1323,74 @@ function checkShellWrites(rawCmd, cwd, cfg, env, depth = 0) {
           how: 'narrow the target path away from guardrail directories, or edit guardrail files in a linked worktree on a feature branch',
         };
       }
-      const canon = canonicalizeTarget(wt, effCwd, cfg.homeDir, env);
-      const v = checkProtectedFileTarget(canon, effCwd, cfg, env);
+      const canon = canonicalizeTarget(wt, dirState.effCwd, cfg.homeDir, env);
+      const v = checkProtectedFileTarget(canon, dirState.effCwd, cfg, env);
       if (v) return v;
+    }
+
+    // Unified fail-closed protected-argument check for any command not proven plain read-only
+    const isPlainGitRead = bin === 'git' && SAFE_GIT_READONLY_SUBS.has(extractGitSubcommand(args));
+    const isPlainReadOnly =
+      PLAIN_READONLY_BINS.has(bin) ||
+      (bin === 'sed' && sedOnlyPlainReadOnly) ||
+      isPlainGitRead;
+    const isPlainCpToSafeDest =
+      bin === 'cp' &&
+      !hasTargetDirFlag &&
+      positional.length >= 2 &&
+      args.every((a) => !a.startsWith('-') || a === '--' || /^-[rRpavfLP]+$/.test(a));
+
+    if (!isPlainReadOnly && !isPlainCpToSafeDest) {
+      const candidateArgs = [];
+      for (const a of args) {
+        if (!a.startsWith('-')) {
+          candidateArgs.push(a);
+          const eq = a.indexOf('=');
+          if (eq > 0 && eq < a.length - 1) candidateArgs.push(a.slice(eq + 1));
+          continue;
+        }
+        const colonM = a.match(/^-[A-Za-z][A-Za-z0-9-]*:(.+)$/);
+        if (colonM) {
+          candidateArgs.push(colonM[1]);
+          continue;
+        }
+        const eqIdx = a.indexOf('=');
+        if (eqIdx > 0 && eqIdx < a.length - 1) {
+          candidateArgs.push(a.slice(eqIdx + 1));
+        }
+      }
+
+      for (const cand of candidateArgs) {
+        if (!cand) continue;
+        if (globMayHitProtected(cand, dirState.effCwd, cfg, env)) {
+          return {
+            rule: 'guardrail-file-write',
+            detail: `unmodeled or non-readonly command (${bin}) glob (${cand}) reaches a protected guardrail path`,
+            why: 'unmodeled commands and aliases targeting protected guardrail paths fail closed',
+            how: 'run a plain read-only command or edit guardrail files only in a linked worktree on a feature branch',
+          };
+        }
+        if (!hasUnexpandedShellVar(cand, true)) {
+          const canon = canonicalizeTarget(cand, dirState.effCwd, cfg.homeDir, env);
+          if (canon) {
+            const v = checkProtectedFileTarget(canon, dirState.effCwd, cfg, env);
+            if (v) return v;
+          }
+        } else if (mentionsProtectedToken(rawSeg, cfg) || writeTargets.length > 0) {
+          return {
+            rule: 'fail-closed',
+            detail: `unexpanded variable (${cand}) in command (${bin}) referencing a protected guardrail path`,
+            why: 'variable-constructed targets cannot be verified against guardrail boundaries',
+            how: 'run the plain command with literal paths inside a linked worktree on a feature branch',
+          };
+        }
+      }
     }
 
     // Fail-closed mention check for unresolved variable or Join-Path with write verb
     if (mentionsProtectedToken(rawSeg, cfg) && /(?:\$[A-Za-z_]|\bJoin-Path\b)/i.test(rawSeg) &&
         /\b(?:Set-Content|Add-Content|Out-File|Remove-Item|Copy-Item|Move-Item|rm|mv|cp|tee|sed)\b|[>]/i.test(rawSeg)) {
-      // If variables resolved cleanly to a worktree target above, we already returned null; only deny if an unresolved $var remains
-      if (/\$[A-Za-z_{]/.test(expandedSeg.replace(/\$env:USERPROFILE|\$env:HOME|\$HOME|\$\{HOME\}/gi, ''))) {
+      if (hasUnexpandedShellVar(expandedSeg, true)) {
         return {
           rule: 'guardrail-file-write',
           detail: 'dynamic variable path in write command referencing a protected guardrail path',
@@ -1041,7 +1422,7 @@ function resolveGitAlias(repoDir, sub, env) {
   return r.ok && r.stdout.trim() ? r.stdout.trim() : null;
 }
 
-function checkDefaultBranch(rawCmd, cwd, cfg, env, depth = 0) {
+function checkDefaultBranch(rawCmd, cwd, cfg, env, depth = 0, initialDirState = null, inheritedVars = null) {
   if (depth > 4) {
     return {
       rule: 'fail-closed',
@@ -1050,61 +1431,99 @@ function checkDefaultBranch(rawCmd, cwd, cfg, env, depth = 0) {
       how: 'run the git command directly without nested shell wrappers',
     };
   }
-  for (const sub of extractCommandSubstitutions(rawCmd)) {
-    const v = checkDefaultBranch(sub, cwd, cfg, env, depth + 1);
-    if (v) return v;
-  }
+
   const { segs } = splitSegments(rawCmd, IS_WIN);
-  let effCwd = cwd;
-  let unresolvedDir = false;
-  const dirStack = [];
+  const dirState = initialDirState || { effCwd: cwd, unresolvedDir: false, dirStack: [] };
+  const vars = inheritedVars || new Map();
 
   for (const rawSeg of segs) {
-    const tokens = tokenizeSimple(rawSeg, IS_WIN);
+    // Evaluate command & process substitutions per segment using current effCwd BEFORE PROSE_BINS skip
+    for (const sub of extractCommandSubstitutions(rawSeg)) {
+      const subDirState = { effCwd: dirState.effCwd, unresolvedDir: dirState.unresolvedDir, dirStack: [...dirState.dirStack] };
+      const v = checkDefaultBranch(sub, dirState.effCwd, cfg, env, depth + 1, subDirState, new Map(vars));
+      if (v) return v;
+    }
+
+    // Track variable assignments (PowerShell & quote-aware POSIX)
+    const psAssign = rawSeg.match(/^\$([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.+)$/);
+    if (psAssign) {
+      const val = foldShellQuotesAndEscapes(expandVarsOutsideSingleQuotes(psAssign[2].trim(), vars), IS_WIN);
+      vars.set(psAssign[1], val);
+      continue;
+    }
+    const shAssign = parseShellAssignments(rawSeg);
+    if (shAssign) {
+      for (const tok of shAssign.tokens) {
+        const eq = tok.indexOf('=');
+        if (eq > 0) {
+          const k = tok.slice(0, eq);
+          const v = foldShellQuotesAndEscapes(expandVarsOutsideSingleQuotes(tok.slice(eq + 1), vars), IS_WIN);
+          vars.set(k, v);
+        }
+      }
+      continue;
+    }
+
+    const expandedSeg = expandVarsOutsideSingleQuotes(rawSeg, vars);
+    const { withoutRedirs } = extractRedirections(expandedSeg);
+    if (!withoutRedirs) continue;
+
+    // Unwrap balanced subshell (...) or brace group { ...; }
+    const grouped = unwrapOuterGroup(withoutRedirs);
+    if (grouped) {
+      if (grouped.kind === 'subshell') {
+        const subDirState = { effCwd: dirState.effCwd, unresolvedDir: dirState.unresolvedDir, dirStack: [...dirState.dirStack] };
+        const v = checkDefaultBranch(grouped.inner, dirState.effCwd, cfg, env, depth + 1, subDirState, new Map(vars));
+        if (v) return v;
+      } else {
+        const v = checkDefaultBranch(grouped.inner, dirState.effCwd, cfg, env, depth + 1, dirState, vars);
+        if (v) return v;
+      }
+      continue;
+    }
+
+    const tokens = tokenizeSimple(withoutRedirs, IS_WIN);
     if (!tokens.length) continue;
-    const { rest } = stripLeadingWrappers(tokens);
+    const { envAssigns, rest } = stripLeadingWrappers(tokens);
     if (!rest.length) continue;
 
     const nested = extractNestedShellCommands(rest);
     if (nested.failClosed) return nested.failClosed;
     for (const inner of nested.commands) {
-      const v = checkDefaultBranch(inner, effCwd, cfg, env, depth + 1);
+      const subDirState = { effCwd: dirState.effCwd, unresolvedDir: dirState.unresolvedDir, dirStack: [...dirState.dirStack] };
+      const v = checkDefaultBranch(inner, dirState.effCwd, cfg, env, depth + 1, subDirState, new Map(vars));
       if (v) return v;
+    }
+
+    if (hasUnexpandedShellVar(rest[0])) {
+      return {
+        rule: 'fail-closed',
+        detail: `unexpanded variable in command (${rest[0]}) is blocked`,
+        why: 'dynamic command names cannot be verified against default-branch protection',
+        how: 'run the plain git command directly without variable indirection',
+      };
     }
 
     const bin = baseCmdName(rest[0]);
     const args = rest.slice(1);
     if (PROSE_BINS.has(bin) || bin === 'awk' || bin === 'gawk' || bin === 'mawk' || bin === 'nawk') continue;
 
-    if (bin === 'cd' || bin === 'chdir' || bin === 'set-location' || bin === 'sl') {
-      const targetArg = args.find((a) => !a.startsWith('-'));
-      if (targetArg) {
-        const nextDir = canonicalizeTarget(targetArg, effCwd, cfg.homeDir, env);
-        if (nextDir) { effCwd = nextDir; unresolvedDir = false; }
-        else unresolvedDir = true;
-      }
-      continue;
-    }
-    if (bin === 'pushd' || bin === 'push-location' || bin === 'pushl') {
-      dirStack.push(effCwd);
-      const targetArg = args.find((a) => !a.startsWith('-'));
-      if (targetArg) {
-        const nextDir = canonicalizeTarget(targetArg, effCwd, cfg.homeDir, env);
-        if (nextDir) { effCwd = nextDir; unresolvedDir = false; }
-        else unresolvedDir = true;
-      }
-      continue;
-    }
-    if (bin === 'popd' || bin === 'pop-location' || bin === 'popl') {
-      if (dirStack.length > 0) { effCwd = dirStack.pop(); unresolvedDir = false; }
-      else unresolvedDir = true;
-      continue;
-    }
+    if (stepDirectoryState(bin, args, dirState, cfg, env)) continue;
 
     if (bin !== 'git') continue;
 
-    let repoDir = effCwd;
-    let unresolvedRepoDir = unresolvedDir;
+    let repoDir = dirState.effCwd;
+    let unresolvedRepoDir = dirState.unresolvedDir;
+
+    for (const e of envAssigns) {
+      const m = e.match(/^(?:GIT_DIR|GIT_WORK_TREE)=(.+)$/);
+      if (m) {
+        const nextR = canonicalizeTarget(m[1], repoDir, cfg.homeDir, env);
+        if (nextR) { repoDir = nextR; unresolvedRepoDir = false; }
+        else unresolvedRepoDir = true;
+      }
+    }
+
     let subIdx = 0;
     const globalOptsWithArg = new Set(['-c', '--namespace', '--super-prefix', '--config-env']);
     while (subIdx < args.length) {
@@ -1114,6 +1533,13 @@ function checkDefaultBranch(rawCmd, cwd, cfg, env, depth = 0) {
         if (nextR) { repoDir = nextR; unresolvedRepoDir = false; }
         else unresolvedRepoDir = true;
         subIdx += 2;
+        continue;
+      }
+      if (a.startsWith('-C') && a.length > 2) {
+        const nextR = canonicalizeTarget(a.slice(2), repoDir, cfg.homeDir, env);
+        if (nextR) { repoDir = nextR; unresolvedRepoDir = false; }
+        else unresolvedRepoDir = true;
+        subIdx++;
         continue;
       }
       if ((a === '--work-tree' || a === '--git-dir') && subIdx + 1 < args.length) {
@@ -1136,7 +1562,17 @@ function checkDefaultBranch(rawCmd, cwd, cfg, env, depth = 0) {
       break;
     }
 
-    const sub = (args[subIdx] || '').toLowerCase();
+    const rawSub = args[subIdx] || '';
+    if (rawSub && hasUnexpandedShellVar(rawSub)) {
+      return {
+        rule: 'fail-closed',
+        detail: `unexpanded variable in git subcommand (${rawSub}) is blocked`,
+        why: 'dynamic git subcommands cannot be verified against default-branch protection',
+        how: 'run the plain literal git subcommand directly',
+      };
+    }
+
+    const sub = rawSub.toLowerCase();
     const subArgs = args.slice(subIdx + 1);
 
     // Resolve configured git aliases (e.g. `git ci`, `git p`) when sub is not a known safe built-in
@@ -1219,7 +1655,15 @@ function checkDefaultBranch(rawCmd, cwd, cfg, env, depth = 0) {
       for (let i = 0; i < subArgs.length; i++) {
         const a = subArgs[i];
         if (a === '--') { pos.push(...subArgs.slice(i + 1)); break; }
-        if (a === '--all' || a === '--mirror') { hasAllOrMirror = true; continue; }
+        if (
+          a === '--all' ||
+          a === '--mirror' ||
+          a === '--branches' ||
+          (a.length >= 4 && ('--all'.startsWith(a) || '--mirror'.startsWith(a) || '--branches'.startsWith(a)))
+        ) {
+          hasAllOrMirror = true;
+          continue;
+        }
         if (a === '--tags') { hasTagsOnly = true; continue; }
         if (pushOptsWithArg.has(a)) { i++; continue; }
         if (a.startsWith('-')) continue;
@@ -1229,7 +1673,7 @@ function checkDefaultBranch(rawCmd, cwd, cfg, env, depth = 0) {
       if (hasAllOrMirror) {
         return {
           rule: 'default-branch-push',
-          detail: `git push --all/--mirror is blocked because it can push default branch '${defBranch}'`,
+          detail: `git push --all/--branches/--mirror is blocked because it can push default branch '${defBranch}'`,
           why: 'bulk push flags publish all refs including the protected default branch',
           how: 'push one explicit feature branch instead (git push -u origin feat/<name>)',
         };

@@ -23,7 +23,7 @@ claude plugin install trust-boundary@bndry --scope user
 
 Restart Claude Code afterwards.
 
-`@bndry.dev/trust-boundary` is also packaged for npm (`npm install --save-dev @bndry.dev/trust-boundary && claude --plugin-dir ./node_modules/@bndry.dev/trust-boundary`).
+`@bndry.dev/trust-boundary` is also packaged for npm via [`publish.yml`](../../.github/workflows/publish.yml) on GitHub Release (not yet published to the npm registry; once published: `npm install --save-dev @bndry.dev/trust-boundary && claude --plugin-dir ./node_modules/@bndry.dev/trust-boundary`).
 
 ## Optional configuration
 

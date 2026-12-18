@@ -83,6 +83,17 @@ test("tool.check denies bypass flags and conflicting payloads, and allows clean 
     "$env:HUSKY = '0'; git commit -m x",
     "git config set core.hooksPath /dev/null",
     "git push origin -- +feat/x",
+    "cat <(git commit --no-verify)",
+    "(git commit --no-verify) >/dev/null",
+    "g\\\nit commit --no-\\\nverify",
+    "$'git' commit $'--no-verify'",
+    "bash -ce \"git commit --no-verify\"",
+    "gh api -X DELETE repos/owner/repo/issues/../rulesets",
+    "curl -X DELETE --url=https://api.github.com/repos/owner/repo/rulesets",
+    "curl -X POST https://api.github.com/graphql -d @payload.json",
+    "HUSKY=0 bash -c \"git commit -m msg\"",
+    "GIT_CONFIG_KEY_0=remote.origin.push git push",
+    "git push --force-w=main",
   ]) {
     const res = await checkFn!({}, { tool: "Bash", input: { command: cmd } }, allowNext);
     expect(res.decision).toBe("deny");
