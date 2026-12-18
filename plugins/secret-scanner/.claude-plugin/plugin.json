@@ -1,0 +1,12 @@
+{
+  "name": "secret-scanner",
+  "version": "0.1.0",
+  "license": "MIT",
+  "description": "Fail-closed secret and credential scanner for Claude Code and git hooks: scans real staged and committed git objects, masks all findings, and blocks hook-bypass flags.",
+  "network": {
+    "hosts": []
+  },
+  "author": {
+    "name": "Matt Culliton"
+  }
+}
