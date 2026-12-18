@@ -571,4 +571,92 @@ describe("@bndry.dev/gate-inventory", () => {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("resolves root-anchored paths with ./ or ../ segments from repo or plugin root during transitive scanning", () => {
+    const dir = makeTempRepo({
+      ".bndry-gate-inventory.json": JSON.stringify({
+        gateGlobs: ["sub/*.sh", "gates/*.mjs", "hooks/*.js"],
+      }),
+      ".claude-plugin/plugin.json": JSON.stringify({ name: "root-plugin", version: "0.1.0" }),
+      "hooks/hooks.json": JSON.stringify({ modules: ["./root-parent.js"] }),
+      "hooks/root-parent.js": 'export const cmd = "node ${CLAUDE_PLUGIN_ROOT}/./hooks/root-child.js";\n',
+      "hooks/root-child.js": "export const ok = true;\n",
+      "gates/via-dot.mjs": "console.log('via-dot');\n",
+      "gates/via-dotdot.mjs": "console.log('via-dotdot');\n",
+      "gates/via-abs-dot.mjs": "console.log('via-abs-dot');\n",
+      "gates/escaped.mjs": "console.log('escaped-orphan');\n",
+      "package.json": JSON.stringify({ scripts: { check: "sh sub/caller.sh" } }),
+    });
+    try {
+      const realDir = fs.realpathSync(dir);
+      const absDotGate = `${realDir.replace(/\\/g, "/")}/./gates/via-abs-dot.mjs`;
+      fs.mkdirSync(path.join(dir, "sub"), { recursive: true });
+      fs.writeFileSync(
+        path.join(dir, "sub", "caller.sh"),
+        [
+          "#!/bin/sh",
+          'node "$REPO_ROOT/./gates/via-dot.mjs"',
+          'node "${GITHUB_WORKSPACE}/other/../gates/via-dotdot.mjs"',
+          `node "${absDotGate}"`,
+          'node "$REPO_ROOT/../gates/escaped.mjs"',
+        ].join("\n"),
+        "utf8"
+      );
+
+      const report = checkGateInventory({ root: dir });
+      assert.equal(report.ok, false);
+      assert.deepEqual(
+        report.liveGates.sort(),
+        [
+          "gates/via-abs-dot.mjs",
+          "gates/via-dot.mjs",
+          "gates/via-dotdot.mjs",
+          "hooks/root-child.js",
+          "hooks/root-parent.js",
+          "sub/caller.sh",
+        ]
+      );
+      assert.deepEqual(report.deadGates, ["gates/escaped.mjs"]);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("ignores quoted <<WORD literals when detecting shell heredocs while still honoring real quoted-delimiter heredocs", () => {
+    const dir = makeTempRepo({
+      ".bndry-gate-inventory.json": JSON.stringify({ gateGlobs: ["gates/*.sh"] }),
+      "gates/scanner.sh": [
+        "#!/bin/sh",
+        "grep '<<EOF' README.md",
+        "sh gates/after-single-quote.sh",
+        'echo "<<END"',
+        "sh gates/after-double-quote.sh",
+        "cat <<'REAL_EOF'",
+        "sh gates/inside-real-heredoc.sh",
+        "REAL_EOF",
+        "sh gates/after-real-heredoc.sh",
+      ].join("\n"),
+      "gates/after-single-quote.sh": "#!/bin/sh\nexit 0\n",
+      "gates/after-double-quote.sh": "#!/bin/sh\nexit 0\n",
+      "gates/inside-real-heredoc.sh": "#!/bin/sh\nexit 0\n",
+      "gates/after-real-heredoc.sh": "#!/bin/sh\nexit 0\n",
+      "package.json": JSON.stringify({ scripts: { check: "sh gates/scanner.sh" } }),
+    });
+    try {
+      const report = checkGateInventory({ root: dir });
+      assert.equal(report.ok, false);
+      assert.deepEqual(
+        report.liveGates.sort(),
+        [
+          "gates/after-double-quote.sh",
+          "gates/after-real-heredoc.sh",
+          "gates/after-single-quote.sh",
+          "gates/scanner.sh",
+        ]
+      );
+      assert.deepEqual(report.deadGates, ["gates/inside-real-heredoc.sh"]);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

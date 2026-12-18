@@ -110,6 +110,9 @@ function walkFiles(rootDir, opts = {}) {
   return results;
 }
 
+const HEREDOC_AFTER_OP_RE =
+  /^-?[ \t]*(?:'([A-Za-z_][A-Za-z0-9_-]*)'|"([A-Za-z_][A-Za-z0-9_-]*)"|\\?([A-Za-z_][A-Za-z0-9_-]*))(?=[ \t;|&<>#]|$)/;
+
 export function stripShellComments(text) {
   const lines = text.split(/\r?\n/);
   const outLines = [];
@@ -128,6 +131,7 @@ export function stripShellComments(text) {
     let out = "";
     let inSingle = false;
     let inDouble = false;
+    let pendingHeredocDelim = null;
     for (let i = 0; i < line.length; i++) {
       const ch = line[i];
       if (inSingle) {
@@ -170,13 +174,23 @@ export function stripShellComments(text) {
           break;
         }
       }
+      if (
+        pendingHeredocDelim === null &&
+        ch === "<" &&
+        line[i + 1] === "<" &&
+        line[i + 2] !== "<" &&
+        (i === 0 || line[i - 1] !== "<")
+      ) {
+        const hdMatch = HEREDOC_AFTER_OP_RE.exec(line.slice(i + 2));
+        if (hdMatch) {
+          pendingHeredocDelim = hdMatch[1] || hdMatch[2] || hdMatch[3];
+        }
+      }
       out += ch;
     }
 
-    // Detect shell heredoc opener on the unstripped code portion (e.g. `cat <<EOF`, `cat <<-'END'`)
-    const hdMatch = out.match(/<<-?\s*['"]?([A-Za-z_][A-Za-z0-9_]*)['"]?(?:\s|$)/);
-    if (hdMatch) {
-      heredocDelim = hdMatch[1];
+    if (pendingHeredocDelim !== null) {
+      heredocDelim = pendingHeredocDelim;
     }
     outLines.push(out);
   }
@@ -834,38 +848,45 @@ function resolvePluginRootForSource(absRoot, sourceRelPath) {
 function findReferencedGates(text, sourceRelPath, gateSet, { isRootInvoker = false, rootPosix = "", pluginRoot = null } = {}) {
   const matched = new Set();
   const normalizedText = text.replace(/\\/g, "/");
-  const rootPrefix = rootPosix ? (rootPosix.endsWith("/") ? rootPosix : `${rootPosix}/`) : "";
+  const normRoot = rootPosix ? path.posix.normalize(rootPosix) : "";
+  const rootPrefix = normRoot ? (normRoot.endsWith("/") ? normRoot : `${normRoot}/`) : "";
   const rootPrefixLow = process.platform === "win32" ? rootPrefix.toLowerCase() : rootPrefix;
   const sourceDir = sourceRelPath ? path.posix.dirname(sourceRelPath) : ".";
+
+  const pluginVarRe = /^(?:\$\{CLAUDE_PLUGIN_ROOT\}|\$CLAUDE_PLUGIN_ROOT)\/+/;
+  const repoRootVarRe = /^(?:\$\{(?:GITHUB_WORKSPACE|REPO_ROOT|ROOT)\}|\$(?:GITHUB_WORKSPACE|REPO_ROOT|ROOT))\/+/;
 
   // Extract tokens bounded strictly by non-path delimiters (preserving leading Windows drive prefix C:/...).
   const tokenRe = /(?:^|[\s"'`(\[=:,;|&])((?:[A-Za-z]:\/)?[^\s"'`()[\]=:,;|&<>]+)(?=$|[\s"'`)\],;:&|><])/g;
   let m;
   while ((m = tokenRe.exec(normalizedText)) !== null) {
     let tok = m[1];
+    let rootAnchored = false;
+
     // Resolve ${CLAUDE_PLUGIN_ROOT}/... strictly against the plugin's own directory (never repo root by default)
-    const pluginVarRe = /^(?:\$\{CLAUDE_PLUGIN_ROOT\}|\$CLAUDE_PLUGIN_ROOT)\//;
     if (pluginVarRe.test(tok)) {
       if (pluginRoot === null) continue;
       const tail = tok.replace(pluginVarRe, "");
       tok = pluginRoot ? `${pluginRoot}/${tail}` : tail;
-    } else {
-      // Strip known repo-root variable prefixes (e.g. $GITHUB_WORKSPACE/..., $REPO_ROOT/...)
-      tok = tok.replace(
-        /^(?:\$\{(?:GITHUB_WORKSPACE|REPO_ROOT|ROOT)\}|\$(?:GITHUB_WORKSPACE|REPO_ROOT|ROOT))\//,
-        ""
-      );
-    }
-    // Strip exact absolute repo root prefix if present
-    if (rootPrefix) {
-      const cmp = process.platform === "win32" ? tok.toLowerCase() : tok;
+      rootAnchored = true;
+    } else if (repoRootVarRe.test(tok)) {
+      // Strip known repo-root variable prefixes (e.g. $GITHUB_WORKSPACE/..., $REPO_ROOT/..., $ROOT/...)
+      tok = tok.replace(repoRootVarRe, "");
+      rootAnchored = true;
+    } else if (rootPrefix && (tok.startsWith("/") || /^[A-Za-z]:\//.test(tok))) {
+      // Normalize absolute path segments (., .., //) before comparing against the canonical repo root prefix
+      const normAbs = path.posix.normalize(tok);
+      const cmp = process.platform === "win32" ? normAbs.toLowerCase() : normAbs;
       if (cmp.startsWith(rootPrefixLow)) {
-        tok = tok.slice(rootPrefix.length);
+        tok = normAbs.slice(rootPrefix.length);
+        rootAnchored = true;
+      } else {
+        tok = normAbs;
       }
     }
 
     let resolved = null;
-    if (tok.startsWith("./") || tok.startsWith("../")) {
+    if (!rootAnchored && (tok.startsWith("./") || tok.startsWith("../"))) {
       if (isRootInvoker) {
         resolved = normalizeRelPath(path.posix.normalize(tok));
       } else if (sourceRelPath) {
