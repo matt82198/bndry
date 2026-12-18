@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import childProcess, { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
+import { PassThrough } from 'node:stream';
 import { test } from 'node:test';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import {
   CAPABILITIES,
@@ -15,12 +17,13 @@ import {
   evaluateClaims,
   evaluateMeasuredCap,
   evaluateStop,
+  lsRemoteBranchOf,
   register,
 } from './hooks/register.js';
-import { handleStopPayload, loadConfig, replayTranscript, resolveProjectRoot, sessionRepo } from './hooks/cli.mjs';
+import { handleStopPayload, loadConfig, readHookStdin, replayTranscript, resolveProjectRoot, sessionRepo } from './hooks/cli.mjs';
 
 const PLUGIN_DIR = path.dirname(fileURLToPath(import.meta.url));
-const REGISTER_JS = path.join(PLUGIN_DIR, 'hooks', 'cli.mjs');
+const CLI_MJS = path.join(PLUGIN_DIR, 'hooks', 'cli.mjs');
 
 function withTempDir(fn) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'claim-binding-test-'));
@@ -45,7 +48,7 @@ function writeTranscript(dir, entries, name = 'session.jsonl') {
 }
 
 function runHook(stdinText, envExtra = {}) {
-  return spawnSync(process.execPath, [REGISTER_JS], {
+  return spawnSync(process.execPath, [CLI_MJS], {
     input: stdinText,
     encoding: 'utf8',
     env: { ...process.env, ...envExtra },
@@ -208,7 +211,7 @@ test('CLI --replay reports line numbers for unsupported claims and respects --no
     ];
     const file = writeTranscript(dir, entries, 'replay.jsonl');
 
-    const resJson = spawnSync(process.execPath, [REGISTER_JS, '--replay', file, '--json'], { encoding: 'utf8', windowsHide: true });
+    const resJson = spawnSync(process.execPath, [CLI_MJS, '--replay', file, '--json'], { encoding: 'utf8', windowsHide: true });
     assert.equal(resJson.status, 0, resJson.stderr);
     const parsed = JSON.parse(resJson.stdout);
     assert.equal(parsed.assistant_text_blocks, 4);
@@ -219,12 +222,12 @@ test('CLI --replay reports line numbers for unsupported claims and respects --no
       [8, 'measured-cap', 'missing'],
     ]);
 
-    const resText = spawnSync(process.execPath, [REGISTER_JS, '--replay', file], { encoding: 'utf8', windowsHide: true });
+    const resText = spawnSync(process.execPath, [CLI_MJS, '--replay', file], { encoding: 'utf8', windowsHide: true });
     assert.equal(resText.status, 0);
     assert.match(resText.stdout, /line 4 \[claim-binding\/contradicted\]/);
     assert.match(resText.stdout, /line 8 \[measured-cap\/missing\]/);
 
-    const resNoCap = spawnSync(process.execPath, [REGISTER_JS, '--replay', file, '--no-measured-cap', '--json'], { encoding: 'utf8', windowsHide: true });
+    const resNoCap = spawnSync(process.execPath, [CLI_MJS, '--replay', file, '--no-measured-cap', '--json'], { encoding: 'utf8', windowsHide: true });
     assert.equal(resNoCap.status, 0);
     const parsedNoCap = JSON.parse(resNoCap.stdout);
     assert.equal(parsedNoCap.hits.length, 1);
@@ -539,7 +542,7 @@ test('P1 #9 & P2 #1-#3: directory transcript_path fails closed, per-session loop
     const shortTranscript = writeTranscript(cfgDir, [
       { type: 'assistant', message: { content: [{ type: 'text', text: 'Verified.' }] } },
     ], 'short.jsonl');
-    const repRes = spawnSync(process.execPath, [REGISTER_JS, '--replay', shortTranscript, '--json'], {
+    const repRes = spawnSync(process.execPath, [CLI_MJS, '--replay', shortTranscript, '--json'], {
       cwd: cfgDir,
       encoding: 'utf8',
       windowsHide: true,
@@ -766,11 +769,30 @@ test('Verdict P2 #2: loadConfig rejects wrongly typed or out-of-range values and
   });
 });
 
-test('Verdict P2 #3 & #4: canonical repo-root config/stateDir across subdirs & symlinks, zero-spawn & lazy sessionRepo', () => {
-  // Verify cli.mjs does not import child_process at all.
-  const cliSrc = fs.readFileSync(REGISTER_JS, 'utf8');
-  assert.equal(/child_process/.test(cliSrc), false, 'cli.mjs must not import child_process');
+function withForbiddenChildProcess(fn) {
+  const methods = ['spawn', 'spawnSync', 'exec', 'execSync', 'execFile', 'execFileSync', 'fork'];
+  const originals = new Map();
+  let spawnCalls = 0;
+  for (const name of methods) {
+    originals.set(name, childProcess[name]);
+    childProcess[name] = (...args) => {
+      spawnCalls += 1;
+      throw new Error(`unexpected child_process.${name} call: ${JSON.stringify(args[0])}`);
+    };
+  }
+  syncBuiltinESMExports();
+  try {
+    fn();
+  } finally {
+    for (const [name, orig] of originals.entries()) {
+      childProcess[name] = orig;
+    }
+    syncBuiltinESMExports();
+  }
+  return spawnCalls;
+}
 
+test('Verdict P2 #3 & #4: canonical repo-root config/stateDir across subdirs & symlinks, zero-spawn & lazy sessionRepo', () => {
   withTempDir((dir) => {
     const repo = path.join(dir, 'my-repo');
     const sub = path.join(repo, 'packages', 'sub');
@@ -847,6 +869,64 @@ test('Verdict P2 #3 & #4: canonical repo-root config/stateDir across subdirs & s
     }
     const avgMs = (performance.now() - t0) / 50;
     assert.ok(avgMs < 5, `expected average handleStopPayload < 5ms, got ${avgMs.toFixed(2)}ms`);
+
+    // Runtime zero-spawn guarantee (in-process): stubbing every child_process launcher must see 0 calls.
+    const inProcessSpawns = withForbiddenChildProcess(() => {
+      assert.equal(resolveProjectRoot(sub), rootReal);
+      assert.equal(loadConfig(sub, {}).measuredCap, false);
+      assert.equal(sessionRepo(sub), 'acme/widget');
+      assert.equal(sessionRepo(wt), 'acme/widget');
+      const stopRes = handleStopPayload({
+        hook_event_name: 'Stop',
+        session_id: 's-nospawn-inproc',
+        cwd: sub,
+        transcript_path: transcript,
+        last_assistant_message: 'PR #77 is merged.',
+      }, { env: {} });
+      assert.equal(stopRes.action, 'block');
+      assert.equal(replayTranscript(transcript).flagged, 0);
+    });
+    assert.equal(inProcessSpawns, 0, 'in-process helpers must not invoke child_process');
+
+    // Runtime zero-spawn guarantee (CLI subprocess via --import preload before cli.mjs loads).
+    const preloadPath = path.join(dir, 'forbid-spawn.mjs');
+    fs.writeFileSync(preloadPath, [
+      "import cp from 'node:child_process';",
+      "import { syncBuiltinESMExports } from 'node:module';",
+      "for (const m of ['spawn', 'spawnSync', 'exec', 'execSync', 'execFile', 'execFileSync', 'fork']) {",
+      "  cp[m] = () => { throw new Error(`unexpected child_process.${m} call`); };",
+      '}',
+      'syncBuiltinESMExports();',
+      '',
+    ].join('\n'), 'utf8');
+    const preloadUrl = pathToFileURL(preloadPath).href;
+
+    const cliReplay = spawnSync(
+      process.execPath,
+      ['--import', preloadUrl, CLI_MJS, '--replay', transcript, '--json'],
+      { cwd: sub, encoding: 'utf8', windowsHide: true },
+    );
+    assert.equal(cliReplay.status, 0, `CLI --replay must not spawn child processes: ${cliReplay.stderr}`);
+    assert.equal(JSON.parse(cliReplay.stdout).flagged, 0);
+
+    const cliStop = spawnSync(
+      process.execPath,
+      ['--import', preloadUrl, CLI_MJS],
+      {
+        cwd: sub,
+        input: JSON.stringify({
+          hook_event_name: 'Stop',
+          session_id: 's-nospawn-cli',
+          cwd: sub,
+          transcript_path: transcript,
+          last_assistant_message: 'PR #78 is merged.',
+        }),
+        encoding: 'utf8',
+        windowsHide: true,
+      },
+    );
+    assert.equal(cliStop.status, 0, `CLI Stop hook must not spawn child processes: ${cliStop.stderr}`);
+    assert.equal(JSON.parse(cliStop.stdout).decision, 'block');
   });
 });
 
@@ -909,4 +989,148 @@ test('Verdict P2 #5, #6, #7, #8: lone & rejection, strict ghPr, branch token fil
   }
   const withPrompt = [{ type: 'user', message: { content: 'Check PR 42' } }, ...oldMerged];
   assert.equal(evaluateClaims('PR #42 is merged.', withPrompt, { window: 0, turnWindowMax: 0 }).length, 1);
+});
+
+// ============================================================================
+// 12. Round 3 seat-verdict regressions (R-PATHS ls-remote, UTF-8 stdin, dotted branches, multi-PR reads)
+// ============================================================================
+
+test('Verdict R-PATHS: ls-remote push binding requires origin (or matching origin URL) and rejects local/other remotes', () => {
+  const rejected = [
+    'git ls-remote . feat/auth',
+    'git ls-remote ./local feat/auth',
+    'git ls-remote /tmp/repo feat/auth',
+    'git ls-remote file:///tmp/repo feat/auth',
+    'git ls-remote upstream feat/auth',
+    'git ls-remote --upload-pack origin .',
+  ];
+  for (const cmd of rejected) {
+    const res = evaluateClaims(
+      'Branch feat/auth is pushed to origin.',
+      makeToolTurn('ls-bad', cmd, 'abc1234\trefs/heads/feat/auth'),
+      { defaultRepo: 'acme/widget' },
+    );
+    assert.equal(res.length, 1, `expected missing for non-origin ls-remote: ${cmd}`);
+    assert.equal(res[0].reason, 'missing', `expected missing reason for: ${cmd}`);
+  }
+
+  // Different GitHub repo URL is rejected even with defaultRepo set.
+  assert.equal(
+    evaluateClaims(
+      'Branch feat/auth is pushed to origin.',
+      makeToolTurn('ls-other-url', 'git ls-remote https://github.com/other/repo.git feat/auth', 'abc1234\trefs/heads/feat/auth'),
+      { defaultRepo: 'acme/widget' },
+    ).length,
+    1,
+  );
+
+  // Equivalent origin spellings bind cleanly.
+  const accepted = [
+    'git ls-remote origin feat/auth',
+    'git ls-remote --heads origin refs/heads/feat/auth',
+    'cd sub && git ls-remote origin feat/auth',
+    'git ls-remote https://github.com/acme/widget.git feat/auth',
+    'git ls-remote git@github.com:acme/widget.git feat/auth',
+  ];
+  for (const cmd of accepted) {
+    assert.equal(
+      evaluateClaims(
+        'Branch feat/auth is pushed to origin.',
+        makeToolTurn('ls-ok', cmd, 'abc1234\trefs/heads/feat/auth'),
+        { defaultRepo: 'acme/widget' },
+      ).length,
+      0,
+      `expected bound for origin ls-remote: ${cmd}`,
+    );
+  }
+  assert.equal(lsRemoteBranchOf('git ls-remote . feat/auth'), null);
+  assert.equal(lsRemoteBranchOf('git ls-remote origin feat/auth'), 'feat/auth');
+});
+
+test('Verdict P2: readHookStdin preserves multi-byte UTF-8 characters split across stream chunks', async () => {
+  const message = 'PR #42 — 🚀 clean notes';
+  const payload = JSON.stringify({
+    hook_event_name: 'Stop',
+    session_id: 's-utf8',
+    transcript_path: 't.jsonl',
+    last_assistant_message: message,
+  });
+  const buf = Buffer.from(payload, 'utf8');
+  const emDashAt = buf.indexOf(Buffer.from('—', 'utf8'));
+  const rocketAt = buf.indexOf(Buffer.from('🚀', 'utf8'));
+  assert.ok(emDashAt > 0 && rocketAt > emDashAt);
+
+  const stream = new PassThrough();
+  const promise = readHookStdin({ input: stream, timeoutMs: 2000 });
+  stream.write(buf.subarray(0, emDashAt + 1));
+  stream.write(buf.subarray(emDashAt + 1, rocketAt + 2));
+  stream.end(buf.subarray(rocketAt + 2));
+
+  const res = await promise;
+  assert.equal(res.outcome, 'data');
+  assert.equal(res.raw.includes('\uFFFD'), false, 'split UTF-8 chunks must not produce replacement chars');
+  assert.equal(JSON.parse(res.raw).last_assistant_message, message);
+});
+
+test('Verdict P2: statusSbBound accepts branch names with dots while still rejecting ahead or mismatched upstream', () => {
+  assert.equal(
+    evaluateClaims(
+      'Branch release/1.0 is pushed to origin.',
+      makeToolTurn('sb1', 'git status -sb', '## release/1.0...origin/release/1.0'),
+    ).length,
+    0,
+  );
+  assert.equal(
+    evaluateClaims(
+      'Branch `v0.1.0` is pushed to origin.',
+      makeToolTurn('sb2', 'git status -sb', '## v0.1.0...origin/v0.1.0'),
+    ).length,
+    0,
+  );
+  assert.equal(
+    evaluateClaims(
+      'Branch release/1.0 is pushed to origin.',
+      makeToolTurn('sb3', 'git status -sb', '## release/1.0...origin/release/1.0 [ahead 1]'),
+    ).length,
+    1,
+  );
+  assert.equal(
+    evaluateClaims(
+      'Branch release/1.0 is pushed to origin.',
+      makeToolTurn('sb4', 'git status -sb', '## release/1.0...origin/release/2.0'),
+    ).length,
+    1,
+  );
+});
+
+test('Verdict P2: single gh run list or git rev-list output binds multiple PRs while still preventing duplicate bare PR reuse', () => {
+  const head41 = makeToolTurn('h41', 'gh pr view 41 --json headRefOid', '{"headRefOid":"1111111aaaaaaa"}');
+  const head42 = makeToolTurn('h42', 'gh pr view 42 --json headRefOid', '{"headRefOid":"2222222bbbbbbb"}');
+  const runs = makeToolTurn(
+    'r-all',
+    'gh run list --json headSha,conclusion',
+    '[{"headSha":"1111111aaaaaaa","conclusion":"SUCCESS"},{"headSha":"2222222bbbbbbb","conclusion":"SUCCESS"}]',
+  );
+  assert.equal(
+    evaluateClaims('CI checks on PR #41 and PR #42 are green.', [...head41, ...head42, ...runs]).length,
+    0,
+  );
+
+  const revBoth = makeToolTurn(
+    'rev-all',
+    'git rev-list --left-right --count 1111111aaaaaaa...2222222bbbbbbb',
+    '0\t0',
+  );
+  assert.equal(
+    evaluateClaims('PR #41 and PR #42 are synced.', [...head41, ...head42, ...revBoth]).length,
+    0,
+  );
+
+  // Duplicate bare PR #41 across separate sentences still cannot double-dip the single run read.
+  const dup = evaluateClaims(
+    'CI checks on PR #41 are green. Also CI checks on PR #41 are green.',
+    [...head41, ...runs],
+  );
+  assert.equal(dup.length, 1);
+  assert.equal(dup[0].reason, 'missing');
 });

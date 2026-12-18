@@ -159,3 +159,55 @@ test("round 3 regressions: deployRun failures & dry-run/draft, lone &, branch to
   expect(evaluateClaims("PR #42 is merged.", oldMerged, { window: -5 }).length).toBe(1);
   expect(evaluateClaims("PR #42 is merged.", oldMerged, { window: "abc" }).length).toBe(1);
 });
+
+test("round 4 regressions: ls-remote origin check, dotted branches in status -sb, multi-PR ghRuns/revList reads", () => {
+  // R-PATHS: ls-remote rejects local paths, other remotes, and value-taking flags.
+  for (const cmd of [
+    "git ls-remote . feat/auth",
+    "git ls-remote /tmp/repo feat/auth",
+    "git ls-remote upstream feat/auth",
+    "git ls-remote --upload-pack origin .",
+  ]) {
+    expect(
+      evaluateClaims(
+        "Branch feat/auth is pushed to origin.",
+        makeToolTurn("ls-bad", cmd, "abc1234\trefs/heads/feat/auth"),
+        { defaultRepo: "acme/widget" },
+      ).length,
+    ).toBe(1);
+  }
+  expect(
+    evaluateClaims(
+      "Branch feat/auth is pushed to origin.",
+      makeToolTurn("ls-url-ok", "git ls-remote https://github.com/acme/widget.git feat/auth", "abc1234\trefs/heads/feat/auth"),
+      { defaultRepo: "acme/widget" },
+    ).length,
+  ).toBe(0);
+
+  // Dotted branch names in git status -sb.
+  expect(
+    evaluateClaims(
+      "Branch release/1.0 is pushed to origin.",
+      makeToolTurn("sb1", "git status -sb", "## release/1.0...origin/release/1.0"),
+    ).length,
+  ).toBe(0);
+  expect(
+    evaluateClaims(
+      "Branch release/1.0 is pushed to origin.",
+      makeToolTurn("sb2", "git status -sb", "## release/1.0...origin/release/1.0 [ahead 1]"),
+    ).length,
+  ).toBe(1);
+
+  // Shared gh run list / git rev-list output binds distinct PRs while preventing duplicate bare PR reuse.
+  const head41 = makeToolTurn("h41", "gh pr view 41 --json headRefOid", '{"headRefOid":"1111111aaaaaaa"}');
+  const head42 = makeToolTurn("h42", "gh pr view 42 --json headRefOid", '{"headRefOid":"2222222bbbbbbb"}');
+  const runs = makeToolTurn(
+    "r-all",
+    "gh run list --json headSha,conclusion",
+    '[{"headSha":"1111111aaaaaaa","conclusion":"SUCCESS"},{"headSha":"2222222bbbbbbb","conclusion":"SUCCESS"}]',
+  );
+  expect(evaluateClaims("CI checks on PR #41 and PR #42 are green.", [...head41, ...head42, ...runs]).length).toBe(0);
+  const revBoth = makeToolTurn("rev-all", "git rev-list --left-right --count 1111111aaaaaaa...2222222bbbbbbb", "0\t0");
+  expect(evaluateClaims("PR #41 and PR #42 are synced.", [...head41, ...head42, ...revBoth]).length).toBe(0);
+  expect(evaluateClaims("CI checks on PR #41 are green. Also CI checks on PR #41 are green.", [...head41, ...runs]).length).toBe(1);
+});

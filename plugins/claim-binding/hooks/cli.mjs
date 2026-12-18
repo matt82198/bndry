@@ -5,6 +5,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath } from 'node:url';
 
 import {
@@ -44,6 +45,7 @@ export function readHookStdin({ timeoutMs, input = process.stdin, env = process.
       : STDIN_TIMEOUT_DEFAULT_MS;
 
   return new Promise((resolve) => {
+    const decoder = new StringDecoder('utf8');
     let raw = '';
     let settled = false;
     let timer = null;
@@ -60,10 +62,14 @@ export function readHookStdin({ timeoutMs, input = process.stdin, env = process.
     };
 
     const onData = (chunk) => {
-      raw += typeof chunk === 'string' ? chunk : chunk.toString('utf8');
-      if (hasCompleteJsonObject(raw)) finish('data', raw);
+      raw += typeof chunk === 'string' ? chunk : decoder.write(chunk);
+      if (hasCompleteJsonObject(raw)) {
+        raw += decoder.end();
+        finish('data', raw);
+      }
     };
     const onEnd = () => {
+      raw += decoder.end();
       if (raw.trim().length > 0) finish('data', raw);
       else finish('eof-empty', '');
     };

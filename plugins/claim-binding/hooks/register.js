@@ -442,15 +442,41 @@ const STATEMENT_BREAK = /[;&|\n\r`$()<>]/;
 const PUSH_STATUS_RE = /^git\s+(?:-C\s+\S+\s+)?status\b[^\n;&|]*(?:\s-sb\b|\s-bs\b|\s-s\s+-b\b|\s-b\s+-s\b|\s--short\s+--branch\b|\s--branch\s+--short\b)/;
 const PUSH_REV_PARSE_RE = /^git\s+(?:-C\s+\S+\s+)?rev-parse\b[^\n;&|]*\borigin\//;
 
-export function lsRemoteBranchOf(command) {
-  const text = String(command ?? '').trim();
-  if (STATEMENT_BREAK.test(text)) return null;
-  const m = LS_REMOTE_RE.exec(text);
+const LS_REMOTE_BOOL_FLAGS = new Set(['--heads', '-h', '--tags', '-t', '--refs', '--quiet', '-q', '--exit-code', '--symref']);
+
+function remoteMatchesOrigin(remote, getDefaultRepo) {
+  if (!remote) return false;
+  if (remote === 'origin') return true;
+  if (/^(?:\.{1,2}(?:[\\/]|$)|[\\/]|[A-Za-z]:[\\/]|~[\\/]|file:)/i.test(remote)) return false;
+  const remoteRepo = repoFromRemote(remote);
+  if (!remoteRepo) return false;
+  const def = typeof getDefaultRepo === 'function' ? getDefaultRepo() : getDefaultRepo;
+  return Boolean(def) && remoteRepo === normRepo(def);
+}
+
+export function lsRemoteBranchOf(command, getDefaultRepo = null) {
+  const unwrapped = unwrapSingleCommand(command);
+  if (!unwrapped || STATEMENT_BREAK.test(unwrapped)) return null;
+  const m = LS_REMOTE_RE.exec(unwrapped);
   if (!m) return null;
-  const args = m[1].trim().split(/\s+/)
-    .map((a) => a.replace(/^(["'])(.*)\1$/, '$2'))
-    .filter((a) => a && !a.startsWith('-'));
-  return args.length >= 2 ? args[1].replace(/^refs\/heads\//, '') : null;
+  const rawTokens = m[1].trim().match(/(?:'[^']*'|"(?:\\.|[^"\\])*"|[^\s'"]+)/g) || [];
+  const positional = [];
+  for (const rawTok of rawTokens) {
+    const tok = rawTok.replace(/^(["'])(.*)\1$/, '$2');
+    if (!tok) continue;
+    if (tok === '--') continue;
+    if (tok.startsWith('-')) {
+      if (!LS_REMOTE_BOOL_FLAGS.has(tok)) return null;
+      continue;
+    }
+    positional.push(tok);
+  }
+  if (positional.length < 2) return null;
+  const [remote, refspec] = positional;
+  if (!remoteMatchesOrigin(remote, getDefaultRepo)) return null;
+  if (/^refs\/tags\//.test(refspec) || refspec.includes('*')) return null;
+  const branch = refspec.replace(/^refs\/heads\//, '');
+  return branch || null;
 }
 
 const COMMON_SINGLE_BRANCHES = new Set(['main', 'master', 'develop', 'dev', 'staging', 'production', 'trunk']);
@@ -509,11 +535,11 @@ function escapeRegExp(s) {
   return String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-function lsRemoteBoundForBranch(t, results, branch, errored) {
+function lsRemoteBoundForBranch(t, results, branch, errored, getDefaultRepo) {
   if (errored.has(t.id)) return false;
   const raw = results.get(t.id);
   if (typeof raw !== 'string') return false;
-  const cmdBranch = lsRemoteBranchOf(t.command);
+  const cmdBranch = lsRemoteBranchOf(t.command, getDefaultRepo);
   if (!cmdBranch) return false;
   if (branch && cmdBranch !== branch) return false;
   const target = branch || cmdBranch;
@@ -527,7 +553,7 @@ function statusSbBound(t, results, branch, errored) {
   if (!cmd || !PUSH_STATUS_RE.test(cmd)) return false;
   const raw = results.get(t.id);
   if (typeof raw !== 'string') return false;
-  const m = /^##\s+([^\s.]+)\.\.\.(\S+)(.*)$/m.exec(raw);
+  const m = /^##\s+(\S+?)\.\.\.(\S+)(.*)$/m.exec(raw);
   if (!m) return false;
   if (/\[[^\]]*\b(?:ahead|diverged|gone)\b[^\]]*\]/i.test(m[3])) return false;
   if (m[2] !== `origin/${m[1]}`) return false;
@@ -588,28 +614,28 @@ function pushHeadBinding(t, results, errored) {
   return typeof raw === 'string' && headShasOf(cmd, raw).length > 0;
 }
 
-function toolBindsBranch(t, results, branch, errored) {
+function toolBindsBranch(t, results, branch, errored, getDefaultRepo) {
   if (t.name !== 'Bash' && t.name !== 'PowerShell') return false;
-  return lsRemoteBoundForBranch(t, results, branch, errored)
+  return lsRemoteBoundForBranch(t, results, branch, errored, getDefaultRepo)
     || statusSbBound(t, results, branch, errored)
     || revParsePushBound(t, results, branch, errored)
     || fetchRevListPushBound(t, results, branch, errored);
 }
 
-function toolBindsAnyPush(t, results, errored) {
+function toolBindsAnyPush(t, results, errored, getDefaultRepo) {
   if (t.name !== 'Bash' && t.name !== 'PowerShell') return false;
-  return lsRemoteBoundForBranch(t, results, null, errored)
+  return lsRemoteBoundForBranch(t, results, null, errored, getDefaultRepo)
     || statusSbBound(t, results, null, errored)
     || revParsePushBound(t, results, null, errored)
     || fetchRevListPushBound(t, results, null, errored)
     || pushHeadBinding(t, results, errored);
 }
 
-const pushBound = (windowTools, results, claimed, errored) => {
+const pushBound = (windowTools, results, claimed, errored, getDefaultRepo) => {
   if (claimed.length > 0) {
-    return claimed.every((branch) => windowTools.some((t) => toolBindsBranch(t, results, branch, errored)));
+    return claimed.every((branch) => windowTools.some((t) => toolBindsBranch(t, results, branch, errored, getDefaultRepo)));
   }
-  return windowTools.some((t) => toolBindsAnyPush(t, results, errored));
+  return windowTools.some((t) => toolBindsAnyPush(t, results, errored, getDefaultRepo));
 };
 
 export function pushClaimsOf(prose) {
@@ -941,13 +967,13 @@ export function evaluateClaims(finalText, priorEntries, opts = {}) {
         if (kinds.includes('ghRuns') && commandMatchesKind('ghRuns', t.command)) {
           const raw = results.get(t.id);
           if (typeof raw === 'string' && runBindsHead(t.command, raw, claim)) {
-            hits.push({ k: 'ghRuns', r: raw, isErr, read: t.id });
+            hits.push({ k: 'ghRuns', r: raw, isErr, read: `${t.id}|${prLabel(claim.num, claim.repo)}` });
             continue;
           }
         }
         if (kinds.includes('revList') && revListBindsSha(word, t.command, claim, sentence)) {
           const raw = results.get(t.id);
-          if (typeof raw === 'string') hits.push({ k: 'revList', r: raw, isErr, read: t.id });
+          if (typeof raw === 'string') hits.push({ k: 'revList', r: raw, isErr, read: `${t.id}|${prLabel(claim.num, claim.repo)}` });
           continue;
         }
         if (kinds.includes('testRun') && t.refs.length === 0 && commandMatchesKind('testRun', t.command)) {
@@ -1045,7 +1071,7 @@ export function evaluateClaims(finalText, priorEntries, opts = {}) {
     const span = sentenceSpan(prose, push.start, push.end);
     const origSentence = finalText.slice(offset, offset + span.length);
     const claimed = claimedBranchesOf(origSentence);
-    if (!pushBound(windowTools, results, claimed, errored)) {
+    if (!pushBound(windowTools, results, claimed, errored, getDefaultRepo)) {
       const item = {
         rule: 'claim-binding',
         word: push.word,
