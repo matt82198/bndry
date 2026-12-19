@@ -139,3 +139,60 @@ test('pack-verify rejects optionalDependencies, peerDependencies, and bundledDep
     rmSync(tempRoot, { recursive: true, force: true, maxRetries: 3 });
   }
 });
+
+test('pack-verify packs and verifies every marketplace plugin including multi-file and .test.mjs packages', () => {
+  const outDir = mkdtempSync(join(tmpdir(), 'bndry-verify-all-'));
+  try {
+    const res = spawnSync(process.execPath, [join(ROOT, 'scripts', 'pack-verify.mjs'), '--out-dir', outDir], {
+      cwd: ROOT,
+      encoding: 'utf8',
+    });
+    assert.equal(res.status, 0, `pack-verify must pass for all listed plugins:\n${res.stdout}\n${res.stderr}`);
+    const manifest = JSON.parse(readFileSync(join(outDir, 'manifest.json'), 'utf8'));
+    const expectedNames = listed.map(name => readJson('plugins', name, 'package.json').name).sort();
+    assert.deepEqual(manifest.map(entry => entry.name).sort(), expectedNames);
+    const sumsText = readFileSync(join(outDir, 'SHA256SUMS.txt'), 'utf8');
+    for (const entry of manifest) {
+      const dirName = entry.name.split('/').pop();
+      const pkg = readJson('plugins', dirName, 'package.json');
+      const expectedFiles = [...new Set(['LICENSE', 'README.md', 'package.json', ...pkg.files])].sort();
+      assert.match(entry.sha256, /^[0-9a-f]{64}$/);
+      assert.ok(sumsText.includes(`${entry.sha256}  ${entry.file}`), `SHA256SUMS.txt missing ${entry.file}`);
+      assert.deepEqual(entry.files, expectedFiles, `${entry.name} packed files must match package.json files`);
+      assert.ok(!entry.files.some(f => /\.test\.[cm]?[jt]s$/.test(f)), `${entry.name} must not pack test files`);
+    }
+  } finally {
+    rmSync(outDir, { recursive: true, force: true, maxRetries: 3 });
+  }
+});
+
+test('pack-verify fails closed when a plugin omits required files or packs a test file', () => {
+  const tempRoot = mkdtempSync(join(tmpdir(), 'bndry-verify-files-'));
+  try {
+    cpSync(join(ROOT, '.claude-plugin'), join(tempRoot, '.claude-plugin'), { recursive: true });
+    cpSync(join(ROOT, 'plugins'), join(tempRoot, 'plugins'), { recursive: true });
+    mkdirSync(join(tempRoot, 'scripts'), { recursive: true });
+    cpSync(join(ROOT, 'scripts', 'pack-verify.mjs'), join(tempRoot, 'scripts', 'pack-verify.mjs'));
+    cpSync(join(ROOT, 'LICENSE'), join(tempRoot, 'LICENSE'));
+
+    const pkgPath = join(tempRoot, 'plugins', 'hook-guidance', 'package.json');
+    const basePkg = JSON.parse(readFileSync(pkgPath, 'utf8'));
+    const badCases = [
+      ['missing-required', basePkg.files.filter(f => f !== 'hooks/register.js'), 'missing required entries'],
+      ['packed-test', [...basePkg.files, 'guidance.test.ts'], 'must not include test files'],
+    ];
+    for (const [label, files, expectedErr] of badCases) {
+      writeFileSync(pkgPath, JSON.stringify({ ...basePkg, files }, null, 2) + '\n');
+      const outDir = join(tempRoot, `out-${label}`);
+      const res = spawnSync(process.execPath, [join(tempRoot, 'scripts', 'pack-verify.mjs'), '--out-dir', outDir], {
+        cwd: tempRoot,
+        encoding: 'utf8',
+      });
+      assert.notEqual(res.status, 0, `${label}: pack-verify must fail closed`);
+      assert.ok(res.stderr.includes(expectedErr), `${label}: expected stderr to include ${expectedErr}, got:\n${res.stderr}`);
+      assert.equal(existsSync(join(outDir, 'manifest.json')), false, `${label}: manifest.json must not be written`);
+    }
+  } finally {
+    rmSync(tempRoot, { recursive: true, force: true, maxRetries: 3 });
+  }
+});
