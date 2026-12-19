@@ -90,6 +90,26 @@ test("pure core: sha256Hex, deterministic session ab bucketing, safe slicing, wr
     config: readCfg.config,
     sessionId: "s1",
   }).decision).toBe("allow");
+  expect(evaluateReadDecision({
+    filePath: "/repo/alias-no-ext",
+    realFilePath: "/repo/diagram.png",
+    sizeBytes: 2000,
+    lineCountVal: 0,
+    limit: undefined,
+    offset: undefined,
+    config: readCfg.config,
+    sessionId: "s1",
+  }).decision).toBe("allow");
+  expect(evaluateReadDecision({
+    filePath: "/repo/fake.png",
+    realFilePath: "/repo/big.log",
+    sizeBytes: 2000,
+    lineCountVal: 0,
+    limit: undefined,
+    offset: undefined,
+    config: readCfg.config,
+    sessionId: "s1",
+  }).decision).toBe("deny");
 });
 
 test("plugin tool.call archives via $ API and falls back inline on hash mismatch", async () => {

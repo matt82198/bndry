@@ -13,6 +13,7 @@ import {
   OUTPUT_CAP_HINT,
   READ_CAP_HINT,
   assignArm,
+  evaluateReadDecision,
   parseOutputCapConfig,
   parseReadCapConfig,
   register,
@@ -549,17 +550,23 @@ test('PreToolUse Read cap enforces byte ceilings, bounded limits, extensions, an
     fs.symlinkSync(realSub, linkSub, 'junction');
     assert.equal(askRead(path.join(linkSub, 'huge.log')).status, 2, 'junction alias to large file must be denied');
 
-    // File symlink with exempt extension (.png -> huge.log) must also be denied when OS permits file symlinks.
+    // File symlink with exempt extension (.png -> huge.log) must also be denied, while
+    // a symlink with non-exempt extension (.log -> image.png) must be allowed when OS permits file symlinks.
+    const realPngFile = path.join(realSub, 'diagram.png');
+    fs.writeFileSync(realPngFile, 'p'.repeat(2000));
     const pngAlias = path.join(cwd, 'alias.png');
+    const logToPngAlias = path.join(cwd, 'diagram-alias.log');
     let createdFileSymlink = false;
     try {
       fs.symlinkSync(realLog, pngAlias, 'file');
+      fs.symlinkSync(realPngFile, logToPngAlias, 'file');
       createdFileSymlink = true;
     } catch {
       // Unprivileged Windows environments may reject file symlinks with EPERM; covered deterministically below.
     }
     if (createdFileSymlink) {
       assert.equal(askRead(pngAlias).status, 2, 'file symlink alias.png -> huge.log must be denied');
+      assert.equal(askRead(logToPngAlias).status, 0, 'file symlink diagram-alias.log -> diagram.png must be allowed');
     }
 
     // Malformed array stdin fails closed on both stdout JSON and stderr.
@@ -695,15 +702,21 @@ test('processPreToolUseRead defers line-counting until over_cap denial and enfor
     assert.equal(readCount, 1, 'over_cap denial counts lines once');
     assert.match(denied.reason, /20 lines/);
 
-    // Deterministic realpath mismatch: spelled .png and exempt README.md resolving to huge.log must be denied.
+    // Deterministic realpath mismatch:
+    // - spelled .png / exempt README.md resolving to huge.log must be denied.
+    // - spelled missing/non-exempt extension resolving to real image.png must be allowed without reading file bytes.
     const aliasPng = path.join(cwd, 'disguised.png');
     const aliasReadme = path.join(cwd, 'sub', 'README.md');
+    const aliasNoExt = path.join(cwd, 'diagram-alias');
+    const aliasLogToPng = path.join(cwd, 'diagram-alias.log');
     const realpathOps = {
       realpathSync(p) {
         const norm = path.resolve(String(p));
         if (norm === path.resolve(aliasPng) || norm === path.resolve(aliasReadme)) return hugeLog;
+        if (norm === path.resolve(aliasNoExt) || norm === path.resolve(aliasLogToPng)) return realPng;
         return fs.realpathSync(p);
       },
+      readFileSync: countingFsOps.readFileSync,
     };
     const rPngAlias = ask(aliasPng, {}, realpathOps);
     assert.equal(rPngAlias.action, 'deny', 'spelled .png resolving to huge.log must be denied');
@@ -712,7 +725,98 @@ test('processPreToolUseRead defers line-counting until over_cap denial and enfor
     const rReadmeAlias = ask(aliasReadme, {}, realpathOps);
     assert.equal(rReadmeAlias.action, 'deny', 'spelled exempt README.md resolving to huge.log must be denied');
     assert.equal(rReadmeAlias.code, 'over_cap');
+
+    const readsBeforeExemptAlias = readCount;
+    const rNoExtToPng = ask(aliasNoExt, {}, realpathOps);
+    assert.equal(rNoExtToPng.action, 'allow', 'spelled missing-extension alias resolving to image.png must be allowed');
+    const rLogToPng = ask(aliasLogToPng, {}, realpathOps);
+    assert.equal(rLogToPng.action, 'allow', 'spelled .log alias resolving to image.png must be allowed');
+    assert.equal(readCount, readsBeforeExemptAlias, 'exempt-extension alias reads must not read file contents');
   });
+});
+
+test('evaluateReadDecision and tool.check gate exempt read extensions on resolved path regardless of lexical spelling', async () => {
+  const parsed = parseReadCapConfig(JSON.stringify({ mode: 'on', max_bytes: 500, read_line_cap: 400 }));
+  assert.equal(parsed.ok, true);
+  const config = parsed.config;
+
+  const direct = evaluateReadDecision({
+    filePath: '/repo/diagram.png',
+    realFilePath: '/repo/diagram.png',
+    sizeBytes: 5000,
+    lineCountVal: 0,
+    limit: undefined,
+    offset: undefined,
+    config,
+    sessionId: 's-rpaths',
+  });
+  assert.equal(direct.decision, 'allow');
+  assert.equal(direct.reason, 'exempt_ext');
+
+  for (const [label, filePath, realFilePath] of [
+    ['missing-extension symlink', '/repo/diagram-link', '/repo/diagram.png'],
+    ['non-exempt-extension symlink', '/repo/diagram-link.log', '/repo/diagram.png'],
+    ['trailing dot segment with realFilePath', '/repo/diagram.png/.', '/repo/diagram.png'],
+    ['trailing dot segment without realFilePath', '/repo/diagram.png/.', undefined],
+  ]) {
+    const res = evaluateReadDecision({
+      filePath,
+      realFilePath,
+      sizeBytes: 5000,
+      lineCountVal: 0,
+      limit: undefined,
+      offset: undefined,
+      config,
+      sessionId: 's-rpaths',
+    });
+    assert.equal(res.decision, 'allow', `${label} must allow exempt real extension`);
+    assert.equal(res.reason, 'exempt_ext', `${label} must report exempt_ext`);
+  }
+
+  for (const [label, filePath, realFilePath] of [
+    ['exempt-spelled symlink to log', '/repo/fake.png', '/repo/huge.log'],
+    ['Windows NTFS alternate data stream with .png suffix', 'C:\\repo\\huge.log:fake.png', 'C:\\repo\\huge.log:fake.png'],
+  ]) {
+    const res = evaluateReadDecision({
+      filePath,
+      realFilePath,
+      sizeBytes: 5000,
+      lineCountVal: 0,
+      limit: undefined,
+      offset: undefined,
+      config,
+      sessionId: 's-rpaths',
+    });
+    assert.equal(res.decision, 'deny', `${label} must be denied`);
+    assert.equal(res.reason, 'over_cap', `${label} must report over_cap`);
+  }
+
+  const events = [];
+  register((ev, ...rest) => events.push({ ev, match: rest.length > 1 ? rest[0] : null, fn: rest.at(-1) }));
+  const checkHandler = events.find((e) => e.ev === 'tool.check').fn;
+  const readCfg = JSON.stringify({ read_cap: { mode: 'on', max_bytes: 500, read_line_cap: 400 } });
+
+  for (const aliasPath of ['alias-no-ext', 'alias.log']) {
+    const apiToPng = {
+      session: { cwd: async () => '/repo' },
+      fs: {
+        read: async () => ({ value: readCfg }),
+        stat: async () => ({ size: 5000, kind: 'file', realPath: '/repo/diagram.png' }),
+      },
+    };
+    const res = await checkHandler(apiToPng, { tool: 'Read', cwd: '/repo', args: { file_path: aliasPath } }, async () => ({ decision: 'allow' }));
+    assert.equal(res.decision, 'allow', `tool.check must allow ${aliasPath} resolving to /repo/diagram.png`);
+  }
+
+  const apiFakePng = {
+    session: { cwd: async () => '/repo' },
+    fs: {
+      read: async () => ({ value: readCfg }),
+      stat: async () => ({ size: 5000, kind: 'file', realPath: '/repo/big.log' }),
+    },
+  };
+  const deniedFake = await checkHandler(apiFakePng, { tool: 'Read', cwd: '/repo', args: { file_path: 'fake.png' } }, async () => ({ decision: 'allow' }));
+  assert.equal(deniedFake.decision, 'deny', 'tool.check must deny fake.png resolving to /repo/big.log');
 });
 
 test('plugin register.js fails closed on tool.call config/runtime errors and supports unwrapped stat objects in tool.check', async () => {

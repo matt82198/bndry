@@ -595,17 +595,46 @@ export function formatInlineFallback(body, opts) {
 // Pure Read-cap policy evaluation
 // ============================================================================
 
-function extOf(filePath) {
-  const norm = String(filePath ?? '').replace(/\\/g, '/');
-  const base = norm.slice(norm.lastIndexOf('/') + 1);
-  const dot = base.lastIndexOf('.');
-  if (dot <= 0) return '';
-  return base.slice(dot).toLowerCase();
+function normalizePath(filePath) {
+  let raw = String(filePath ?? '').replace(/\\/g, '/')
+    .replace(/^\/\/\?\/UNC\//i, '//')
+    .replace(/^\/\/\?\/(?=[A-Za-z]:\/)/i, '');
+  let prefix = '';
+  const unc = /^\/\/([^/]+)\/+([^/]+)(?:\/|$)/.exec(raw);
+  if (unc) {
+    prefix = `//${unc[1]}/${unc[2]}/`;
+    raw = raw.slice(unc[0].length);
+  } else if (/^[A-Za-z]:\//.test(raw)) {
+    prefix = raw.slice(0, 3);
+    raw = raw.slice(3);
+  } else if (raw.startsWith('/')) {
+    prefix = '/';
+    raw = raw.slice(1);
+  }
+  const stack = [];
+  for (const part of raw.split('/')) {
+    if (!part || part === '.') continue;
+    if (part === '..') {
+      if (stack.length > 0 && stack[stack.length - 1] !== '..') stack.pop();
+      else if (!prefix) stack.push('..');
+    } else {
+      stack.push(part);
+    }
+  }
+  return prefix + stack.join('/');
 }
 
 function baseOf(filePath) {
-  const norm = String(filePath ?? '').replace(/\\/g, '/').replace(/\/+$/, '');
+  const norm = normalizePath(filePath);
   return norm.slice(norm.lastIndexOf('/') + 1);
+}
+
+function extOf(filePath) {
+  const base = baseOf(filePath);
+  if (base.includes(':')) return '';
+  const dot = base.lastIndexOf('.');
+  if (dot <= 0) return '';
+  return base.slice(dot).toLowerCase();
 }
 
 export function formatReadDenial(target, bytes, lines, readLineCap = DEFAULT_READ_LINE_CAP) {
@@ -655,15 +684,14 @@ export function evaluateReadDecision({
     };
   }
 
-  const lexExt = extOf(filePath);
-  const realExt = extOf(realFilePath || filePath);
-  if (EXEMPT_EXT_SET.has(lexExt) && EXEMPT_EXT_SET.has(realExt)) {
+  const resolvedPath = realFilePath || filePath;
+  const realExt = extOf(resolvedPath);
+  if (EXEMPT_EXT_SET.has(realExt)) {
     return { decision: 'allow', arm: null, reason: 'exempt_ext', appliedCeiling: config.maxBytes };
   }
 
-  const realBase = baseOf(realFilePath || filePath);
-  const ceilingExt = realBase.includes(':') ? '' : realExt;
-  const appliedCeiling = config.extCeilings.get(ceilingExt) ?? config.maxBytes;
+  const realBase = baseOf(resolvedPath);
+  const appliedCeiling = config.extCeilings.get(realExt) ?? config.maxBytes;
 
   if (sizeBytes <= Math.min(config.maxBytes, appliedCeiling)) {
     return { decision: 'allow', arm: null, reason: 'under_cap', appliedCeiling };

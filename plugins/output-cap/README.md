@@ -92,7 +92,7 @@ claude plugin install output-cap@bndry --scope user
 
 Restart Claude Code afterwards. Plugin modules load once at process start.
 
-`@bndry.dev/output-cap` is also packaged for npm (`npm install --save-dev @bndry.dev/output-cap && claude --plugin-dir ./node_modules/@bndry.dev/output-cap`).
+`@bndry.dev/output-cap` is packaged for npm and not published to npm yet. Install from the `bndry` marketplace above or load a local checkout (`claude --plugin-dir ./plugins/output-cap`) until the first npm release is published.
 
 ## Validate and test
 
