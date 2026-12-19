@@ -7,18 +7,18 @@ Claims use a per-path lock and publish complete lease records by atomic rename, 
 ## Install
 
 ```bash
-claude plugin install file-leases@bndry
+claude plugin marketplace add matt82198/bndry
+claude plugin install file-leases@bndry --scope user
 ```
 
-Or install from npm:
+Restart Claude Code afterwards. Plugin modules load once at process start.
+
+`@bndry.dev/file-leases` is built and pack-verified by CI and not published to npm yet. Use the marketplace or run the local checkout directly until a GitHub Release publishes it through `.github/workflows/publish.yml`.
+
+Once published to npm, load it directly in one session:
 
 ```bash
 npm install --save-dev @bndry.dev/file-leases
-```
-
-Or load the Claude Code plugin directly:
-
-```bash
 claude --plugin-dir ./node_modules/@bndry.dev/file-leases
 ```
 

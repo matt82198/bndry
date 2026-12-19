@@ -5,7 +5,7 @@
 Runtime boundaries for Claude Code, written as small plugins with no dependencies and no network access. They put rules in front of the model at the moment it picks a tool, and put a guard in front of the tool before it runs. [bndry.dev](https://bndry.dev) is the community site and registry for the same work.
 
 <picture>
-  <img src="assets/bndry-architecture.svg" width="100%" alt="A tool call passes tool.describe steering, a tool.check permission guard, execution, and tool.call denial memory. Four plugins attach at those points.">
+  <img src="assets/bndry-architecture.svg" width="100%" alt="A tool call passes tool.describe steering, a tool.check permission guard, execution, and tool.call denial memory. Plugins attach at those points.">
 </picture>
 
 ## The plugins
@@ -16,8 +16,10 @@ Runtime boundaries for Claude Code, written as small plugins with no dependencie
 | [`maps`](./plugins/maps/README.md) | `0.1.0` | steer | Workspace map paths and top headings, shown only when `Agent` or `Task` is discovered. Idle sessions pay nothing. |
 | [`permissions`](./plugins/permissions/README.md) | `0.1.0` | guard | Fail-closed `tool.check` that returns only `ask` or `deny`, resolves real paths before judging them, and remembers denials so a refused edit can't be retried through the shell. |
 | [`review-workflow`](./plugins/review-workflow/README.md) | `0.1.0` | steer, opt-in | Hints for independent in-context and blind PR review and for subagent dispatch. Off unless you install it. |
+| [`file-leases`](./plugins/file-leases/README.md) | `0.1.0` | guard | Atomic filesystem file-path leases for parallel coding agents, with host-independent path canonicalization, CLI (`bndry-lease`), and fail-closed `Edit`/`Write` guard. |
+| [`secret-scanner`](./plugins/secret-scanner/README.md) | `0.1.0` | guard | Fail-closed secret and credential scanner for Claude Code and git hooks (`bndry-secret-scanner`), scanning staged and committed git objects with masked-only output. |
 
-Install one, or all four, from this repository's marketplace:
+Install one, or all listed plugins, from this repository's marketplace:
 
 ```bash
 claude plugin marketplace add matt82198/bndry
@@ -25,6 +27,8 @@ claude plugin install permissions@bndry --scope user
 claude plugin install hook-guidance@bndry --scope user
 claude plugin install maps@bndry --scope user
 claude plugin install review-workflow@bndry --scope user
+claude plugin install file-leases@bndry --scope user
+claude plugin install secret-scanner@bndry --scope user
 ```
 
 > [!IMPORTANT]
@@ -65,9 +69,9 @@ Numbers come from [docs/BENCHMARKS.md](./docs/BENCHMARKS.md) and are single-mach
 
 ## npm packages
 
-Each plugin builds into its own package: `@bndry.dev/hook-guidance`, `@bndry.dev/permissions`, `@bndry.dev/maps` and `@bndry.dev/review-workflow`.
+Each plugin builds into its own package under `@bndry.dev`: `@bndry.dev/hook-guidance`, `@bndry.dev/permissions`, `@bndry.dev/maps`, `@bndry.dev/review-workflow`, `@bndry.dev/file-leases`, and `@bndry.dev/secret-scanner`.
 
-All four packages are published under the `bndry.dev` organization on npm (replacing the older `@matt82198/hook-guidance@0.6.1`, which predates the intake command and the permissions plugin). Every pull request validates, packs, and isolation-tests each tarball, and releases publish exclusively through [`publish.yml`](./.github/workflows/publish.yml) on GitHub Release, never from a laptop.
+`@bndry.dev/hook-guidance`, `@bndry.dev/permissions`, `@bndry.dev/maps`, and `@bndry.dev/review-workflow` are published under the `bndry.dev` organization on npm (replacing the older `@matt82198/hook-guidance@0.6.1`, which predates the intake command and the permissions plugin). `@bndry.dev/file-leases` and `@bndry.dev/secret-scanner` are merged on `main` and pack-verified in CI, and are not published on npm yet. Every pull request validates, packs, and isolation-tests each tarball, and releases publish exclusively through [`publish.yml`](./.github/workflows/publish.yml) on GitHub Release, never from a laptop.
 
 Load any published package directly in one session:
 
@@ -87,7 +91,7 @@ That writes the tarballs, `SHA256SUMS.txt` and `manifest.json` to `dist/packs/`.
 ## Develop
 
 ```bash
-npm test             # marketplace and manifest checks, then claude plugin test on all four plugins
+npm test             # marketplace and manifest checks, then plugin tests on all listed plugins
 npm run validate     # claude plugin validate on the marketplace and each plugin
 ```
 
