@@ -1,0 +1,12 @@
+{
+  "name": "claim-binding",
+  "version": "0.1.0",
+  "license": "MIT",
+  "description": "Stop-time claim-binding enforcement and offline --replay transcript auditor for Claude Code: blocks unsupported completion or numeric-cap claims with contradiction detection and bounded fail-closed loops.",
+  "network": {
+    "hosts": []
+  },
+  "author": {
+    "name": "Matt Culliton"
+  }
+}
