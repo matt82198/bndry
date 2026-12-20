@@ -138,9 +138,8 @@ export function loadConfig(cwd = '', env = process.env) {
   const rawExplicitCfg = typeof env.CLAIM_BINDING_CONFIG === 'string' && env.CLAIM_BINDING_CONFIG.trim() !== ''
     ? env.CLAIM_BINDING_CONFIG.trim()
     : '';
-  const explicitCfg = rawExplicitCfg
-    ? (path.isAbsolute(rawExplicitCfg) ? rawExplicitCfg : path.resolve(projectRoot || process.cwd(), rawExplicitCfg))
-    : '';
+  const baseDir = projectRoot || process.cwd();
+  const explicitCfg = rawExplicitCfg ? resolveRealPath(rawExplicitCfg, baseDir) : '';
   const cfgPath = explicitCfg || (projectRoot ? path.join(projectRoot, '.claude', 'claim-binding.json') : '');
   if (cfgPath) {
     let raw = null;
@@ -213,7 +212,7 @@ export function loadConfig(cwd = '', env = process.env) {
     envStateDir = env.CLAIM_BINDING_STATE_DIR.trim();
   }
 
-  const resolveRel = (p) => (path.isAbsolute(p) ? p : path.resolve(projectRoot || process.cwd(), p));
+  const resolveRel = (p) => resolveRealPath(p, baseDir);
   const stateDir = envStateDir
     ? resolveRel(envStateDir)
     : fileStateDir
@@ -340,29 +339,26 @@ function loopFilePath(stateDir, sessionId) {
   return path.join(stateDir, `loop-${hash}.json`);
 }
 function readLoop(stateDir, sessionId) {
-  try { return JSON.parse(fs.readFileSync(loopFilePath(stateDir, sessionId), 'utf8')); } catch { return { session: sessionId, count: 0 }; }
+  try { const d = JSON.parse(fs.readFileSync(loopFilePath(stateDir, sessionId), 'utf8')); if (d && typeof d === 'object') return d; } catch { /* fresh */ }
+  return { session: sessionId, count: 0, turn: '', keys: {} };
 }
 function writeLoop(stateDir, sessionId, state) {
   fs.mkdirSync(stateDir, { recursive: true });
   fs.writeFileSync(loopFilePath(stateDir, sessionId), JSON.stringify(state), 'utf8');
 }
-function readSessionDenials(stateDir, sessionId) {
-  let text;
-  try {
-    text = fs.readFileSync(path.join(stateDir, 'denials.jsonl'), 'utf8');
-  } catch (err) {
-    if (err && err.code === 'ENOENT') return [];
-    throw err;
+function currentTurnKey(entries) {
+  let prompts = 0;
+  let lastText = '';
+  for (const e of entries) {
+    const c = e?.type === 'user' ? e.message?.content : null;
+    if (!c) continue;
+    const isPrompt = typeof c === 'string' ? c.trim().length > 0 : Array.isArray(c) && c.some((b) => b?.type === 'text') && !c.some((b) => b?.type === 'tool_result');
+    if (isPrompt) {
+      prompts += 1;
+      lastText = typeof c === 'string' ? c : c.filter((b) => b?.type === 'text').map((b) => b.text || '').join('\n');
+    }
   }
-  const out = [];
-  for (const line of text.split('\n')) {
-    if (!line.trim()) continue;
-    try {
-      const rec = JSON.parse(line);
-      if (rec && rec.kind === 'denial' && rec.session === sessionId) out.push(rec);
-    } catch { /* ignore partial line */ }
-  }
-  return out;
+  return `${prompts}:${crypto.createHash('sha256').update(lastText).digest('hex').slice(0, 12)}`;
 }
 
 export function handleStopPayload(payload, { env = process.env } = {}) {
@@ -397,8 +393,13 @@ export function handleStopPayload(payload, { env = process.env } = {}) {
     minWords: cfg.minWords,
   });
 
+  const turnKey = currentTurnKey(entries);
   if (unbound.length === 0) {
-    if (fs.existsSync(loopFilePath(cfg.stateDir, sessionId))) writeLoop(cfg.stateDir, sessionId, { session: sessionId, count: 0 });
+    if (fs.existsSync(loopFilePath(cfg.stateDir, sessionId))) {
+      const prev = readLoop(cfg.stateDir, sessionId);
+      const keys = prev.session === sessionId && prev.turn === turnKey && prev.keys ? prev.keys : {};
+      writeLoop(cfg.stateDir, sessionId, { session: sessionId, count: 0, turn: turnKey, keys });
+    }
     return { action: 'allow', exitCode: 0 };
   }
 
@@ -410,48 +411,50 @@ export function handleStopPayload(payload, { env = process.env } = {}) {
       'overrides.log',
       `${new Date().toISOString()} override session=${sessionId} keys=${unbound.map((u) => u.key).join(',')}`,
     );
-    writeLoop(cfg.stateDir, sessionId, { session: sessionId, count: 0 });
+    writeLoop(cfg.stateDir, sessionId, { session: sessionId, count: 0, turn: turnKey, keys: {} });
     return { action: 'allow-override', exitCode: 0 };
   }
 
-  const prior = readSessionDenials(cfg.stateDir, sessionId);
-  const priorFor = (u) => prior.filter((r) => r.key === u.key);
-  const capped = unbound.filter((u) => priorFor(u).length >= cfg.denialCap);
-  const live = unbound.filter((u) => priorFor(u).length < cfg.denialCap);
+  const loop = readLoop(cfg.stateDir, sessionId);
+  const sameSession = loop.session === sessionId;
+  const turnKeys = sameSession && loop.turn === turnKey && loop.keys && typeof loop.keys === 'object' ? { ...loop.keys } : {};
+  const isCapped = (u) => u.reason !== 'contradicted' && (turnKeys[u.key] || 0) >= cfg.denialCap;
+  const capped = unbound.filter(isCapped);
+  const live = unbound.filter((u) => !isCapped(u));
 
   if (capped.length) {
     const stamp = new Date().toISOString();
     for (const u of capped) {
-      const rec = { ts: stamp, kind: 'capped', session: sessionId, key: u.key, word: u.word };
+      const rec = { ts: stamp, kind: 'capped', session: sessionId, turn: turnKey, key: u.key, word: u.word };
       appendLog(cfg.stateDir, 'denials.jsonl', JSON.stringify(rec));
       appendLog(cfg.stateDir, 'overrides.log', `${stamp} capped session=${sessionId} key=${u.key}`);
     }
   }
   if (live.length === 0) {
-    writeLoop(cfg.stateDir, sessionId, { session: sessionId, count: 0 });
+    writeLoop(cfg.stateDir, sessionId, { session: sessionId, count: 0, turn: turnKey, keys: turnKeys });
     return { action: 'allow-capped', exitCode: 0 };
   }
 
-  const loop = readLoop(cfg.stateDir, sessionId);
-  if (loop.session === sessionId && loop.count >= cfg.maxConsecutiveBlocks) {
+  if (sameSession && loop.count >= cfg.maxConsecutiveBlocks) {
     appendLog(
       cfg.stateDir,
       'overrides.log',
       `${new Date().toISOString()} LOOP-CAP session=${sessionId} keys=${live.map((u) => u.key).join(',')}`,
     );
-    writeLoop(cfg.stateDir, sessionId, { session: sessionId, count: 0 });
+    writeLoop(cfg.stateDir, sessionId, { session: sessionId, count: 0, turn: turnKey, keys: turnKeys });
     return { action: 'allow-loop-cap', exitCode: 0 };
   }
 
-  writeLoop(cfg.stateDir, sessionId, { session: sessionId, count: loop.session === sessionId ? loop.count + 1 : 1 });
   const stamp = new Date().toISOString();
   for (const u of live) {
+    if (u.reason !== 'contradicted') turnKeys[u.key] = (turnKeys[u.key] || 0) + 1;
     appendLog(
       cfg.stateDir,
       'denials.jsonl',
-      JSON.stringify({ ts: stamp, kind: 'denial', session: sessionId, rule: u.rule, key: u.key, word: u.word, reason: u.reason }),
+      JSON.stringify({ ts: stamp, kind: 'denial', session: sessionId, turn: turnKey, rule: u.rule, key: u.key, word: u.word, reason: u.reason }),
     );
   }
+  writeLoop(cfg.stateDir, sessionId, { session: sessionId, count: sameSession ? loop.count + 1 : 1, turn: turnKey, keys: turnKeys });
 
   const escapeSuffix = laneEscapeSuffix(subagentDetected ? resolvedPayload : payload, carriesToken);
   const escapeLine = `Override token: ${cfg.overrideMarker} (appended to overrides.log).${escapeSuffix}`;
@@ -516,6 +519,19 @@ function safeRealpath(p) {
   }
 }
 
+function resolveRealPath(rawPath, baseDir) {
+  const abs = path.isAbsolute(rawPath);
+  const root = abs ? path.parse(rawPath).root : '';
+  let cur = safeRealpath(abs ? root : baseDir);
+  for (const seg of (abs ? rawPath.slice(root.length) : rawPath).split(/[\\/]+/)) {
+    if (!seg || seg === '.') continue;
+    if (seg === '..') { cur = safeRealpath(path.dirname(cur)); continue; }
+    const next = path.join(cur, seg);
+    try { cur = fs.realpathSync.native(next); } catch { cur = next; }
+  }
+  return cur;
+}
+
 function isDirectMain() {
   if (!process.argv[1]) return false;
   const self = safeRealpath(fileURLToPath(import.meta.url));
@@ -524,5 +540,5 @@ function isDirectMain() {
 }
 
 if (isDirectMain()) {
-  runCli().then((code) => process.exit(code));
+  runCli().then((code) => { process.exitCode = code; });
 }

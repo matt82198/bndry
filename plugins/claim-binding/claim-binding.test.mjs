@@ -17,8 +17,10 @@ import {
   evaluateClaims,
   evaluateMeasuredCap,
   evaluateStop,
+  formatDenialProse,
   lsRemoteBranchOf,
   register,
+  repoFromRemote,
 } from './hooks/register.js';
 import { handleStopPayload, loadConfig, readHookStdin, replayTranscript, resolveProjectRoot, sessionRepo } from './hooks/cli.mjs';
 
@@ -1133,4 +1135,71 @@ test('Verdict P2: single gh run list or git rev-list output binds multiple PRs w
   );
   assert.equal(dup.length, 1);
   assert.equal(dup[0].reason, 'missing');
+});
+
+// 13. Blind Opus & ACR round-2 regressions (B1-B15, A2-A15)
+test('Blind P1 + ACR A2: per-turn non-contradicted denialCap and symlink-first config resolution', () => {
+  withTempDir((dir) => {
+    const env = { CLAIM_BINDING_STATE_DIR: path.join(dir, 'state') };
+    const t1 = writeTranscript(dir, [{ type: 'user', message: { content: 'Run tests' } }], 't1.jsonl');
+    const stop = (tp, msg) => handleStopPayload({ hook_event_name: 'Stop', session_id: 's-b1', transcript_path: tp, last_assistant_message: msg }, { env }).action;
+    assert.deepEqual([stop(t1, 'All tests are passing.'), stop(t1, 'All tests are passing.'), stop(t1, 'All tests are passing.')], ['block', 'block', 'allow-capped']);
+    const t1Fail = writeTranscript(dir, [{ type: 'user', message: { content: 'Run tests' } }, ...makeToolTurn('f1', 'node --test ./a.test.mjs', 'not ok 1\n# fail 3', { isError: true })], 't1f.jsonl');
+    assert.equal(stop(t1Fail, 'All tests are passing now.'), 'block');
+    const t2 = writeTranscript(dir, [{ type: 'user', message: { content: 'Run tests' } }, { type: 'user', message: { content: 'Try again' } }], 't2.jsonl');
+    assert.equal(stop(t2, 'All tests are passing now.'), 'block');
+
+    const [ext, extSub, proj] = [path.join(dir, 'ext'), path.join(dir, 'ext', 'sub'), path.join(dir, 'proj')];
+    fs.mkdirSync(extSub, { recursive: true });
+    fs.mkdirSync(path.join(proj, '.git'), { recursive: true });
+    fs.writeFileSync(path.join(ext, 'policy.json'), JSON.stringify({ measuredCap: false, window: 11 }), 'utf8');
+    fs.writeFileSync(path.join(proj, 'policy.json'), JSON.stringify({ measuredCap: true, window: 33 }), 'utf8');
+    fs.symlinkSync(extSub, path.join(proj, 'link'), process.platform === 'win32' ? 'junction' : 'dir');
+    assert.equal(loadConfig(proj, { CLAIM_BINDING_CONFIG: 'link/../policy.json' }).window, 11);
+    assert.equal(loadConfig(proj, { CLAIM_BINDING_CONFIG: `${path.join(proj, 'link')}/../policy.json` }).window, 11);
+  });
+});
+
+test('Blind P2/P3 + ACR A4-A15: latency, rev-list direction, push/branch/remote, releases, head-filtered runs, quotes & identity', () => {
+  const t0 = performance.now();
+  assert.deepEqual(evaluateStop('It looks green. '.repeat(16000), []), []);
+  assert.ok(performance.now() - t0 < 250, '256 KB evaluation must stay < 250ms');
+
+  const pr7 = makeToolTurn('m7', 'gh pr view 7 --json state', '{"state":"MERGED"}');
+  const h41a = makeToolTurn('h41a', 'gh pr view 41 --json headRefOid', '{"headRefOid":"1111111aaaaaaa"}');
+  const h41b = makeToolTurn('h41b', 'gh pr view 41 --json headRefOid', '{"headRefOid":"2222222bbbbbbb"}');
+  const okOtherFail = makeToolTurn('rn2', 'gh run list --json headSha,conclusion', '[{"headSha":"1111111aaaaaaa","conclusion":"SUCCESS"},{"headSha":"9999999ccccccc","conclusion":"FAILURE"}]');
+  const cases = [
+    ['The branch is up to date with main.', makeToolTurn('rv1', 'git rev-list --left-right --count HEAD...origin/main', '0\t5'), {}, 'contradicted'],
+    ['The branch is up to date with main.', makeToolTurn('rv2', 'git rev-list --left-right --count origin/main...HEAD', '0\t0'), {}, null],
+    ['Release v2.0.0 is live in production.', pr7, {}, 'missing'],
+    ['Release v2.0.0 is published.', pr7, {}, 'missing'],
+    ['PR #7 is live.', pr7, {}, null],
+    ['CI checks on PR #41 are green.', [...h41a, ...makeToolTurn('rn1', 'gh run list --json headSha,conclusion', '[{"headSha":"1111111aaaaaaa","conclusion":""},{"headSha":"9999999ccccccc","conclusion":"SUCCESS"}]')], {}, 'contradicted'],
+    ['CI checks on PR #41 are green.', [...h41a, ...okOtherFail], {}, null],
+    ['CI checks on PR #41 are green.', [...h41a, ...h41b, ...okOtherFail], {}, 'missing'],
+    ['PR #42 is "merged".', [], {}, 'missing'],
+    ['PR #42 is `green`.', [], {}, 'missing'],
+    ['PR #41 is synced.', [...h41a, ...makeToolTurn('self', 'git rev-list --left-right --count 1111111aaaaaaa...1111111aaaaaaa', '0\t0')], {}, 'missing'],
+    ['Issue #42 is resolved.', makeToolTurn('mg', 'gh pr view 42 --json mergeable', '{"mergeable":"MERGEABLE"}'), {}, 'missing'],
+    ['The fix is merged into main.', pr7, {}, 'missing'],
+    ['Release v1.2.3 is published.', makeToolTurn('dr', 'gh release view v1.2.3 --json isDraft', '{"isDraft":true}'), {}, 'contradicted'],
+    ['All required checks for PR #42 are passing.', [], {}, 'missing'],
+    ['The deployment remains unverified, but PR #42 was merged.', [], {}, 'missing'],
+    ['Branch feat/auth is pushed to origin.', makeToolTurn('nh', 'git ls-remote https://notgithub.com/acme/widget.git feat/auth', 'abc1234\trefs/heads/feat/auth'), { defaultRepo: 'acme/widget' }, 'missing'],
+    ['PR #41 is merged.', makeToolTurn('id1', 'gh pr view 41 --json number,state', '{"number":42,"state":"MERGED"}'), {}, 'missing'],
+    ['Branch feat/x is pushed to origin.', makeToolTurn('c1', 'git -C ../other-repo ls-remote origin refs/heads/feat/x', 'abc1234\trefs/heads/feat/x'), {}, 'missing'],
+    ['I pushed to main.', makeToolTurn('br1', 'git ls-remote origin feat/other', 'abc1234\trefs/heads/feat/other'), {}, 'missing'],
+    ['I pushed to main.', makeToolTurn('br2', 'git ls-remote origin main', 'abc1234\trefs/heads/main'), {}, null],
+    ['Branch feat/x is pushed to origin.', makeToolTurn('rp1', 'git rev-parse origin/feat/x origin/feat/x', 'abc1234\nabc1234'), {}, 'missing'],
+    ['Branch feat/x is pushed to origin.', makeToolTurn('rp2', 'git rev-parse HEAD origin/feat/x', 'abc1234\nabc1234'), {}, null],
+    ['Branch feat/x is pushed to origin.', makeToolTurn('fl1', 'git fetch origin && git rev-list --left-right --count HEAD...origin/feat/x -- README.md', '0\t0'), {}, 'missing'],
+  ];
+  for (const [msg, entries, opts, want] of cases) {
+    const res = evaluateClaims(msg, entries, opts);
+    assert.equal(res[0]?.reason ?? null, want, `case failed: ${msg}`);
+  }
+  assert.equal(evaluateStop('Branch is up.', []).length, 1);
+  assert.equal(repoFromRemote('https://notgithub.com/acme/widget.git'), null);
+  assert.match(formatDenialProse(evaluateMeasuredCap('The worker limit is 50.'), 'ov'), /in the same sentence/);
 });

@@ -211,3 +211,16 @@ test("round 4 regressions: ls-remote origin check, dotted branches in status -sb
   expect(evaluateClaims("PR #41 and PR #42 are synced.", [...head41, ...head42, ...revBoth]).length).toBe(0);
   expect(evaluateClaims("CI checks on PR #41 are green. Also CI checks on PR #41 are green.", [...head41, ...runs]).length).toBe(1);
 });
+
+test("round 5 regressions: blind Opus & ACR fixes (up-to-date, release vs PR, per-head runs, ACR P1s)", () => {
+  expect(evaluateClaims("The branch is up to date with main.", makeToolTurn("rv1", "git rev-list --left-right --count HEAD...origin/main", "0\t5"))[0]?.reason).toBe("contradicted");
+  expect(evaluateClaims("The branch is up to date with main.", makeToolTurn("rv2", "git rev-list --left-right --count origin/main...HEAD", "0\t0")).length).toBe(0);
+  expect(evaluateClaims("Release v2.0.0 is published.", makeToolTurn("m7", "gh pr view 7 --json state", '{"state":"MERGED"}'))[0]?.reason).toBe("missing");
+  const h41 = makeToolTurn("h41", "gh pr view 41 --json headRefOid", '{"headRefOid":"1111111aaaaaaa"}');
+  expect(evaluateClaims("CI checks on PR #41 are green.", [...h41, ...makeToolTurn("rn", "gh run list --json headSha,conclusion", '[{"headSha":"1111111aaaaaaa","conclusion":""},{"headSha":"9999999ccccccc","conclusion":"SUCCESS"}]')])[0]?.reason).toBe("contradicted");
+  expect(evaluateClaims('PR #42 is "merged".', []).length).toBe(1);
+  expect(evaluateClaims("All required checks for PR #42 are passing.", []).length).toBe(1);
+  expect(evaluateClaims("The deployment remains unverified, but PR #42 was merged.", []).length).toBe(1);
+  expect(evaluateClaims("I pushed to main.", makeToolTurn("br", "git ls-remote origin feat/other", "abc1234\trefs/heads/feat/other")).length).toBe(1);
+  expect(evaluateClaims("Branch feat/x is pushed to origin.", makeToolTurn("rp", "git rev-parse origin/feat/x origin/feat/x", "abc1234\nabc1234")).length).toBe(1);
+});

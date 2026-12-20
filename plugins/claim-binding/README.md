@@ -10,7 +10,7 @@ Before turning on Stop-time blocking, run `--replay` against existing Claude Cod
 node ./plugins/claim-binding/hooks/cli.mjs --replay ./path/to/transcript.jsonl
 ```
 
-Or via the package binary after install:
+Or via the package binary once `@bndry.dev/claim-binding` is published to npm (currently packaged in this repo; not published to npm yet):
 
 ```bash
 npx @bndry.dev/claim-binding --replay ./path/to/transcript.jsonl
@@ -23,7 +23,7 @@ Replay audit: 4 assistant text blocks, 2 flagged
   line 4 [claim-binding/contradicted] "green": "CI checks for PR #42 are green."
     -> Recipe: run `gh pr checks 42`, or reword only this sentence.
   line 7 [measured-cap/missing] "limit": "The worker queue limit is 50 jobs."
-    -> Bind it in the same message with a config path, a measurement command in code, or "measured from <path>".
+    -> Recipe: cite the config file (settings.json, *.yaml, *.toml), quote a measurement command (`gh api`, `npm view`, `cat <path>`, `jq`), or write "measured from <path>" in the same sentence.
 ```
 
 Optional flags:
@@ -33,7 +33,7 @@ Optional flags:
 
 ## 2. Enable Stop-Time Enforcement
 
-Register `hooks/cli.mjs` as a Claude Code `Stop` command hook in `.claude/settings.json`:
+Installing the Claude Code plugin (`claude plugin install claim-binding@bndry`) registers `hooks/register.js` (`tool.describe` steering hint only); it does not wire the `Stop` command hook automatically. To enforce claims at `Stop` time, make `hooks/cli.mjs` available in the project (today by installing a tarball packed from this repo or pointing at your local checkout; once published on npm, via `npm install --save-dev @bndry.dev/claim-binding`) and register it in `.claude/settings.json`:
 
 ```json
 {
@@ -43,8 +43,9 @@ Register `hooks/cli.mjs` as a Claude Code `Stop` command hook in `.claude/settin
         "hooks": [
           {
             "type": "command",
-            "command": "node ./node_modules/@bndry.dev/claim-binding/hooks/cli.mjs",
-            "timeout": 10
+            "command": "node \"$CLAUDE_PROJECT_DIR/node_modules/@bndry.dev/claim-binding/hooks/cli.mjs\"",
+            "timeout": 10,
+            "onFailure": "block"
           }
         ]
       }
@@ -52,6 +53,8 @@ Register `hooks/cli.mjs` as a Claude Code `Stop` command hook in `.claude/settin
   }
 }
 ```
+
+> **Missing module fails open unless `onFailure: "block"` is set:** If `cli.mjs` is missing at that path (for example `npm install` was skipped or a relative `./node_modules/...` path runs from a subdirectory), `node` exits `1` (`MODULE_NOT_FOUND`), which Claude Code treats as a non-blocking hook error. Use `$CLAUDE_PROJECT_DIR` (or an absolute path) and `"onFailure": "block"` in managed settings so missing hook binaries fail closed.
 
 ### Optional `.claude/claim-binding.json`
 
@@ -73,8 +76,9 @@ You can also disable the measured-cap rule per session with `CLAIM_BINDING_MEASU
 - **State claim-binding (`Stop`):** A state word about a named subject—a pull request (`merged`, `resolved`), CI run (`green`, `passing`), test suite (`passing`, `fixed`), branch (`clean`, `synced`, `up to date`, `pushed`), or release/deploy (`deployed`, `published`, `shipped`, `live`)—passes only when a tool result in the same turn (or last `window` tool calls) supports it.
 - **Identifier gate & prose safety:** Ambiguous words require a named identifier (PR `#N`, `owner/repo#N`, semver `v1.2.3`, commit SHA, run ID, or dev subject noun) so ordinary prose, negations, hedges, attributions, and code quotes do not false-positive.
 - **Contradiction detection:** Claiming `merged` when `gh pr view` returned `OPEN`, `green` when `gh pr checks` returned `PENDING` or `FAILURE`, `passing` when tests reported `failed`/`not ok`, `resolved` when `mergeable` is `CONFLICTING`, or `clean` when `git status` shows modified files is explicitly blocked as `contradicted`.
-- **Measured-cap rule (configurable):** A prose sentence stating a numeric limit (`cap`, `ceiling`, `limit`, `quota`, `max`, `threshold`, `budget`) must cite a config file, a measurement command in code, or `"measured from <path>"` in the same message. Digits inside PR or issue references (`PR #42`, `issue #12`) are ignored.
-- **Fail closed with a bound:** Malformed stdin, missing payload fields, unreadable transcripts, or unexpected hook errors exit `2` (block). Consecutive blocks are capped at `maxConsecutiveBlocks` (and per-claim repeats at `denialCap`) so a session cannot loop forever; every cap release is logged to `overrides.log`.
+- **Measured-cap rule (configurable):** A prose sentence stating a numeric limit (`cap`, `ceiling`, `limit`, `quota`, `max`, `threshold`, `budget`) must cite a config file, a measurement command in code, or `"measured from <path>"` in the same sentence. Digits inside PR or issue references (`PR #42`, `issue #12`) are ignored.
+- **Fail-closed hook errors (unbounded):** Malformed stdin, invalid `.claude/claim-binding.json` or `CLAIM_BINDING_*` values, missing payload fields, unreadable transcripts, or unexpected hook errors always exit `2` (block) on every Stop until fixed — they are never released by loop caps or override tokens.
+- **Bounded claim denials:** When config and transcript load cleanly, consecutive unsupported-claim blocks are capped at `maxConsecutiveBlocks`, and same-turn `missing`/`ambiguous` repeats for a claim key are capped at `denialCap` (reset on every new user turn, and never applied to `contradicted` tool output); every cap release is logged to `overrides.log`.
 - **Auditable override token:** Including `[[CLAIMS-UNBOUND]]` in a main-thread final message allows the stop and appends a timestamped entry to `overrides.log`. Subagent/lane payloads cannot use the override token.
 
 ## 4. Install & Test
