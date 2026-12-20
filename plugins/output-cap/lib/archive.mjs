@@ -449,8 +449,8 @@ export function processPostToolUse(payload, options = {}) {
   if (config.scope === 'subagents' && !isSubagentPayload(payload)) return { action: 'passthrough' };
 
   const tr = payload.tool_response;
-  if (!isPlainObject(tr) || typeof tr.stdout !== 'string') {
-    return { action: 'error', code: 'tool-response-shape', stderrLine: 'output-cap ERROR: missing tool_response.stdout string; original output passed through unchanged' };
+  if (!isPlainObject(tr) || typeof tr.stdout !== 'string' || (tr.stderr !== undefined && typeof tr.stderr !== 'string')) {
+    return { action: 'error', code: 'tool-response-shape', stderrLine: 'output-cap ERROR: missing tool_response.stdout/stderr string; original output passed through unchanged' };
   }
 
   const baseDir = payload.cwd || (explicitConfigPath ? path.dirname(path.resolve(explicitConfigPath)) : process.cwd());
@@ -463,13 +463,16 @@ export function processPostToolUse(payload, options = {}) {
       : path.join(baseDir, '.bndry', 'output-cap.jsonl'));
 
   const stdout = tr.stdout;
+  const stderr = typeof tr.stderr === 'string' ? tr.stderr : '';
   const reported = Number.isSafeInteger(tr.persistedOutputSize) && tr.persistedOutputSize >= 0
     ? tr.persistedOutputSize
     : null;
   const arm = config.mode === 'ab' ? assignArm(payload.session_id, config.ratioB) : null;
-  const over = stdout.length > config.maxChars
+  const stdoutOver = stdout.length > config.maxChars
     || tr.persistedOutputPath != null
     || (reported !== null && reported !== Buffer.byteLength(stdout, 'utf8'));
+  const stderrOver = stderr.length > config.maxChars;
+  const over = stdoutOver || stderrOver;
   const shouldCap = over && (config.mode === 'on' || arm === 'B');
 
   if (!shouldCap) {
@@ -478,7 +481,7 @@ export function processPostToolUse(payload, options = {}) {
       session_id: payload.session_id,
       mode: config.mode,
       arm,
-      chars: stdout.length,
+      chars: stdout.length + stderr.length,
       capped: false,
       omitted: 0,
       max_chars: config.maxChars,
@@ -486,83 +489,136 @@ export function processPostToolUse(payload, options = {}) {
     return { action: 'passthrough' };
   }
 
-  const source = resolveOutputSource(tr, reported, fsOps);
-  const buildReplacement = (newStdout) => {
-    const rep = { ...tr, stdout: newStdout };
-    delete rep.persistedOutputPath;
-    delete rep.persistedOutputSize;
-    return rep;
+  const capStream = (source) => {
+    try {
+      const archive = saveArchive(source.bytes, {
+        archiveDir,
+        sessionId: payload.session_id,
+        fsOps,
+        now,
+      });
+      const formatted = formatCappedOutput(source.text, config.maxChars, archive, {
+        status: source.status,
+        note: source.note,
+        partial: source.partial,
+        readLineCap: config.readLineCap,
+      });
+      return {
+        text: formatted.text,
+        archive,
+        inlineFallback: false,
+        omitted: formatted.omitted,
+        sourceChars: source.text.length,
+      };
+    } catch (err) {
+      const code = err instanceof ArchiveError ? err.code : 'archive-write-failed';
+      const detail = err instanceof ArchiveError ? err.detail : String(err?.message ?? err);
+      const validUtf8 = isUtf8(source.bytes);
+      const body = validUtf8 ? source.text : source.bytes.toString('base64');
+      const inlineText = formatInlineFallback(body, {
+        bytesLength: source.bytes.length,
+        hash: sha256Bytes(source.bytes),
+        isBase64: !validUtf8,
+        errorCode: code,
+        errorDetail: detail,
+        status: source.status,
+        note: source.note,
+        counts: source.counts,
+      });
+      return {
+        text: inlineText,
+        archive: undefined,
+        inlineFallback: true,
+        errorCode: code,
+        errorDetail: detail,
+        omitted: 0,
+        sourceChars: source.text.length,
+      };
+    }
   };
 
-  let archive;
-  try {
-    archive = saveArchive(source.bytes, {
-      archiveDir,
-      sessionId: payload.session_id,
-      fsOps,
-      now,
-    });
-  } catch (err) {
-    const code = err instanceof ArchiveError ? err.code : 'archive-write-failed';
-    const detail = err instanceof ArchiveError ? err.detail : String(err?.message ?? err);
-    const validUtf8 = isUtf8(source.bytes);
-    const body = validUtf8 ? source.text : source.bytes.toString('base64');
-    const inlineText = formatInlineFallback(body, {
-      bytesLength: source.bytes.length,
-      hash: sha256Bytes(source.bytes),
-      isBase64: !validUtf8,
-      errorCode: code,
-      errorDetail: detail,
-      status: source.status,
-      note: source.note,
-      counts: source.counts,
-    });
-    appendLedgerSafe(ledgerPath, {
-      ts: new Date(Number(now())).toISOString(),
-      session_id: payload.session_id,
-      mode: config.mode,
-      arm,
-      chars: source.text.length,
-      capped: false,
-      omitted: 0,
-      max_chars: config.maxChars,
-      error: code,
-    }, fsOps);
-    return {
-      action: 'replace',
-      updatedToolOutput: buildReplacement(inlineText),
-      inlineFallback: true,
-      errorCode: code,
-      errorDetail: detail,
-      omitted: 0,
-    };
+  const stdoutRes = stdoutOver ? capStream(resolveOutputSource(tr, reported, fsOps)) : null;
+  const stderrRes = stderrOver
+    ? capStream({
+      bytes: Buffer.from(stderr, 'utf8'),
+      text: stderr,
+      status: 'FULL',
+      note: '',
+      partial: '',
+      counts: '',
+    })
+    : null;
+
+  const updatedToolOutput = { ...tr };
+  if (stdoutRes) {
+    updatedToolOutput.stdout = stdoutRes.text;
+    delete updatedToolOutput.persistedOutputPath;
+    delete updatedToolOutput.persistedOutputSize;
+  }
+  if (stderrRes) {
+    updatedToolOutput.stderr = stderrRes.text;
   }
 
-  const formatted = formatCappedOutput(source.text, config.maxChars, archive, {
-    status: source.status,
-    note: source.note,
-    partial: source.partial,
-    readLineCap: config.readLineCap,
-  });
+  const totalChars = (stdoutRes ? stdoutRes.sourceChars : stdout.length) + (stderrRes ? stderrRes.sourceChars : stderr.length);
+  const totalOmitted = (stdoutRes?.omitted ?? 0) + (stderrRes?.omitted ?? 0);
+  const anyFallback = Boolean(stdoutRes?.inlineFallback || stderrRes?.inlineFallback);
+  const anyCapped = Boolean((stdoutRes && !stdoutRes.inlineFallback) || (stderrRes && !stderrRes.inlineFallback));
+  const firstErrorCode = stdoutRes?.errorCode ?? stderrRes?.errorCode;
+  const firstErrorDetail = stdoutRes?.errorDetail ?? stderrRes?.errorDetail;
 
   appendLedgerSafe(ledgerPath, {
     ts: new Date(Number(now())).toISOString(),
     session_id: payload.session_id,
     mode: config.mode,
     arm,
-    chars: source.text.length,
-    capped: true,
-    omitted: formatted.omitted,
+    chars: totalChars,
+    capped: anyCapped,
+    omitted: totalOmitted,
     max_chars: config.maxChars,
+    ...(firstErrorCode ? { error: firstErrorCode } : {}),
   }, fsOps);
 
   return {
     action: 'replace',
-    updatedToolOutput: buildReplacement(formatted.text),
-    archive,
-    inlineFallback: false,
-    omitted: formatted.omitted,
+    updatedToolOutput,
+    ...(stdoutRes?.archive || stderrRes?.archive ? { archive: stdoutRes?.archive ?? stderrRes?.archive } : {}),
+    ...(stderrRes?.archive ? { stderrArchive: stderrRes.archive } : {}),
+    inlineFallback: anyFallback,
+    ...(firstErrorCode ? { errorCode: firstErrorCode, errorDetail: firstErrorDetail } : {}),
+    omitted: totalOmitted,
   };
+}
+
+function resolveReadTargetSync(cwd, fp, fsOps) {
+  if (!/(?:^|[\\/])\.\.(?:[\\/]|$)/.test(fp)) {
+    const target = path.isAbsolute(fp) ? fp : path.join(cwd, fp);
+    const realTarget = fsOps.realpathSync(target);
+    const st = fsOps.statSync(realTarget);
+    return { target, realTarget, st };
+  }
+
+  let cur;
+  let rest;
+  if (path.isAbsolute(fp)) {
+    const parsed = path.parse(fp);
+    cur = parsed.root;
+    rest = fp.slice(parsed.root.length);
+  } else {
+    cur = fsOps.realpathSync(cwd);
+    rest = fp;
+  }
+
+  for (const seg of rest.split(/[\\/]+/)) {
+    if (!seg || seg === '.') continue;
+    if (seg === '..') {
+      cur = path.dirname(fsOps.realpathSync(cur));
+    } else {
+      cur = path.join(cur, seg);
+    }
+  }
+  const realTarget = fsOps.realpathSync(cur);
+  const st = fsOps.statSync(realTarget);
+  return { target: realTarget, realTarget, st };
 }
 
 // ============================================================================
@@ -614,14 +670,13 @@ export function processPreToolUseRead(payload, options = {}) {
   if (config.mode === 'off') return { action: 'allow' };
   if (config.scope === 'subagents' && !isSubagentPayload(payload)) return { action: 'allow' };
 
-  const target = path.resolve(payload.cwd, fp);
-  let realTarget = target;
+  let target = fp;
+  let realTarget = fp;
   let st;
   try {
-    realTarget = fsOps.realpathSync(target);
-    st = fsOps.statSync(realTarget);
+    ({ target, realTarget, st } = resolveReadTargetSync(payload.cwd, fp, fsOps));
   } catch (err) {
-    if (err && err.code === 'ENOENT') return { action: 'allow' };
+    if (err && (err.code === 'ENOENT' || err.code === 'ENOTDIR')) return { action: 'allow' };
     return failClosed('stat-failed', `cannot stat target ${target}: ${err?.code || err?.message}`);
   }
   if (!st.isFile()) return { action: 'allow' };

@@ -24,9 +24,9 @@ export const EXEMPT_READ_EXTS = Object.freeze([
 export const EXT_CEILING_KEYS = Object.freeze(['.json']);
 
 export const OUTPUT_CAP_HINT =
-  'Output capping: oversized shell output is archived whole to disk with SHA-256 verification and replaced by a head/tail slice plus an archive pointer; inspect archives with bounded Grep (-n) and Read (offset + limit).';
+  'Output capping: when enabled (.bndry/output-cap.json), oversized shell output is archived whole to disk with SHA-256 verification and replaced by a head/tail slice plus an archive pointer; inspect archives with bounded Grep (-n) and Read (offset + limit).';
 export const READ_CAP_HINT =
-  'Read cap: avoid whole-file Read on large files; use Grep (-n) to locate lines and Read with offset and limit (<= 400 lines per call).';
+  'Read cap: when enabled (.bndry/output-cap.json), whole-file Read above max_bytes is refused; use Grep (-n) to locate lines and Read with offset and limit (<= 400 lines per call).';
 
 const MODE_SET = new Set(MODES);
 const SCOPE_SET = new Set(SCOPES);
@@ -135,16 +135,32 @@ export function sha256Hex(input) {
 // safe session directory, and complete JSON object predicate
 // ============================================================================
 
+function hasSubagentMarkerField(val) {
+  if (val === undefined || val === null) return false;
+  if (typeof val !== 'string') return true;
+  return val.trim().length > 0;
+}
+
 /**
  * True when the payload indicates a subagent context or is malformed/ambiguous.
+ * Accepts both snake_case (CLI hook stdin) and camelCase (plugin host event) fields.
  * @param {unknown} payload
  * @returns {boolean}
  */
 export function isSubagentPayload(payload) {
   if (payload === null || typeof payload !== 'object' || Array.isArray(payload)) return true;
-  if (payload.agent_id !== undefined || payload.agent_type !== undefined) return true;
-  const tp = payload.transcript_path;
-  if (tp !== undefined) {
+  if (
+    hasSubagentMarkerField(payload.agent_id)
+    || hasSubagentMarkerField(payload.agentId)
+    || hasSubagentMarkerField(payload.agent_type)
+    || hasSubagentMarkerField(payload.agentType)
+    || payload.is_subagent === true
+    || payload.isSubagent === true
+  ) {
+    return true;
+  }
+  const tp = payload.transcript_path !== undefined ? payload.transcript_path : payload.transcriptPath;
+  if (tp !== undefined && tp !== null) {
     if (typeof tp !== 'string' || tp.trim() === '') return true;
     if (/(?:^|[\\/])subagents(?:[\\/]|$)/i.test(tp)) return true;
   }
@@ -201,27 +217,7 @@ function isSafePathString(v) {
   return typeof v === 'string' && v.trim().length > 0 && !/[\0\r\n]/.test(v);
 }
 
-/**
- * Parse and validate output-cap config JSON text.
- * Never defaults a malformed config to off; returns { ok: false, code, message }.
- * @param {string} rawText
- */
-export function parseOutputCapConfig(rawText) {
-  if (typeof rawText !== 'string' || !rawText.trim()) {
-    return { ok: false, code: 'config-malformed', message: 'config file is empty' };
-  }
-  let obj;
-  try {
-    obj = JSON.parse(rawText);
-  } catch (err) {
-    return { ok: false, code: 'config-malformed', message: `invalid JSON (${String(err?.message ?? err).replace(/[\r\n]+/g, ' ')})` };
-  }
-  if (!isPlainObject(obj)) {
-    return { ok: false, code: 'config-malformed', message: 'config root must be a JSON object' };
-  }
-  if (typeof obj.mode !== 'string' || !MODE_SET.has(obj.mode)) {
-    return { ok: false, code: 'config-malformed', message: `invalid mode ${JSON.stringify(obj.mode)} (expected off, on, or ab)` };
-  }
+function validateOptionalRootFields(obj) {
   if (obj.archive_dir !== undefined && !isSafePathString(obj.archive_dir)) {
     return { ok: false, code: 'config-malformed', message: 'archive_dir must be a non-empty single-line path string' };
   }
@@ -240,6 +236,15 @@ export function parseOutputCapConfig(rawText) {
   if (obj.ratio_b !== undefined && (typeof obj.ratio_b !== 'number' || !Number.isFinite(obj.ratio_b) || obj.ratio_b < 0 || obj.ratio_b > 1)) {
     return { ok: false, code: 'config-malformed', message: 'ratio_b must be a finite number between 0 and 1' };
   }
+  return null;
+}
+
+function validateOutputCapObject(obj) {
+  if (typeof obj.mode !== 'string' || !MODE_SET.has(obj.mode)) {
+    return { ok: false, code: 'config-malformed', message: `invalid mode ${JSON.stringify(obj.mode)} (expected off, on, or ab)` };
+  }
+  const optErr = validateOptionalRootFields(obj);
+  if (optErr) return optErr;
 
   if (obj.mode === 'off') {
     return {
@@ -274,25 +279,7 @@ export function parseOutputCapConfig(rawText) {
   };
 }
 
-/**
- * Parse and validate read-cap config JSON text (either standalone object or nested `read_cap` object).
- * Never defaults a malformed config to off.
- * @param {string} rawText
- */
-export function parseReadCapConfig(rawText) {
-  if (typeof rawText !== 'string' || !rawText.trim()) {
-    return { ok: false, code: 'config-malformed', message: 'read-cap config file is empty' };
-  }
-  let root;
-  try {
-    root = JSON.parse(rawText);
-  } catch (err) {
-    return { ok: false, code: 'config-malformed', message: `invalid JSON (${String(err?.message ?? err).replace(/[\r\n]+/g, ' ')})` };
-  }
-  if (!isPlainObject(root)) {
-    return { ok: false, code: 'config-malformed', message: 'read-cap config root must be a JSON object' };
-  }
-  const obj = root.read_cap !== undefined ? root.read_cap : root;
+function validateReadCapObject(obj, root) {
   if (!isPlainObject(obj)) {
     return { ok: false, code: 'config-malformed', message: 'read_cap section must be a JSON object' };
   }
@@ -302,17 +289,21 @@ export function parseReadCapConfig(rawText) {
   if (obj.max_bytes !== undefined && (!Number.isSafeInteger(obj.max_bytes) || obj.max_bytes <= 0)) {
     return { ok: false, code: 'config-malformed', message: 'max_bytes must be a positive integer' };
   }
-  if (obj.ratio_b !== undefined && (typeof obj.ratio_b !== 'number' || !Number.isFinite(obj.ratio_b) || obj.ratio_b < 0 || obj.ratio_b > 1)) {
+  const inherit = Boolean(root && root !== obj);
+  const rawRatioB = obj.ratio_b !== undefined ? obj.ratio_b : (inherit ? root.ratio_b : undefined);
+  if (rawRatioB !== undefined && (typeof rawRatioB !== 'number' || !Number.isFinite(rawRatioB) || rawRatioB < 0 || rawRatioB > 1)) {
     return { ok: false, code: 'config-malformed', message: 'ratio_b must be a finite number between 0 and 1' };
   }
-  if (obj.read_line_cap !== undefined && (!Number.isSafeInteger(obj.read_line_cap) || obj.read_line_cap <= 0)) {
+  const rawReadLineCap = obj.read_line_cap !== undefined ? obj.read_line_cap : (inherit ? root.read_line_cap : undefined);
+  if (rawReadLineCap !== undefined && (!Number.isSafeInteger(rawReadLineCap) || rawReadLineCap <= 0)) {
     return { ok: false, code: 'config-malformed', message: 'read_line_cap must be a positive integer' };
   }
-  const rawScope = obj.scope !== undefined ? obj.scope : root.scope;
+  const rawScope = obj.scope !== undefined ? obj.scope : (inherit ? root.scope : undefined);
   if (rawScope !== undefined && (typeof rawScope !== 'string' || !SCOPE_SET.has(rawScope))) {
     return { ok: false, code: 'config-malformed', message: `invalid scope ${JSON.stringify(rawScope)} (expected all or subagents)` };
   }
-  if (obj.ledger_path !== undefined && obj.ledger_path !== null && !isSafePathString(obj.ledger_path)) {
+  const rawLedgerPath = obj.ledger_path !== undefined ? obj.ledger_path : (inherit ? root.ledger_path : undefined);
+  if (rawLedgerPath !== undefined && rawLedgerPath !== null && !isSafePathString(rawLedgerPath)) {
     return { ok: false, code: 'config-malformed', message: 'ledger_path must be a non-empty single-line path string or null' };
   }
 
@@ -357,10 +348,10 @@ export function parseReadCapConfig(rawText) {
       config: {
         mode: 'off',
         maxBytes: obj.max_bytes ?? DEFAULT_MAX_BYTES,
-        ratioB: obj.ratio_b ?? 0.5,
-        readLineCap: obj.read_line_cap ?? DEFAULT_READ_LINE_CAP,
+        ratioB: rawRatioB ?? 0.5,
+        readLineCap: rawReadLineCap ?? DEFAULT_READ_LINE_CAP,
         scope: rawScope ?? 'all',
-        ledgerPath: obj.ledger_path === undefined ? undefined : obj.ledger_path,
+        ledgerPath: rawLedgerPath === undefined ? undefined : rawLedgerPath,
         exempt,
         extCeilings,
         extRejected,
@@ -377,15 +368,118 @@ export function parseReadCapConfig(rawText) {
     config: {
       mode: obj.mode,
       maxBytes: obj.max_bytes,
-      ratioB: obj.ratio_b ?? 0.5,
-      readLineCap: obj.read_line_cap ?? DEFAULT_READ_LINE_CAP,
+      ratioB: rawRatioB ?? 0.5,
+      readLineCap: rawReadLineCap ?? DEFAULT_READ_LINE_CAP,
       scope: rawScope ?? 'all',
-      ledgerPath: obj.ledger_path === undefined ? undefined : obj.ledger_path,
+      ledgerPath: rawLedgerPath === undefined ? undefined : rawLedgerPath,
       exempt,
       extCeilings,
       extRejected,
     },
   };
+}
+
+/**
+ * Parse and validate output-cap config JSON text.
+ * Supports read_cap-only shared configs (returning output-cap mode 'off' when valid).
+ * Never defaults a malformed config to off; returns { ok: false, code, message }.
+ * @param {string} rawText
+ */
+export function parseOutputCapConfig(rawText) {
+  if (typeof rawText !== 'string' || !rawText.trim()) {
+    return { ok: false, code: 'config-malformed', message: 'config file is empty' };
+  }
+  let obj;
+  try {
+    obj = JSON.parse(rawText);
+  } catch (err) {
+    return { ok: false, code: 'config-malformed', message: `invalid JSON (${String(err?.message ?? err).replace(/[\r\n]+/g, ' ')})` };
+  }
+  if (!isPlainObject(obj)) {
+    return { ok: false, code: 'config-malformed', message: 'config root must be a JSON object' };
+  }
+
+  if (obj.mode === undefined && obj.max_chars === undefined && obj.read_cap !== undefined) {
+    const optErr = validateOptionalRootFields(obj);
+    if (optErr) return optErr;
+    const readCheck = validateReadCapObject(obj.read_cap, obj);
+    if (!readCheck.ok) return readCheck;
+    return {
+      ok: true,
+      config: {
+        mode: 'off',
+        maxChars: DEFAULT_MAX_CHARS,
+        ratioB: obj.ratio_b ?? 0.5,
+        archiveDir: obj.archive_dir ?? null,
+        ledgerPath: obj.ledger_path === undefined ? undefined : obj.ledger_path,
+        scope: obj.scope ?? 'all',
+        readLineCap: obj.read_line_cap ?? readCheck.config.readLineCap ?? DEFAULT_READ_LINE_CAP,
+      },
+    };
+  }
+
+  const outRes = validateOutputCapObject(obj);
+  if (!outRes.ok) return outRes;
+  if (obj.read_cap !== undefined) {
+    const readCheck = validateReadCapObject(obj.read_cap, obj);
+    if (!readCheck.ok) return readCheck;
+  }
+  return outRes;
+}
+
+/**
+ * Parse and validate read-cap config JSON text (standalone, nested `read_cap`, or output-cap-only shared config).
+ * Never defaults a malformed config to off.
+ * @param {string} rawText
+ */
+export function parseReadCapConfig(rawText) {
+  if (typeof rawText !== 'string' || !rawText.trim()) {
+    return { ok: false, code: 'config-malformed', message: 'read-cap config file is empty' };
+  }
+  let root;
+  try {
+    root = JSON.parse(rawText);
+  } catch (err) {
+    return { ok: false, code: 'config-malformed', message: `invalid JSON (${String(err?.message ?? err).replace(/[\r\n]+/g, ' ')})` };
+  }
+  if (!isPlainObject(root)) {
+    return { ok: false, code: 'config-malformed', message: 'read-cap config root must be a JSON object' };
+  }
+
+  if (root.read_cap !== undefined) {
+    if (root.mode !== undefined) {
+      const outCheck = validateOutputCapObject(root);
+      if (!outCheck.ok) return outCheck;
+    } else {
+      const optErr = validateOptionalRootFields(root);
+      if (optErr) return optErr;
+    }
+    return validateReadCapObject(root.read_cap, root);
+  }
+
+  const hasReadKeys = root.max_bytes !== undefined
+    || root.exempt_basenames !== undefined
+    || root.max_bytes_by_ext !== undefined;
+  if (!hasReadKeys && root.max_chars !== undefined) {
+    const outRes = validateOutputCapObject(root);
+    if (!outRes.ok) return outRes;
+    return {
+      ok: true,
+      config: {
+        mode: 'off',
+        maxBytes: DEFAULT_MAX_BYTES,
+        ratioB: outRes.config.ratioB,
+        readLineCap: outRes.config.readLineCap,
+        scope: outRes.config.scope,
+        ledgerPath: outRes.config.ledgerPath,
+        exempt: new Set(),
+        extCeilings: new Map(),
+        extRejected: [],
+      },
+    };
+  }
+
+  return validateReadCapObject(root, null);
 }
 
 // ============================================================================
@@ -597,8 +691,8 @@ export function formatInlineFallback(body, opts) {
 
 function normalizePath(filePath) {
   let raw = String(filePath ?? '').replace(/\\/g, '/')
-    .replace(/^\/\/\?\/UNC\//i, '//')
-    .replace(/^\/\/\?\/(?=[A-Za-z]:\/)/i, '');
+    .replace(/^\/\/[?.]\/UNC\//i, '//')
+    .replace(/^\/\/[?.]\/(?=[A-Za-z]:\/)/i, '');
   let prefix = '';
   const unc = /^\/\/([^/]+)\/+([^/]+)(?:\/|$)/.exec(raw);
   if (unc) {
@@ -638,8 +732,9 @@ function extOf(filePath) {
 }
 
 export function formatReadDenial(target, bytes, lines, readLineCap = DEFAULT_READ_LINE_CAP) {
+  const sizeDesc = lines === null ? `${bytes} bytes` : `${bytes} bytes, ${lines} lines`;
   return (
-    `BLOCKED (output-cap read-cap): ${target} is ${bytes} bytes, ${lines} lines. `
+    `BLOCKED (output-cap read-cap): ${target} is ${sizeDesc}. `
     + 'A whole-file Read of a file this size fills context in one call, so this call is refused. Do this instead: '
     + '1. Grep the file for the pattern you need with -n to get line numbers. '
     + `2. Read only that region with offset and limit (at most ${readLineCap} lines per call).`
@@ -660,29 +755,6 @@ export function evaluateReadDecision({
   sessionId,
 }) {
   if (config.mode === 'off') return { decision: 'allow', arm: null, reason: 'mode_off', appliedCeiling: config.maxBytes };
-
-  // Validate bounded read parameters strictly.
-  if (offset !== undefined && (!Number.isSafeInteger(offset) || offset < 1)) {
-    return {
-      decision: 'deny',
-      arm: null,
-      reason: 'invalid_offset',
-      appliedCeiling: config.maxBytes,
-      message: `BLOCKED (output-cap read-cap): invalid Read offset ${JSON.stringify(offset)} (must be a positive integer >= 1).`,
-    };
-  }
-  if (limit !== undefined) {
-    if (Number.isSafeInteger(limit) && limit > 0 && limit <= config.readLineCap) {
-      return { decision: 'allow', arm: null, reason: 'bounded_read', appliedCeiling: config.maxBytes };
-    }
-    return {
-      decision: 'deny',
-      arm: null,
-      reason: 'invalid_limit',
-      appliedCeiling: config.maxBytes,
-      message: `BLOCKED (output-cap read-cap): Read limit ${JSON.stringify(limit)} must be a positive integer <= ${config.readLineCap}.`,
-    };
-  }
 
   const resolvedPath = realFilePath || filePath;
   const realExt = extOf(resolvedPath);
@@ -707,7 +779,35 @@ export function evaluateReadDecision({
   if (extAllowed) {
     return { decision: 'allow', arm, reason: 'ext_ceiling', appliedCeiling };
   }
-  if (config.mode === 'on' || arm === 'B') {
+
+  const enforced = config.mode === 'on' || arm === 'B';
+
+  // Validate bounded read parameters strictly for over-cap files.
+  if (offset !== undefined && (!Number.isSafeInteger(offset) || offset < 1)) {
+    if (!enforced) return { decision: 'allow', arm, reason: 'ab_control', appliedCeiling };
+    return {
+      decision: 'deny',
+      arm,
+      reason: 'invalid_offset',
+      appliedCeiling,
+      message: `BLOCKED (output-cap read-cap): invalid Read offset ${JSON.stringify(offset)} (must be a positive integer >= 1).`,
+    };
+  }
+  if (limit !== undefined) {
+    if (Number.isSafeInteger(limit) && limit > 0 && limit <= config.readLineCap) {
+      return { decision: 'allow', arm: null, reason: 'bounded_read', appliedCeiling };
+    }
+    if (!enforced) return { decision: 'allow', arm, reason: 'ab_control', appliedCeiling };
+    return {
+      decision: 'deny',
+      arm,
+      reason: 'invalid_limit',
+      appliedCeiling,
+      message: `BLOCKED (output-cap read-cap): Read limit ${JSON.stringify(limit)} must be a positive integer <= ${config.readLineCap}.`,
+    };
+  }
+
+  if (enforced) {
     return {
       decision: 'deny',
       arm,
@@ -724,17 +824,54 @@ export function evaluateReadDecision({
 // ============================================================================
 
 function joinPosix(base, ...parts) {
-  let out = String(base ?? '').replace(/\\/g, '/').replace(/\/+$/, '');
+  const normBase = String(base ?? '').replace(/\\/g, '/');
+  let out;
+  if (normBase === '/' || normBase === '//') {
+    out = normBase;
+  } else if (/^[A-Za-z]:\/+$/.test(normBase)) {
+    out = `${normBase.slice(0, 2)}/`;
+  } else {
+    out = normBase.replace(/\/+$/, '');
+  }
   for (const part of parts) {
     const clean = String(part ?? '').replace(/\\/g, '/').replace(/^\/+/, '');
     if (!clean) continue;
-    out = out ? `${out}/${clean}` : clean;
+    if (!out) out = clean;
+    else if (out.endsWith('/')) out = `${out}${clean}`;
+    else out = `${out}/${clean}`;
   }
   return out;
 }
 
 function isAbsPath(p) {
-  return /^([A-Za-z]:[\\/]|\/)/.test(String(p ?? ''));
+  return /^(?:[A-Za-z]:[\\/]|[\\/])/.test(String(p ?? ''));
+}
+
+function isDriveRelativePath(p) {
+  return /^[A-Za-z]:(?![\\/])/.test(String(p ?? ''));
+}
+
+function stripWinDevicePrefix(p) {
+  const s = String(p ?? '');
+  if (/^[\\/]{2}[?.][\\/]UNC[\\/]/i.test(s)) {
+    return s.replace(/^[\\/]{2}[?.][\\/]UNC[\\/]/i, '//').replace(/\\/g, '/');
+  }
+  if (/^[\\/]{2}[?.][\\/](?=[A-Za-z]:[\\/])/i.test(s)) {
+    return s.replace(/^[\\/]{2}[?.][\\/]/i, '').replace(/\\/g, '/');
+  }
+  return s;
+}
+
+function parentPosixDir(p) {
+  const norm = normalizePath(p);
+  if (!norm || norm === '/' || /^[A-Za-z]:\/$/.test(norm)) return norm || '/';
+  if (/^\/\/[^/]+\/[^/]+\/?$/.test(norm)) return norm.endsWith('/') ? norm : `${norm}/`;
+  const trimmed = norm.replace(/\/+$/, '');
+  const idx = trimmed.lastIndexOf('/');
+  if (idx < 0) return '.';
+  if (idx === 0) return '/';
+  if (/^[A-Za-z]:$/.test(trimmed.slice(0, idx))) return `${trimmed.slice(0, idx)}/`;
+  return trimmed.slice(0, idx);
 }
 
 async function safeCwd($, event) {
@@ -745,6 +882,31 @@ async function safeCwd($, event) {
     if (r && typeof r === 'object' && typeof r.value === 'string' && r.value.trim()) return r.value;
   } catch {
     // fail closed in caller
+  }
+  return '';
+}
+
+async function safeEnvGet($, options, name) {
+  if (options?.env && typeof options.env === 'object') {
+    const v = options.env[name];
+    return typeof v === 'string' && v.trim() ? v.trim() : '';
+  }
+  let raw;
+  try {
+    if (name === 'BNDRY_OUTPUT_CAP_CONFIG') raw = await $.env.get('BNDRY_OUTPUT_CAP_CONFIG');
+    else if (name === 'BNDRY_READ_CAP_CONFIG') raw = await $.env.get('BNDRY_READ_CAP_CONFIG');
+    else if (name === 'BNDRY_OUTPUT_CAP_ARCHIVE_DIR') raw = await $.env.get('BNDRY_OUTPUT_CAP_ARCHIVE_DIR');
+    else return '';
+  } catch (err) {
+    if (err instanceof TypeError) return '';
+    throw err;
+  }
+  if (typeof raw === 'string') return raw.trim();
+  if (raw && typeof raw === 'object') {
+    if (raw.deny !== undefined || raw.error !== undefined || raw.isError === true) {
+      throw new Error(String(raw.deny ?? raw.error ?? 'env.get failed'));
+    }
+    if (typeof raw.value === 'string') return raw.value.trim();
   }
   return '';
 }
@@ -791,6 +953,94 @@ async function statViaApi($, filePath) {
   }
 }
 
+async function removeViaApi($, filePath) {
+  if (!filePath) return;
+  try {
+    await $.fs.remove(filePath);
+  } catch {
+    // Best-effort cleanup of corrupt/partial archive files.
+  }
+}
+
+let ledgerChain = Promise.resolve();
+
+function appendLedgerViaApi($, ledgerPath, row) {
+  if (!ledgerPath) return Promise.resolve();
+  const task = ledgerChain.then(async () => {
+    let existing = '';
+    const rd = await readTextViaApi($, ledgerPath);
+    if (rd.status === 'ok') existing = rd.text;
+    else if (rd.status !== 'absent') return;
+    const sep = existing && !existing.endsWith('\n') ? '\n' : '';
+    await $.fs.write(ledgerPath, `${existing}${sep}${JSON.stringify(row)}\n`);
+  }).catch(() => {
+    // Ledger failure is tolerated by design and never alters hook output or decision.
+  });
+  ledgerChain = task;
+  return task;
+}
+
+async function resolveAndStatReadTarget($, cwd, rawPath) {
+  let effective = String(rawPath);
+  if (isDriveRelativePath(effective)) {
+    const normCwd = String(cwd ?? '').replace(/\\/g, '/');
+    if (/^[A-Za-z]:\//.test(normCwd) && normCwd[0].toLowerCase() === effective[0].toLowerCase()) {
+      effective = effective.slice(2);
+    } else {
+      return { target: effective, stRes: { status: 'error', message: `drive-relative path ${effective} does not match cwd drive` } };
+    }
+  }
+
+  if (!/(?:^|[\\/])\.\.(?:[\\/]|$)/.test(effective)) {
+    const target = isAbsPath(effective) ? effective : joinPosix(cwd, effective);
+    let stRes = await statViaApi($, target);
+    if (stRes.status === 'absent') {
+      const stripped = stripWinDevicePrefix(target);
+      if (stripped !== target) {
+        const retry = await statViaApi($, stripped);
+        if (retry.status !== 'absent') return { target: stripped, stRes: retry };
+      }
+    }
+    return { target, stRes };
+  }
+
+  let cur;
+  let rest;
+  if (isAbsPath(effective)) {
+    const clean = stripWinDevicePrefix(effective).replace(/\\/g, '/');
+    const unc = /^\/\/([^/]+)\/+([^/]+)(?:\/|$)/.exec(clean);
+    if (unc) {
+      cur = `//${unc[1]}/${unc[2]}/`;
+      rest = clean.slice(unc[0].length);
+    } else if (/^[A-Za-z]:\//.test(clean)) {
+      cur = clean.slice(0, 3);
+      rest = clean.slice(3);
+    } else {
+      cur = '/';
+      rest = clean.replace(/^\/+/, '');
+    }
+  } else {
+    cur = String(cwd).replace(/\\/g, '/');
+    rest = effective.replace(/\\/g, '/');
+  }
+
+  for (const seg of rest.split('/')) {
+    if (!seg || seg === '.') continue;
+    if (seg === '..') {
+      const mid = await statViaApi($, cur);
+      if (mid.status !== 'ok') return { target: cur, stRes: mid };
+      if (typeof mid.stat.realPath === 'string' && mid.stat.realPath) {
+        cur = mid.stat.realPath;
+      }
+      cur = parentPosixDir(cur);
+    } else {
+      cur = joinPosix(cur, seg);
+    }
+  }
+  const stRes = await statViaApi($, cur);
+  return { target: cur, stRes };
+}
+
 const DESCRIBE_HINTS = {
   Bash: OUTPUT_CAP_HINT,
   PowerShell: OUTPUT_CAP_HINT,
@@ -800,20 +1050,22 @@ const DESCRIBE_HINTS = {
 /**
  * Register @bndry.dev/output-cap plugin handlers on a Claude Code plugin host.
  * @param {Function} on
- * @param {{ configPath?: string, clock?: () => number }} [options]
+ * @param {{ configPath?: string, clock?: () => number, describeTools?: boolean, env?: Record<string, string | undefined> }} [options]
  */
 export function register(on, options = {}) {
   const getClock = typeof options.clock === 'function' ? options.clock : () => Date.now();
 
-  for (const [tool, hint] of Object.entries(DESCRIBE_HINTS)) {
-    on('tool.describe', { tool }, async ($, event, next) => {
-      const base = await next(event);
-      if (event?.provider?.plugin !== 'engine' || event?.provider?.tier !== 'core' || typeof base?.description !== 'string') {
-        return base;
-      }
-      if (base.description.includes(hint)) return base;
-      return { ...base, description: `${base.description}\n\n${hint}` };
-    });
+  if (options.describeTools !== false) {
+    for (const [tool, hint] of Object.entries(DESCRIBE_HINTS)) {
+      on('tool.describe', { tool }, async ($, event, next) => {
+        const base = await next(event);
+        if (event?.provider?.plugin !== 'engine' || event?.provider?.tier !== 'core' || typeof base?.description !== 'string') {
+          return base;
+        }
+        if (base.description.includes(hint)) return base;
+        return { ...base, description: `${base.description}\n\n${hint}` };
+      });
+    }
   }
 
   on('tool.check', { tool: 'Read' }, async ($, event, next) => {
@@ -824,10 +1076,15 @@ export function register(on, options = {}) {
       if (!cwd) {
         return { decision: 'deny', reason: 'output-cap read-cap ERROR: missing cwd (fail-closed).' };
       }
-      const cfgPath = options.configPath || joinPosix(cwd, '.bndry', 'output-cap.json');
+      const envReadCfg = await safeEnvGet($, options, 'BNDRY_READ_CAP_CONFIG');
+      const envOutCfg = envReadCfg ? '' : await safeEnvGet($, options, 'BNDRY_OUTPUT_CAP_CONFIG');
+      const explicitRaw = options.configPath || envReadCfg || envOutCfg;
+      const cfgPath = explicitRaw
+        ? (isAbsPath(explicitRaw) ? explicitRaw : joinPosix(cwd, explicitRaw))
+        : joinPosix(cwd, '.bndry', 'output-cap.json');
       const cfgRead = await readTextViaApi($, cfgPath);
       if (cfgRead.status === 'absent') {
-        if (options.configPath) {
+        if (explicitRaw) {
           return { decision: 'deny', reason: `output-cap read-cap ERROR: config unreadable at ${cfgPath} (ENOENT).` };
         }
         return base;
@@ -847,8 +1104,7 @@ export function register(on, options = {}) {
       if (!isPlainObject(args) || typeof args.file_path !== 'string' || !args.file_path.trim()) {
         return { decision: 'deny', reason: 'output-cap read-cap ERROR: missing file_path (fail-closed).' };
       }
-      const target = isAbsPath(args.file_path) ? args.file_path : joinPosix(cwd, args.file_path);
-      const stRes = await statViaApi($, target);
+      const { target, stRes } = await resolveAndStatReadTarget($, cwd, args.file_path);
       if (stRes.status === 'absent') return base;
       if (stRes.status === 'error') {
         return { decision: 'deny', reason: `output-cap read-cap ERROR: stat failed (${stRes.message}).` };
@@ -859,17 +1115,40 @@ export function register(on, options = {}) {
       if (!isRegularFile) return base;
 
       const sizeBytes = Number(stRes.stat.size ?? 0);
-      const sessionId = String(event?.session_id ?? event?.sessionId ?? event?.agentId ?? 'default-session');
+      const sessionId = String(event?.session_id ?? event?.sessionId ?? event?.agent_id ?? event?.agentId ?? 'default-session');
+      const realTarget = stRes.stat.realPath || target;
       const verdict = evaluateReadDecision({
         filePath: target,
-        realFilePath: stRes.stat.realPath || target,
+        realFilePath: realTarget,
         sizeBytes,
-        lineCountVal: 0,
+        lineCountVal: null,
         limit: args.limit,
         offset: args.offset,
         config,
         sessionId,
       });
+
+      const ledgerPath = config.ledgerPath === null
+        ? null
+        : (config.ledgerPath
+          ? (isAbsPath(config.ledgerPath) ? config.ledgerPath : joinPosix(cwd, config.ledgerPath))
+          : joinPosix(cwd, '.bndry', 'read-cap.jsonl'));
+      if (verdict.reason !== 'under_cap' && verdict.reason !== 'exempt_ext' && verdict.reason !== 'bounded_read') {
+        await appendLedgerViaApi($, ledgerPath, {
+          ts: new Date(Number(getClock())).toISOString(),
+          session_id: sessionId,
+          mode: config.mode,
+          arm: verdict.arm,
+          bytes: sizeBytes,
+          max_bytes: config.maxBytes,
+          applied_ceiling: verdict.appliedCeiling,
+          decision: verdict.decision,
+          file: baseOf(realTarget),
+          reason: verdict.reason,
+          ...(config.extRejected.length ? { rejected_config_entries: config.extRejected } : {}),
+        });
+      }
+
       if (verdict.decision === 'deny') {
         return { decision: 'deny', reason: verdict.message };
       }
@@ -894,13 +1173,19 @@ export function register(on, options = {}) {
         }),
       };
     };
+    let activeArchiveFile = '';
+    let activeViewFile = '';
     try {
       if (!isPlainObject(answered) || typeof answered.result !== 'string') return answered;
       const cwd = await safeCwd($, event);
       if (!cwd) return inlineFailClosed('missing-cwd', 'missing cwd (fail-closed)');
-      const cfgPath = options.configPath || joinPosix(cwd, '.bndry', 'output-cap.json');
+      const envOutCfg = await safeEnvGet($, options, 'BNDRY_OUTPUT_CAP_CONFIG');
+      const explicitRaw = options.configPath || envOutCfg;
+      const cfgPath = explicitRaw
+        ? (isAbsPath(explicitRaw) ? explicitRaw : joinPosix(cwd, explicitRaw))
+        : joinPosix(cwd, '.bndry', 'output-cap.json');
       const cfgRead = await readTextViaApi($, cfgPath);
-      if (cfgRead.status === 'absent' && !options.configPath) return answered;
+      if (cfgRead.status === 'absent' && !explicitRaw) return answered;
       if (cfgRead.status === 'absent') {
         return inlineFailClosed('config-unreadable', `config unreadable at ${cfgPath} (ENOENT)`);
       }
@@ -916,78 +1201,142 @@ export function register(on, options = {}) {
       if (config.scope === 'subagents' && !isSubagentPayload(event)) return answered;
 
       const text = answered.result;
-      if (text.length <= config.maxChars) return answered;
+      const sessionId = String(event?.session_id ?? event?.sessionId ?? event?.agent_id ?? event?.agentId ?? 'default-session');
+      const arm = config.mode === 'ab' ? assignArm(sessionId, config.ratioB) : null;
+      const ledgerPath = config.ledgerPath === null
+        ? null
+        : (config.ledgerPath
+          ? (isAbsPath(config.ledgerPath) ? config.ledgerPath : joinPosix(cwd, config.ledgerPath))
+          : joinPosix(cwd, '.bndry', 'output-cap.jsonl'));
 
-      const sessionId = String(event?.session_id ?? event?.sessionId ?? event?.agentId ?? 'default-session');
-      if (config.mode === 'ab' && assignArm(sessionId, config.ratioB) !== 'B') return answered;
+      const shouldCap = text.length > config.maxChars && (config.mode === 'on' || arm === 'B');
+      if (!shouldCap) {
+        await appendLedgerViaApi($, ledgerPath, {
+          ts: new Date(Number(getClock())).toISOString(),
+          session_id: sessionId,
+          mode: config.mode,
+          arm,
+          chars: text.length,
+          capped: false,
+          omitted: 0,
+          max_chars: config.maxChars,
+        });
+        return answered;
+      }
 
       const bytes = UTF8_ENCODER.encode(text);
       const expectedHash = sha256Hex(bytes);
-      const archiveRoot = config.archiveDir
-        ? (isAbsPath(config.archiveDir) ? config.archiveDir : joinPosix(cwd, config.archiveDir))
+      const envArchiveDir = await safeEnvGet($, options, 'BNDRY_OUTPUT_CAP_ARCHIVE_DIR');
+      const archiveDirRaw = envArchiveDir || config.archiveDir || '';
+      const archiveRoot = archiveDirRaw
+        ? (isAbsPath(archiveDirRaw) ? archiveDirRaw : joinPosix(cwd, archiveDirRaw))
         : joinPosix(cwd, '.bndry', 'output-cap-archives');
       const stamp = new Date(Number(getClock())).toISOString().replace(/:/g, '-');
-      const archiveFile = joinPosix(archiveRoot, sessionDirectory(sessionId), `${stamp}-${expectedHash.slice(0, 8)}.txt`);
+      const sessionDir = joinPosix(archiveRoot, sessionDirectory(sessionId));
 
-      const writeRes = await $.fs.write(archiveFile, text);
-      if (writeRes && typeof writeRes === 'object' && (writeRes.deny !== undefined || writeRes.error !== undefined || writeRes.isError === true)) {
-        const msg = String(writeRes.deny ?? writeRes.error ?? 'write failed');
+      let archiveFile = joinPosix(sessionDir, `${stamp}-${expectedHash.slice(0, 8)}.txt`);
+      for (let slot = 0; slot < 16; slot += 1) {
+        const suffix = slot ? `.${slot}` : '';
+        const candidate = joinPosix(sessionDir, `${stamp}${suffix}-${expectedHash.slice(0, 8)}.txt`);
+        const exists = await statViaApi($, candidate);
+        if (exists.status === 'absent') {
+          archiveFile = candidate;
+          break;
+        }
+        if (exists.status !== 'ok') break;
+      }
+      activeArchiveFile = archiveFile;
+
+      const failArchive = async (errorCode, errorDetail) => {
+        if (activeViewFile) await removeViaApi($, activeViewFile);
+        await removeViaApi($, archiveFile);
+        await appendLedgerViaApi($, ledgerPath, {
+          ts: new Date(Number(getClock())).toISOString(),
+          session_id: sessionId,
+          mode: config.mode,
+          arm,
+          chars: text.length,
+          capped: false,
+          omitted: 0,
+          max_chars: config.maxChars,
+          error: errorCode,
+        });
         return {
           ...answered,
           result: formatInlineFallback(text, {
             bytesLength: bytes.length,
             hash: expectedHash,
-            errorCode: 'archive-write-failed',
-            errorDetail: msg,
+            errorCode,
+            errorDetail,
           }),
         };
+      };
+
+      const writeRes = await $.fs.write(archiveFile, text);
+      if (writeRes && typeof writeRes === 'object' && (writeRes.deny !== undefined || writeRes.error !== undefined || writeRes.isError === true)) {
+        return await failArchive('archive-write-failed', String(writeRes.deny ?? writeRes.error ?? 'write failed'));
       }
 
       const verifyRead = await readTextViaApi($, archiveFile);
       if (verifyRead.status !== 'ok') {
-        return {
-          ...answered,
-          result: formatInlineFallback(text, {
-            bytesLength: bytes.length,
-            hash: expectedHash,
-            errorCode: 'archive-verify-read',
-            errorDetail: verifyRead.message || 'readback failed',
-          }),
-        };
+        return await failArchive('archive-verify-read', verifyRead.message || 'readback failed');
       }
       const verifyBytes = UTF8_ENCODER.encode(verifyRead.text);
       if (verifyBytes.length !== bytes.length) {
-        return {
-          ...answered,
-          result: formatInlineFallback(text, {
-            bytesLength: bytes.length,
-            hash: expectedHash,
-            errorCode: 'archive-verify-size',
-            errorDetail: `expected ${bytes.length} B, got ${verifyBytes.length} B`,
-          }),
-        };
+        return await failArchive('archive-verify-size', `expected ${bytes.length} B, got ${verifyBytes.length} B`);
       }
       const verifyHash = sha256Hex(verifyBytes);
       if (verifyHash !== expectedHash) {
-        return {
-          ...answered,
-          result: formatInlineFallback(text, {
-            bytesLength: bytes.length,
-            hash: expectedHash,
-            errorCode: 'archive-verify-hash',
-            errorDetail: `expected ${expectedHash}, got ${verifyHash}`,
-          }),
-        };
+        return await failArchive('archive-verify-hash', `expected ${expectedHash}, got ${verifyHash}`);
+      }
+
+      let viewFile = null;
+      let viewLines = 0;
+      const wrapped = wrapLongLines(bytes);
+      if (wrapped) {
+        viewFile = `${archiveFile}.wrapped.txt`;
+        activeViewFile = viewFile;
+        const wrappedText = UTF8_DECODER.decode(wrapped);
+        const expectedViewHash = sha256Hex(wrapped);
+        const viewWrite = await $.fs.write(viewFile, wrappedText);
+        if (viewWrite && typeof viewWrite === 'object' && (viewWrite.deny !== undefined || viewWrite.error !== undefined || viewWrite.isError === true)) {
+          return await failArchive('archive-write-failed', String(viewWrite.deny ?? viewWrite.error ?? 'wrapped view write failed'));
+        }
+        const viewRead = await readTextViaApi($, viewFile);
+        if (viewRead.status !== 'ok') {
+          return await failArchive('archive-verify-read', viewRead.message || 'wrapped view readback failed');
+        }
+        const viewReadBytes = UTF8_ENCODER.encode(viewRead.text);
+        if (viewReadBytes.length !== wrapped.length) {
+          return await failArchive('archive-verify-size', `wrapped view expected ${wrapped.length} B, got ${viewReadBytes.length} B`);
+        }
+        const actualViewHash = sha256Hex(viewReadBytes);
+        if (actualViewHash !== expectedViewHash) {
+          return await failArchive('archive-verify-hash', `wrapped view expected ${expectedViewHash}, got ${actualViewHash}`);
+        }
+        viewLines = byteLineCount(wrapped);
       }
 
       const formatted = formatCappedOutput(
         text,
         config.maxChars,
-        { file: archiveFile, bytes: bytes.length, hash: expectedHash, view: null, viewLines: 0 },
+        { file: archiveFile, bytes: bytes.length, hash: expectedHash, view: viewFile, viewLines },
         { readLineCap: config.readLineCap },
       );
+      await appendLedgerViaApi($, ledgerPath, {
+        ts: new Date(Number(getClock())).toISOString(),
+        session_id: sessionId,
+        mode: config.mode,
+        arm,
+        chars: text.length,
+        capped: true,
+        omitted: formatted.omitted,
+        max_chars: config.maxChars,
+      });
       return { ...answered, result: formatted.text };
     } catch (err) {
+      if (activeViewFile) await removeViaApi($, activeViewFile);
+      if (activeArchiveFile) await removeViaApi($, activeArchiveFile);
       if (!isPlainObject(answered) || typeof answered.result !== 'string') return answered;
       const detail = String(err?.message ?? err).replace(/[\r\n]+/g, ' ').trim();
       return inlineFailClosed('internal-error', detail || 'unexpected error');

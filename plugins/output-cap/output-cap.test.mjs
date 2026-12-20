@@ -14,6 +14,7 @@ import {
   READ_CAP_HINT,
   assignArm,
   evaluateReadDecision,
+  isSubagentPayload,
   parseOutputCapConfig,
   parseReadCapConfig,
   register,
@@ -38,11 +39,20 @@ const LONE_SURROGATE_RE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF
 
 function withTempDir(fn) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bndry-output-cap-'));
+  let result;
   try {
-    return fn(dir);
-  } finally {
+    result = fn(dir);
+  } catch (err) {
     fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
+    throw err;
   }
+  if (result && typeof result.then === 'function') {
+    return result.finally(() => {
+      fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
+    });
+  }
+  fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
+  return result;
 }
 
 function runSubprocess(scriptPath, payload, { env = {}, raw, preload } = {}) {
@@ -993,4 +1003,594 @@ test('package files contain zero forbidden internal references, lane wording, gu
       assert.equal(pattern.test(text), false, `${rel} matched forbidden pattern ${pattern}`);
     }
   }
+});
+
+test('shared .bndry/output-cap.json supports single-feature configs and nested read_cap root inheritance', async () => {
+  await withTempDir(async (dir) => {
+    const cwd = path.join(dir, 'repo');
+    const bndryDir = path.join(cwd, '.bndry');
+    fs.mkdirSync(bndryDir, { recursive: true });
+    const smallFile = path.join(cwd, 'tiny.txt');
+    const largeFile = path.join(cwd, 'large.log');
+    fs.writeFileSync(smallFile, 'hello\n');
+    fs.writeFileSync(largeFile, 'x'.repeat(50000) + '\n');
+
+    // Scenario A: output-cap-only shared config -> read_cap is off, never fails closed on Read.
+    const cfgOutOnly = JSON.stringify({ mode: 'on', max_chars: 20000 });
+    const parsedReadA = parseReadCapConfig(cfgOutOnly);
+    assert.equal(parsedReadA.ok, true, `output-cap-only config must parse as read_cap off: ${parsedReadA.message}`);
+    assert.equal(parsedReadA.config.mode, 'off');
+
+    fs.writeFileSync(path.join(bndryDir, 'output-cap.json'), cfgOutOnly);
+    assert.equal(processPreToolUseRead({
+      session_id: 's-shared-a',
+      cwd,
+      tool_name: 'Read',
+      tool_input: { file_path: smallFile },
+    }).action, 'allow');
+    assert.equal(processPreToolUseRead({
+      session_id: 's-shared-a',
+      cwd,
+      tool_name: 'Read',
+      tool_input: { file_path: largeFile },
+    }).action, 'allow');
+    const rReadA = runSubprocess(READ_HOOK, {
+      session_id: 's-shared-a',
+      cwd,
+      tool_name: 'Read',
+      tool_input: { file_path: smallFile },
+    });
+    assert.equal(rReadA.status, 0, `READ_HOOK must allow under output-cap-only config, stderr=${rReadA.stderr}`);
+
+    const events = [];
+    register((ev, ...rest) => events.push({ ev, match: rest.length > 1 ? rest[0] : null, fn: rest.at(-1) }));
+    const checkHandler = events.find((e) => e.ev === 'tool.check').fn;
+    const callHandler = events.find((e) => e.ev === 'tool.call').fn;
+
+    const apiOutOnly = {
+      session: { cwd: async () => '/repo' },
+      fs: {
+        read: async () => ({ value: cfgOutOnly }),
+        stat: async () => ({ size: 50000, kind: 'file', realPath: '/repo/large.log' }),
+      },
+    };
+    const plugReadA = await checkHandler(apiOutOnly, { tool: 'Read', cwd: '/repo', args: { file_path: 'large.log' } }, async () => ({ decision: 'allow' }));
+    assert.equal(plugReadA.decision, 'allow', 'register.js tool.check must allow when config only enables output-cap');
+
+    // Malformed output-cap-only configs must still fail closed on parseReadCapConfig.
+    assert.equal(parseReadCapConfig(JSON.stringify({ mode: 'on', max_chars: -5 })).ok, false);
+    assert.equal(parseReadCapConfig(JSON.stringify({ mode: 'on' })).ok, false);
+
+    // Scenario B: read_cap-only shared config -> output-cap is off, never errors on Bash.
+    const cfgReadOnly = JSON.stringify({ read_cap: { mode: 'on', max_bytes: 500 } });
+    const parsedOutB = parseOutputCapConfig(cfgReadOnly);
+    assert.equal(parsedOutB.ok, true, `read_cap-only config must parse as output-cap off: ${parsedOutB.message}`);
+    assert.equal(parsedOutB.config.mode, 'off');
+
+    fs.writeFileSync(path.join(bndryDir, 'output-cap.json'), cfgReadOnly);
+    assert.equal(processPostToolUse({
+      session_id: 's-shared-b',
+      cwd,
+      tool_name: 'Bash',
+      tool_response: { stdout: 'x'.repeat(2000), stderr: '' },
+    }).action, 'passthrough');
+    const rPostB = runSubprocess(POST_HOOK, {
+      session_id: 's-shared-b',
+      cwd,
+      tool_name: 'Bash',
+      tool_response: { stdout: 'x'.repeat(2000), stderr: '' },
+    });
+    assert.equal(rPostB.status, 0, `POST_HOOK must passthrough under read_cap-only config, stderr=${rPostB.stderr}`);
+    assert.equal(rPostB.stdout, '');
+
+    const apiReadOnly = {
+      session: { cwd: async () => '/repo' },
+      fs: { read: async () => ({ value: cfgReadOnly }) },
+    };
+    const sampleOut = 'bash-output-line\n'.repeat(20);
+    const plugPostB = await callHandler(apiReadOnly, { tool: 'Bash', session_id: 's-shared-b', cwd: '/repo' }, async () => ({ result: sampleOut }));
+    assert.equal(plugPostB.result, sampleOut, 'register.js tool.call must not add error footer under read_cap-only config');
+
+    // Empty object and malformed read_cap-only configs must still fail closed.
+    assert.equal(parseOutputCapConfig('{}').ok, false);
+    assert.equal(parseOutputCapConfig(JSON.stringify({ read_cap: { mode: 'bogus' } })).ok, false);
+
+    // Finding 9: nested read_cap inherits root ratio_b, read_line_cap, and ledger_path (including null).
+    const cfgInheritNull = JSON.stringify({
+      mode: 'ab',
+      max_chars: 200,
+      ratio_b: 1,
+      read_line_cap: 250,
+      ledger_path: null,
+      read_cap: { mode: 'ab', max_bytes: 500 },
+    });
+    const parsedInherit = parseReadCapConfig(cfgInheritNull);
+    assert.equal(parsedInherit.ok, true, parsedInherit.message);
+    assert.equal(parsedInherit.config.ratioB, 1);
+    assert.equal(parsedInherit.config.readLineCap, 250);
+    assert.equal(parsedInherit.config.ledgerPath, null);
+
+    fs.writeFileSync(path.join(bndryDir, 'output-cap.json'), cfgInheritNull);
+    const denyNoLedger = processPreToolUseRead({
+      session_id: 's-inherit-null',
+      cwd,
+      tool_name: 'Read',
+      tool_input: { file_path: largeFile },
+    });
+    assert.equal(denyNoLedger.action, 'deny', 'inherited ratio_b=1 must bucket into arm B and deny');
+    assert.equal(fs.existsSync(path.join(bndryDir, 'read-cap.jsonl')), false, 'inherited root ledger_path=null must suppress read-cap.jsonl');
+
+    const sharedLedgerRel = '.bndry/shared.jsonl';
+    fs.writeFileSync(path.join(bndryDir, 'output-cap.json'), JSON.stringify({
+      mode: 'on',
+      max_chars: 200,
+      ledger_path: sharedLedgerRel,
+      read_cap: { mode: 'on', max_bytes: 500 },
+    }));
+    const denySharedLedger = processPreToolUseRead({
+      session_id: 's-inherit-shared',
+      cwd,
+      tool_name: 'Read',
+      tool_input: { file_path: largeFile },
+    });
+    assert.equal(denySharedLedger.action, 'deny');
+    const sharedLedgerPath = path.join(cwd, sharedLedgerRel);
+    assert.equal(fs.existsSync(sharedLedgerPath), true, 'nested read_cap must inherit root ledger_path');
+    const rows = fs.readFileSync(sharedLedgerPath, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+    assert.equal(rows.at(-1).decision, 'deny');
+    assert.equal(rows.at(-1).bytes, fs.statSync(largeFile).size);
+  });
+});
+
+test('CLI PostToolUse caps and archives oversized stderr alongside stdout and fails closed on non-string stderr', () => {
+  withTempDir((dir) => {
+    const cwd = path.join(dir, 'work');
+    const archiveDir = path.join(dir, 'archives');
+    fs.mkdirSync(cwd, { recursive: true });
+    const cfgPath = path.join(dir, 'cfg.json');
+    fs.writeFileSync(cfgPath, JSON.stringify({ mode: 'on', max_chars: 100, archive_dir: archiveDir }));
+
+    // 1,000,000-char stderr with tiny stdout (probe P3 reproduction).
+    const megaStderr = `ERR-START\n${'e'.repeat(1000000)}\nERR-END\n`;
+    const resMega = processPostToolUse({
+      session_id: 's-mega-stderr',
+      cwd,
+      tool_name: 'Bash',
+      tool_response: { stdout: 'ok\n', stderr: megaStderr, interrupted: false },
+    }, { configPath: cfgPath });
+    assert.equal(resMega.action, 'replace', 'oversized stderr must not passthrough');
+    assert.equal(resMega.updatedToolOutput.stdout, 'ok\n', 'small stdout must remain byte-identical');
+    assert.ok(resMega.updatedToolOutput.stderr.includes('ERR-START'), 'capped stderr keeps head');
+    assert.ok(resMega.updatedToolOutput.stderr.includes('ERR-END'), 'capped stderr keeps tail');
+    assert.match(resMega.updatedToolOutput.stderr, /\[output-cap: \d+ of \d+ characters omitted/);
+    const megaPtr = extractArchivePath(resMega.updatedToolOutput.stderr);
+    assert.ok(megaPtr, 'capped stderr must include verified archive pointer');
+    assert.equal(fs.readFileSync(megaPtr.file).length, Buffer.byteLength(megaStderr, 'utf8'));
+    assert.equal(megaPtr.hash, nodeSha256(megaStderr));
+
+    // Subprocess end-to-end with 50,000-char stderr.
+    const subStderr = Array.from({ length: 1000 }, (_, i) => `err-${String(i).padStart(4, '0')}:${'z'.repeat(40)}\n`).join('');
+    const rSub = runSubprocess(POST_HOOK, {
+      session_id: 's-sub-stderr',
+      cwd,
+      tool_name: 'Bash',
+      tool_response: { stdout: 'ok\n', stderr: subStderr, interrupted: false },
+    }, { env: { BNDRY_OUTPUT_CAP_CONFIG: cfgPath } });
+    assert.equal(rSub.status, 0, rSub.stderr);
+    const subOut = JSON.parse(rSub.stdout).hookSpecificOutput.updatedToolOutput;
+    assert.equal(subOut.stdout, 'ok\n');
+    const subPtr = extractArchivePath(subOut.stderr);
+    assert.ok(subPtr);
+    assert.equal(nodeSha256(fs.readFileSync(subPtr.file)), nodeSha256(subStderr));
+
+    // Both stdout and stderr over cap -> two distinct verified archives.
+    const bigStdout = Array.from({ length: 40 }, (_, i) => `out-${i}: data-row\n`).join('');
+    const bigStderr = Array.from({ length: 40 }, (_, i) => `err-${i}: warn-row\n`).join('');
+    const resBoth = processPostToolUse({
+      session_id: 's-both-streams',
+      cwd,
+      tool_name: 'Bash',
+      tool_response: { stdout: bigStdout, stderr: bigStderr },
+    }, { configPath: cfgPath });
+    assert.equal(resBoth.action, 'replace');
+    const pOut = extractArchivePath(resBoth.updatedToolOutput.stdout);
+    const pErr = extractArchivePath(resBoth.updatedToolOutput.stderr);
+    assert.ok(pOut && pErr);
+    assert.notEqual(pOut.file, pErr.file);
+    assert.equal(nodeSha256(fs.readFileSync(pOut.file)), nodeSha256(bigStdout));
+    assert.equal(nodeSha256(fs.readFileSync(pErr.file)), nodeSha256(bigStderr));
+
+    // Short-write archive failure on stderr falls back inline losslessly.
+    const resErrFallback = processPostToolUse({
+      session_id: 's-stderr-fallback',
+      cwd,
+      tool_name: 'Bash',
+      tool_response: { stdout: 'ok\n', stderr: bigStderr },
+    }, {
+      configPath: cfgPath,
+      fsOps: { writeSync: () => 0 },
+    });
+    assert.equal(resErrFallback.action, 'replace');
+    assert.equal(resErrFallback.inlineFallback, true);
+    assert.equal(resErrFallback.updatedToolOutput.stdout, 'ok\n');
+    assert.ok(resErrFallback.updatedToolOutput.stderr.startsWith(bigStderr));
+    assert.match(resErrFallback.updatedToolOutput.stderr, /archive-short-write/);
+
+    // Non-string stderr fails closed with tool-response-shape.
+    const resBadStderr = processPostToolUse({
+      session_id: 's-bad-stderr',
+      cwd,
+      tool_name: 'Bash',
+      tool_response: { stdout: 'ok\n', stderr: 123 },
+    }, { configPath: cfgPath });
+    assert.equal(resBadStderr.action, 'error');
+    assert.equal(resBadStderr.code, 'tool-response-shape');
+  });
+});
+
+test('register.js tool.check treats UNC, extended-length, device, and POSIX root paths as absolute', async () => {
+  const events = [];
+  register((ev, ...rest) => events.push({ ev, match: rest.length > 1 ? rest[0] : null, fn: rest.at(-1) }));
+  const checkHandler = events.find((e) => e.ev === 'tool.check').fn;
+  const cfgText = JSON.stringify({ read_cap: { mode: 'on', max_bytes: 500, read_line_cap: 400 } });
+
+  const absPaths = [
+    '\\\\server\\share\\big.log',
+    '//server/share/big.log',
+    '\\\\?\\C:\\big.log',
+    '\\\\?\\UNC\\server\\share\\big.log',
+    '\\\\.\\C:\\big.log',
+  ];
+
+  for (const absPath of absPaths) {
+    const queried = [];
+    const api = {
+      session: { cwd: async () => 'C:/repo' },
+      fs: {
+        read: async () => ({ value: cfgText }),
+        stat: async (p) => {
+          queried.push(p);
+          if (p === absPath) return { size: 5_000_000, kind: 'file', realPath: absPath };
+          return { value: undefined };
+        },
+      },
+    };
+    const res = await checkHandler(api, { tool: 'Read', cwd: 'C:/repo', args: { file_path: absPath } }, async () => ({ decision: 'allow' }));
+    assert.equal(res.decision, 'deny', `must deny 5MB file at ${absPath}, queried=${JSON.stringify(queried)}`);
+    assert.ok(queried.every((q) => !String(q).startsWith('C:/repo/')), `must never glue ${absPath} under cwd, got ${JSON.stringify(queried)}`);
+  }
+
+  // POSIX root cwd '/' must preserve leading slash when joining relative file_path.
+  const rootQueried = [];
+  const rootApi = {
+    session: { cwd: async () => '/' },
+    fs: {
+      read: async () => ({ value: cfgText }),
+      stat: async (p) => {
+        rootQueried.push(p);
+        if (p === '/big.log') return { size: 5_000_000, kind: 'file', realPath: '/big.log' };
+        return { value: undefined };
+      },
+    },
+  };
+  const rootRes = await checkHandler(rootApi, { tool: 'Read', cwd: '/', args: { file_path: 'big.log' } }, async () => ({ decision: 'allow' }));
+  assert.equal(rootRes.decision, 'deny', `cwd='/' + big.log must stat '/big.log', queried=${JSON.stringify(rootQueried)}`);
+  assert.ok(rootQueried.includes('/big.log'));
+});
+
+test('isSubagentPayload and register.js scope="subagents" handle both camelCase and snake_case event fields', async () => {
+  for (const sub of [
+    { sessionId: 's1', agentId: 'sub-1' },
+    { sessionId: 's1', agentType: 'worker' },
+    { sessionId: 's1', transcriptPath: '/tmp/subagents/t.jsonl' },
+    { session_id: 's1', agent_id: 'sub-1' },
+    { session_id: 's1', agent_type: 'worker' },
+    { session_id: 's1', transcript_path: '/tmp/subagents/t.jsonl' },
+  ]) {
+    assert.equal(isSubagentPayload(sub), true, `must detect subagent: ${JSON.stringify(sub)}`);
+  }
+  for (const mainEvt of [
+    { sessionId: 's1' },
+    { sessionId: 's1', agentId: '' },
+    { session_id: 's1', transcript_path: '/tmp/main.jsonl' },
+  ]) {
+    assert.equal(isSubagentPayload(mainEvt), false, `must not misclassify main agent: ${JSON.stringify(mainEvt)}`);
+  }
+
+  const events = [];
+  register((ev, ...rest) => events.push({ ev, match: rest.length > 1 ? rest[0] : null, fn: rest.at(-1) }));
+  const callHandler = events.find((e) => e.ev === 'tool.call').fn;
+  const checkHandler = events.find((e) => e.ev === 'tool.check').fn;
+
+  const cfgText = JSON.stringify({
+    mode: 'on',
+    max_chars: 10,
+    scope: 'subagents',
+    archive_dir: '/repo/archives',
+    read_cap: { mode: 'on', max_bytes: 500, scope: 'subagents' },
+  });
+  const files = new Map([['/repo/.bndry/output-cap.json', cfgText]]);
+  const api = {
+    session: { cwd: async () => '/repo' },
+    fs: {
+      read: async (p) => (files.has(p) ? { value: files.get(p) } : { value: undefined }),
+      write: async (p, c) => { files.set(p, c); return { ok: true }; },
+      stat: async (p) => (p === '/repo/big.log' ? { size: 5000, kind: 'file', realPath: '/repo/big.log' } : { value: undefined }),
+    },
+  };
+
+  const longOut = 'a'.repeat(1000);
+  const resSubCall = await callHandler(api, { tool: 'Bash', sessionId: 's1', agentId: 'sub-1', cwd: '/repo' }, async () => ({ result: longOut }));
+  assert.match(resSubCall.result, /FULL OUTPUT: \/repo\/archives\/s1\//, 'camelCase subagent event must be capped');
+
+  const resMainCall = await callHandler(api, { tool: 'Bash', sessionId: 's1', cwd: '/repo' }, async () => ({ result: longOut }));
+  assert.equal(resMainCall.result, longOut, 'main-agent event must pass through under scope=subagents');
+
+  const resSubRead = await checkHandler(api, { tool: 'Read', sessionId: 's1', agentId: 'sub-1', cwd: '/repo', args: { file_path: 'big.log' } }, async () => ({ decision: 'allow' }));
+  assert.equal(resSubRead.decision, 'deny', 'camelCase subagent Read must be denied');
+
+  const resMainRead = await checkHandler(api, { tool: 'Read', sessionId: 's1', cwd: '/repo', args: { file_path: 'big.log' } }, async () => ({ decision: 'allow' }));
+  assert.equal(resMainRead.decision, 'allow', 'main-agent Read must be allowed under scope=subagents');
+});
+
+test('register.js supports $.env.get overrides, .wrapped.txt view, $.fs.remove cleanup, and JSONL ledger', async () => {
+  const events = [];
+  register((ev, ...rest) => events.push({ ev, match: rest.length > 1 ? rest[0] : null, fn: rest.at(-1) }));
+  const callHandler = events.find((e) => e.ev === 'tool.call').fn;
+  const checkHandler = events.find((e) => e.ev === 'tool.check').fn;
+
+  const customCfg = JSON.stringify({
+    mode: 'ab',
+    max_chars: 100,
+    ratio_b: 1,
+    read_cap: { mode: 'ab', max_bytes: 500, ratio_b: 1 },
+  });
+  const files = new Map([['/custom/cfg.json', customCfg]]);
+  const envMap = {
+    BNDRY_OUTPUT_CAP_CONFIG: '/custom/cfg.json',
+    BNDRY_READ_CAP_CONFIG: '/custom/cfg.json',
+    BNDRY_OUTPUT_CAP_ARCHIVE_DIR: '/custom/archives',
+  };
+  const api = {
+    session: { cwd: async () => '/repo' },
+    env: { get: async (k) => envMap[k] },
+    fs: {
+      read: async (p) => (files.has(p) ? { value: files.get(p) } : { value: undefined }),
+      write: async (p, c) => { files.set(p, c); return { ok: true }; },
+      stat: async (p) => {
+        if (p === '/repo/big.log') return { size: 5000, kind: 'file', realPath: '/repo/big.log' };
+        return files.has(p) ? { size: files.get(p).length, kind: 'file', realPath: p } : { value: undefined };
+      },
+      remove: async (p) => { files.delete(p); return { ok: true }; },
+    },
+  };
+
+  // Long single line (> 2000 bytes) produces verified archive + .wrapped.txt + output-cap.jsonl ledger row.
+  const longLine = `HEAD-${'a'.repeat(2500)}-TAIL`;
+  const resWrapped = await callHandler(api, { tool: 'Bash', sessionId: 's-par', cwd: '/repo' }, async () => ({ result: longLine }));
+  assert.match(resWrapped.result, /FULL OUTPUT: \/custom\/archives\/s-par\//);
+  assert.match(resWrapped.result, /reading view: \/custom\/archives\/s-par\/[^\r\n]+\.wrapped\.txt \| 2 lines/);
+  const ptr = extractArchivePath(resWrapped.result);
+  assert.ok(ptr);
+  assert.equal(files.get(ptr.file), longLine);
+  assert.ok(files.has(`${ptr.file}.wrapped.txt`), '.wrapped.txt must be written by register.js');
+  assert.equal(files.get(`${ptr.file}.wrapped.txt`).replace(/\n/g, ''), longLine);
+
+  const outLedger = files.get('/repo/.bndry/output-cap.jsonl');
+  assert.ok(outLedger, 'register.js tool.call must append to output-cap.jsonl');
+  const outRow = JSON.parse(outLedger.trim().split('\n').at(-1));
+  assert.equal(outRow.arm, 'B');
+  assert.equal(outRow.capped, true);
+
+  // tool.check appends to read-cap.jsonl on over_cap denial.
+  const resRead = await checkHandler(api, { tool: 'Read', sessionId: 's-par', cwd: '/repo', args: { file_path: 'big.log' } }, async () => ({ decision: 'allow' }));
+  assert.equal(resRead.decision, 'deny');
+  const readLedger = files.get('/repo/.bndry/read-cap.jsonl');
+  assert.ok(readLedger, 'register.js tool.check must append to read-cap.jsonl');
+  const readRow = JSON.parse(readLedger.trim().split('\n').at(-1));
+  assert.equal(readRow.arm, 'B');
+  assert.equal(readRow.decision, 'deny');
+
+  // Verify failure triggers $.fs.remove on the corrupt archive file.
+  const removed = [];
+  const apiCorrupt = {
+    session: { cwd: async () => '/repo' },
+    env: { get: async (k) => envMap[k] },
+    fs: {
+      read: async (p) => (p === '/custom/cfg.json' ? { value: customCfg } : { value: 'X' + longLine.slice(1) }),
+      write: async () => ({ ok: true }),
+      remove: async (p) => { removed.push(p); return { ok: true }; },
+    },
+  };
+  const resCorrupt = await callHandler(apiCorrupt, { tool: 'Bash', sessionId: 's-corrupt', cwd: '/repo' }, async () => ({ result: longLine }));
+  assert.ok(resCorrupt.result.startsWith(longLine));
+  assert.match(resCorrupt.result, /archive-verify-hash/);
+  assert.equal(removed.length, 1, 'corrupt archive must be removed via $.fs.remove');
+  assert.match(removed[0], /^\/custom\/archives\/s-corrupt\//);
+
+  // Explicit BNDRY_*_CONFIG pointing to missing file fails closed.
+  const apiMissingEnv = {
+    session: { cwd: async () => '/repo' },
+    env: { get: async (k) => (k.endsWith('_CONFIG') ? '/missing/cfg.json' : undefined) },
+    fs: { read: async () => ({ value: undefined }) },
+  };
+  const resMissingCall = await callHandler(apiMissingEnv, { tool: 'Bash', sessionId: 's-miss', cwd: '/repo' }, async () => ({ result: 'short' }));
+  assert.match(resMissingCall.result, /config-unreadable/);
+  const resMissingCheck = await checkHandler(apiMissingEnv, { tool: 'Read', sessionId: 's-miss', cwd: '/repo', args: { file_path: 'small.txt' } }, async () => ({ decision: 'allow' }));
+  assert.equal(resMissingCheck.decision, 'deny');
+
+  // ledger_path: null disables ledger writes in register.js.
+  const noLedgerFiles = new Map([
+    ['/repo/.bndry/output-cap.json', JSON.stringify({ mode: 'on', max_chars: 100, ledger_path: null, read_cap: { mode: 'on', max_bytes: 500 } })],
+  ]);
+  const apiNoLedger = {
+    session: { cwd: async () => '/repo' },
+    fs: {
+      read: async (p) => (noLedgerFiles.has(p) ? { value: noLedgerFiles.get(p) } : { value: undefined }),
+      write: async (p, c) => { noLedgerFiles.set(p, c); return { ok: true }; },
+      stat: async (p) => (p === '/repo/big.log' ? { size: 5000, kind: 'file', realPath: '/repo/big.log' } : { value: undefined }),
+    },
+  };
+  await callHandler(apiNoLedger, { tool: 'Bash', sessionId: 's-nl', cwd: '/repo' }, async () => ({ result: 'ok' }));
+  await checkHandler(apiNoLedger, { tool: 'Read', sessionId: 's-nl', cwd: '/repo', args: { file_path: 'big.log' } }, async () => ({ decision: 'allow' }));
+  assert.equal(noLedgerFiles.has('/repo/.bndry/output-cap.jsonl'), false);
+  assert.equal(noLedgerFiles.has('/repo/.bndry/read-cap.jsonl'), false);
+});
+
+test('bounded reads of small files are allowed and link/../big.log resolves symlinks before ..', async () => {
+  await withTempDir(async (tmp) => {
+    const repoDir = path.join(tmp, 'repo');
+    const elsewhereSub = path.join(tmp, 'elsewhere', 'sub');
+    fs.mkdirSync(repoDir, { recursive: true });
+    fs.mkdirSync(elsewhereSub, { recursive: true });
+
+    const smallFile = path.join(repoDir, 'tiny.txt');
+    const bigInRepo = path.join(repoDir, 'big-in-repo.log');
+    const bigElsewhere = path.join(tmp, 'elsewhere', 'big.log');
+    fs.writeFileSync(smallFile, '123456'); // 6 bytes
+    fs.writeFileSync(bigInRepo, 'x'.repeat(2000) + '\n');
+    fs.writeFileSync(bigElsewhere, 'y'.repeat(2000) + '\n');
+
+    const cfgPath = path.join(tmp, 'cfg.json');
+    fs.writeFileSync(cfgPath, JSON.stringify({ read_cap: { mode: 'on', max_bytes: 500, read_line_cap: 400, ledger_path: null } }));
+    const config = parseReadCapConfig(fs.readFileSync(cfgPath, 'utf8')).config;
+
+    // Finding 6: 6-byte file with limit=1000 or offset=0 must be allowed (under_cap).
+    for (const opts of [{ limit: 1000 }, { offset: 0 }, { offset: 0, limit: 1000 }]) {
+      const ev = evaluateReadDecision({
+        filePath: smallFile,
+        realFilePath: smallFile,
+        sizeBytes: 6,
+        lineCountVal: 1,
+        limit: opts.limit,
+        offset: opts.offset,
+        config,
+        sessionId: 's-small',
+      });
+      assert.equal(ev.decision, 'allow', `6-byte file with ${JSON.stringify(opts)} must be allowed`);
+      assert.equal(ev.reason, 'under_cap');
+
+      const cliRes = processPreToolUseRead({
+        session_id: 's-small',
+        cwd: repoDir,
+        tool_name: 'Read',
+        tool_input: { file_path: smallFile, ...opts },
+      }, { configPath: cfgPath });
+      assert.equal(cliRes.action, 'allow');
+
+      const subRes = runSubprocess(READ_HOOK, {
+        session_id: 's-small',
+        cwd: repoDir,
+        tool_name: 'Read',
+        tool_input: { file_path: smallFile, ...opts },
+      }, { env: { BNDRY_READ_CAP_CONFIG: cfgPath } });
+      assert.equal(subRes.status, 0, `READ_HOOK 6-byte file with ${JSON.stringify(opts)} must exit 0`);
+    }
+
+    // Over-cap file with invalid limit/offset remains denied.
+    assert.equal(processPreToolUseRead({
+      session_id: 's-big',
+      cwd: repoDir,
+      tool_name: 'Read',
+      tool_input: { file_path: bigInRepo, limit: 1000 },
+    }, { configPath: cfgPath }).action, 'deny');
+    assert.equal(processPreToolUseRead({
+      session_id: 's-big',
+      cwd: repoDir,
+      tool_name: 'Read',
+      tool_input: { file_path: bigInRepo, offset: 0, limit: 10 },
+    }, { configPath: cfgPath }).action, 'deny');
+
+    // Finding 7: link -> elsewhere/sub, link/../big.log resolves to elsewhere/big.log (while repo/big.log does NOT exist).
+    const linkPath = path.join(repoDir, 'link');
+    fs.symlinkSync(elsewhereSub, linkPath, 'junction');
+    assert.equal(fs.existsSync(path.join(repoDir, 'big.log')), false);
+
+    const resDotDot = processPreToolUseRead({
+      session_id: 's-dotdot',
+      cwd: repoDir,
+      tool_name: 'Read',
+      tool_input: { file_path: 'link/../big.log' },
+    }, { configPath: cfgPath });
+    assert.equal(resDotDot.action, 'deny', 'link/../big.log must resolve symlink before .. and deny elsewhere/big.log');
+    assert.equal(resDotDot.code, 'over_cap');
+
+    const subDotDot = runSubprocess(READ_HOOK, {
+      session_id: 's-dotdot',
+      cwd: repoDir,
+      tool_name: 'Read',
+      tool_input: { file_path: 'link/../big.log' },
+    }, { env: { BNDRY_READ_CAP_CONFIG: cfgPath } });
+    assert.equal(subDotDot.status, 2);
+
+    // Same symlink-before-.. check in register.js tool.check.
+    const events = [];
+    register((ev, ...rest) => events.push({ ev, match: rest.length > 1 ? rest[0] : null, fn: rest.at(-1) }));
+    const checkHandler = events.find((e) => e.ev === 'tool.check').fn;
+    const apiDotDot = {
+      session: { cwd: async () => '/repo' },
+      fs: {
+        read: async () => ({ value: fs.readFileSync(cfgPath, 'utf8') }),
+        stat: async (p) => {
+          const norm = String(p).replace(/\\/g, '/');
+          if (norm === '/repo/link') return { kind: 'dir', realPath: '/elsewhere/sub' };
+          if (norm === '/elsewhere/big.log') return { size: 2000, kind: 'file', realPath: '/elsewhere/big.log' };
+          if (norm === '/repo/tiny.txt') return { size: 6, kind: 'file', realPath: '/repo/tiny.txt' };
+          return { value: undefined };
+        },
+      },
+    };
+    const plugSmall = await checkHandler(apiDotDot, { tool: 'Read', cwd: '/repo', args: { file_path: 'tiny.txt', limit: 1000, offset: 0 } }, async () => ({ decision: 'allow' }));
+    assert.equal(plugSmall.decision, 'allow', 'register.js must allow 6-byte file with limit=1000 and offset=0');
+
+    const plugDotDot = await checkHandler(apiDotDot, { tool: 'Read', cwd: '/repo', args: { file_path: 'link/../big.log' } }, async () => ({ decision: 'allow' }));
+    assert.equal(plugDotDot.decision, 'deny', 'register.js tool.check must resolve link before .. and deny /elsewhere/big.log');
+  });
+});
+
+test('tool.describe hints disclose conditional activation and post-tool-use.mjs is safe to import', async () => {
+  assert.match(OUTPUT_CAP_HINT, /when enabled/i);
+  assert.match(READ_CAP_HINT, /when enabled/i);
+
+  const noDescEvents = [];
+  register((ev, ...rest) => noDescEvents.push({ ev, match: rest.length > 1 ? rest[0] : null, fn: rest.at(-1) }), { describeTools: false });
+  assert.equal(noDescEvents.some((e) => e.ev === 'tool.describe'), false, 'describeTools: false must skip tool.describe');
+  assert.equal(noDescEvents.some((e) => e.ev === 'tool.check'), true);
+  assert.equal(noDescEvents.some((e) => e.ev === 'tool.call'), true);
+
+  // Importing ./hooks/post-tool-use.mjs in a fresh subprocess must not read stdin or exit(2).
+  const probe = spawnSync(
+    process.execPath,
+    ['--input-type=module', '-e', "import { handlePostHookResult } from './hooks/post-tool-use.mjs'; console.log(typeof handlePostHookResult);"],
+    { cwd: HERE, input: '', encoding: 'utf8', timeout: 5000, env: { ...process.env, BNDRY_OUTPUT_CAP_STDIN_TIMEOUT_MS: '2000' } },
+  );
+  assert.equal(probe.status, 0, `importing post-tool-use.mjs must not run main(), status=${probe.status}, stderr=${probe.stderr}`);
+  assert.equal(probe.stdout.trim(), 'function');
+  assert.equal(probe.stderr, '');
+
+  const postMod = await import('./hooks/post-tool-use.mjs');
+  const makeIo = () => {
+    let out = '';
+    let err = '';
+    return {
+      stdout: { write: (s) => { out += s; } },
+      stderr: { write: (s) => { err += s; } },
+      exitCode: undefined,
+      get out() { return out; },
+      get err() { return err; },
+    };
+  };
+  const ioPass = makeIo();
+  postMod.handlePostHookResult({ action: 'passthrough' }, ioPass);
+  assert.equal(ioPass.exitCode, 0);
+  assert.equal(ioPass.out, '');
+
+  const ioRep = makeIo();
+  postMod.handlePostHookResult({ action: 'replace', updatedToolOutput: { stdout: 'capped' } }, ioRep);
+  assert.equal(JSON.parse(ioRep.out).hookSpecificOutput.updatedToolOutput.stdout, 'capped');
+
+  const ioErr = makeIo();
+  postMod.handlePostHookResult({ action: 'error', stderrLine: 'output-cap ERROR: boom' }, ioErr);
+  assert.equal(ioErr.exitCode, 2);
+  assert.match(ioErr.err, /output-cap ERROR: boom/);
 });

@@ -7,6 +7,7 @@ const {
   READ_CAP_HINT,
   assignArm,
   evaluateReadDecision,
+  isSubagentPayload,
   parseOutputCapConfig,
   parseReadCapConfig,
   register,
@@ -67,9 +68,23 @@ test("pure core: sha256Hex, deterministic session ab bucketing, safe slicing, wr
   expect(parseOutputCapConfig(JSON.stringify({ mode: "bogus", max_chars: 100 })).ok).toBe(false);
   expect(parseOutputCapConfig(JSON.stringify({ mode: "on" })).ok).toBe(false);
   expect(parseOutputCapConfig(JSON.stringify({ mode: "ab", max_chars: 100 })).ok).toBe(true);
+  expect(parseOutputCapConfig(JSON.stringify({ read_cap: { mode: "on", max_bytes: 500 } })).ok).toBe(true);
+  expect(parseReadCapConfig(JSON.stringify({ mode: "on", max_chars: 20000 })).ok).toBe(true);
+  expect(isSubagentPayload({ sessionId: "s1", agentId: "sub-1" })).toBe(true);
+  expect(isSubagentPayload({ sessionId: "s1" })).toBe(false);
 
   const readCfg = parseReadCapConfig(JSON.stringify({ mode: "on", max_bytes: 500, read_line_cap: 400 }));
   expect(readCfg.ok).toBe(true);
+  expect(evaluateReadDecision({
+    filePath: "/repo/tiny.txt",
+    realFilePath: "/repo/tiny.txt",
+    sizeBytes: 6,
+    lineCountVal: 1,
+    limit: 1000,
+    offset: 0,
+    config: readCfg.config,
+    sessionId: "s1",
+  }).decision).toBe("allow");
   expect(evaluateReadDecision({
     filePath: "/repo/big.log",
     realFilePath: "/repo/big.log",
