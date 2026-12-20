@@ -16,6 +16,7 @@ import os
 import shlex
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 KEY_ENV = "RECEIPT_GATE_KEY"
@@ -90,13 +91,20 @@ def parse_config_parts(data, label: str, part_name: str = DEFAULT_PART_NAME) -> 
     raise ReceiptError("config %s must define 'testCommand' or 'parts'" % label)
 
 
+def normalize_tree_relpath(rel_path: str, label: str = "path") -> str:
+    """Normalize a git tree-relative path, dropping '.' segments and rejecting '..'."""
+    raw = (rel_path or "").replace("\\", "/")
+    parts = [seg for seg in raw.split("/") if seg and seg != "."]
+    if not parts or ".." in parts:
+        raise ReceiptError("invalid %s: %r" % (label, rel_path))
+    return "/".join(parts)
+
+
 def read_committed_config(repo: Path, ref: str, config_rel: str = DEFAULT_CONFIG_REL):
     """Read committed <ref>:<config_rel> strictly from git, or return None if absent."""
-    norm = config_rel.replace("\\", "/").strip("/")
-    if not norm or ".." in norm.split("/"):
-        raise ReceiptError("invalid config path: %r" % (config_rel,))
+    norm = normalize_tree_relpath(config_rel, "config path")
     ls_res = subprocess.run(
-        ["git", "-C", str(repo), "ls-tree", ref, "--", norm],
+        ["git", "-C", str(repo), "ls-tree", "--full-tree", ref, "--", norm],
         env=scrub_git_env(),
         capture_output=True,
         encoding="utf-8",
@@ -129,9 +137,12 @@ def read_committed_config(repo: Path, ref: str, config_rel: str = DEFAULT_CONFIG
     if show_res.returncode != 0:
         raise ReceiptError("git show %s:%s failed: %s" % (ref, norm, (show_res.stderr or "").strip()))
     try:
-        return json.loads(show_res.stdout or "")
+        data = json.loads(show_res.stdout or "")
     except ValueError as exc:
         raise ReceiptError("cannot read config %s:%s: %s" % (ref, norm, exc))
+    if not isinstance(data, dict):
+        raise ReceiptError("config %s:%s must be a JSON object" % (ref, norm))
+    return data
 
 
 def _load_crypto():
@@ -176,11 +187,29 @@ def generate_ed25519_keypair(private_path, public_path) -> str:
     pub_p = Path(public_path)
     priv_p.parent.mkdir(parents=True, exist_ok=True)
     pub_p.parent.mkdir(parents=True, exist_ok=True)
-    priv_p.write_bytes(priv)
+    fd, tmp_name = tempfile.mkstemp(prefix=".key-", suffix=".tmp", dir=str(priv_p.parent))
+    tmp_p = Path(tmp_name)
+    fh_closed = False
     try:
-        os.chmod(priv_p, 0o600)
-    except OSError as exc:
-        print("WARNING: could not set 0600 permissions on %s: %s" % (priv_p, exc), file=sys.stderr)
+        try:
+            os.chmod(tmp_p, 0o600)
+        except OSError as exc:
+            print("WARNING: could not set 0600 permissions on %s: %s" % (priv_p, exc), file=sys.stderr)
+        with os.fdopen(fd, "wb") as fh:
+            fh_closed = True
+            fh.write(priv)
+        os.replace(tmp_p, priv_p)
+    except BaseException:
+        if not fh_closed:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            tmp_p.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
     pub_p.write_bytes(pub)
     return key_id_for_pubkey(pub)
 

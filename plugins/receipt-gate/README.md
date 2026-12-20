@@ -2,8 +2,8 @@
 
 Offline signed test receipts bound to `git rev-parse HEAD^{tree}` and verified against the base branch's keyring. Zero npm runtime dependencies, stdlib-only for HMAC-SHA256, optional Ed25519 via Python's `cryptography`, no network calls.
 
-- **`emit`** — Runs your configured test command(s) inside a detached throwaway worktree at `HEAD` (scrubbing git repo-override variables `GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`, `GIT_PREFIX`, `GIT_COMMON_DIR`, `GIT_OBJECT_DIRECTORY`, `GIT_ALTERNATE_OBJECT_DIRECTORIES`, and `GIT_SUPER_PREFIX`, plus signing secrets `RECEIPT_GATE_KEY` and `RECEIPT_GATE_HMAC_SECRET`; other `GIT_*` variables remain inherited), verifies the caller repo is untouched, and **only on exit 0** writes a signed receipt bound to `git rev-parse HEAD^{tree}`. Binding to the git tree is the point: squash merges rewrite commit SHAs and break commit ancestry, while the tree hash survives.
-- **`verify`** — 100% offline. Recomputes `git rev-parse <head>^{tree}` from the checkout, checks freshness against `--base-ref`, checks required parts exited `0`, and loads Ed25519 public keys **strictly from git objects on the base branch tree** (`<base-ref>:<keyring-path>`), never from the pull request head or working tree. A missing receipt, tampered receipt, wrong tree, unknown signer, head-supplied keyring, or unreadable keyring all exit non-zero.
+- **`emit`** — Runs your configured test command(s) inside a detached throwaway worktree pinned to the single resolved `HEAD` commit (scrubbing git repo-override variables `GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`, `GIT_PREFIX`, `GIT_COMMON_DIR`, `GIT_OBJECT_DIRECTORY`, `GIT_ALTERNATE_OBJECT_DIRECTORIES`, and `GIT_SUPER_PREFIX`, plus signing secrets `RECEIPT_GATE_KEY` and `RECEIPT_GATE_HMAC_SECRET`; other `GIT_*` variables remain inherited), enforces a per-part `--timeout` (default `600`s, killing the entire test process tree and exiting `2` on timeout), verifies the caller repo (HEAD, index, status, and dirty/untracked file contents) is untouched, and **only on exit 0** writes a signed receipt bound to `git rev-parse HEAD^{tree}`. Binding to the git tree is the point: squash merges rewrite commit SHAs and break commit ancestry, while the tree hash survives.
+- **`verify`** — 100% offline. Recomputes `git rev-parse <head>^{tree}` from the checkout, checks freshness against `--base-ref`, requires every `--required` part to have `exit_code == 0` and integer `test_count >= 1` (rejecting zero-test and uncounted no-op runs with exit `1`; `--allow-uncounted` opts in for non-standard runners that omit counts while still rejecting `test_count == 0`), checks `command_sha256` against committed `.receipt-gate.json` (`--base-ref` first, falling back to `--head` only when `--require-config` is not set; `--require-config` enforces `--base-ref` strictly and disables `--head` fallback), and loads Ed25519 public keys **strictly from git objects on the base branch tree** (`<base-ref>:<keyring-path>`), never from the pull request head or working tree. A missing receipt, tampered receipt, wrong tree, unknown signer, head-supplied keyring, or unreadable keyring all exit non-zero.
 - **Node launcher (`bin/receipt-gate.mjs`)** — Cross-platform (Ubuntu and Windows) CLI that locates `python3` or `python` on `PATH` and exits non-zero with one clear line if Python 3 is absent.
 - **Claude Code hook (`tool.describe`)** — Adds concise fail-closed receipt-gate guidance to core `Bash` and `PowerShell` tools.
 
@@ -16,7 +16,13 @@ claude plugin install receipt-gate@bndry --scope user
 
 Restart Claude Code afterwards. Plugin modules load once at process start.
 
-`@bndry.dev/receipt-gate` is also packaged for npm (`npm install --save-dev @bndry.dev/receipt-gate`).
+`@bndry.dev/receipt-gate` is built and pack-verified by CI and not published to npm yet. Use the marketplace or run the local checkout directly until a GitHub Release publishes it through `.github/workflows/publish.yml`.
+
+Once published to npm, install it directly:
+
+```bash
+npm install --save-dev @bndry.dev/receipt-gate
+```
 
 ## CLI usage
 
@@ -45,7 +51,9 @@ npx receipt-gate verify --receipt receipt.json --repo . --head HEAD --base-ref o
 
 ## GitHub Actions workflow template
 
-Copy `templates/verify-receipt.yml` to `.github/workflows/verify-receipt.yml` and wire your receipt artifact into `RECEIPT_FILE`.
+Copy `templates/verify-receipt.yml` to `.github/workflows/verify-receipt.yml`, commit your trusted `.bndry/receipt-gate/keyring/*.pub` key(s) and `.receipt-gate.json` on your base branch (`main`), and wire your receipt artifact into `RECEIPT_FILE`.
+
+**Use Ed25519 only for `pull_request` workflows (never HMAC-SHA256).** A `pull_request` workflow runs the merged workflow YAML from the PR branch, so exposing a symmetric `RECEIPT_GATE_HMAC_SECRET` via repository Actions secrets allows any same-repo PR author to edit the workflow, read the secret, and forge valid `hmac-sha256` receipts. `templates/verify-receipt.yml` wires zero Actions secrets, verifies asymmetric Ed25519 signatures strictly against `origin/<base>:.bndry/receipt-gate/keyring`, and passes `--require-config` so `.receipt-gate.json` must come from `origin/<base>` rather than the PR head. Reserve `hmac-sha256` for trusted local or non-PR-editable environments only.
 
 ### Three GitHub Actions traps to know before enabling branch protection
 

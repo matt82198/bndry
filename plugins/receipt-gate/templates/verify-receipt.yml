@@ -3,13 +3,20 @@ name: verify-receipt
 # Copy this template to .github/workflows/verify-receipt.yml in your repository.
 #
 # Offline verification of a signed receipt bound to git rev-parse HEAD^{tree}.
-# Trust boundary: the verifier reads the Ed25519 keyring strictly from the BASE
-# branch tree (origin/<base>), never from the pull request head, so a PR cannot
-# add its own signer.
+# Trust boundary:
+#   - Uses asymmetric Ed25519 ONLY. Never pass a symmetric RECEIPT_GATE_HMAC_SECRET
+#     to a pull_request workflow: same-repo PR authors can edit workflow YAML on
+#     the PR branch, read repository secrets, and forge valid hmac-sha256 receipts.
+#   - Reads the Ed25519 keyring (.bndry/receipt-gate/keyring) and .receipt-gate.json
+#     (--require-config) strictly from the BASE branch tree (origin/<base>), never
+#     from the pull request head, so a PR cannot add its own signer or weaken the
+#     expected test command.
 #
 # Out of v0.1 scope: publishing or fetching receipts from GitHub APIs (check-runs
 # or commit comments). Supply the receipt file path via your artifact/storage
-# mechanism (RECEIPT_FILE below) before running the offline verify step.
+# mechanism (RECEIPT_FILE below) before running the offline verify step. Note that
+# the npm install step below assumes @bndry.dev/receipt-gate@0.1.0 is published on
+# npm (until published, vendor or install from a release tarball).
 
 on:
   pull_request:
@@ -19,7 +26,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.head_ref || github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -44,7 +51,7 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install optional Ed25519 support (omit if using stdlib HMAC-SHA256 only)
+      - name: Install Ed25519 verification support
         run: python3 -m pip install --no-input cryptography
 
       - name: Fetch base branch ref
@@ -67,10 +74,10 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
           BASE_REF: ${{ github.base_ref || 'main' }}
           RECEIPT_FILE: receipt.json
-          RECEIPT_GATE_HMAC_SECRET: ${{ secrets.RECEIPT_GATE_HMAC_SECRET }}
         run: |
           set -euo pipefail
-          # Keyring is read strictly from git objects at origin/${BASE_REF}, never HEAD.
+          # Keyring and .receipt-gate.json (--require-config) are read strictly from
+          # git objects at origin/${BASE_REF}, never HEAD; zero Actions secrets required.
           "${RUNNER_TEMP}/receipt-gate/node_modules/.bin/receipt-gate" verify \
             --receipt "${RECEIPT_FILE}" \
             --repo . \
@@ -78,4 +85,5 @@ jobs:
             --base-ref "origin/${BASE_REF}" \
             --max-behind 50 \
             --required test \
+            --require-config \
             --keyring-path .bndry/receipt-gate/keyring

@@ -85,13 +85,18 @@ def _check_shape(envelope):
 
 def load_base_keyring_blobs(repo: Path, base_commit: str, keyring_path: str) -> list:
     """Read Ed25519 .pub blobs strictly from git objects at <base_commit>:<keyring_path>."""
-    norm = keyring_path.replace("\\", "/").strip("/")
-    if not norm or ".." in norm.split("/"):
-        raise CannotEvaluate("invalid --keyring-path: %r" % (keyring_path,))
-    code, out, err = _git(repo, "ls-tree", "-r", "--name-only", base_commit, "--", norm)
+    try:
+        norm = rc.normalize_tree_relpath(keyring_path, "--keyring-path")
+    except rc.ReceiptError as exc:
+        raise CannotEvaluate(str(exc))
+    code, raw_out, err = _git_bytes(repo, "ls-tree", "--full-tree", "-r", "-z", "--name-only", base_commit, "--", norm)
     if code != 0:
         raise CannotEvaluate("cannot list base keyring at %s:%s: %s" % (base_commit[:12], norm, err))
-    entries = [line.strip() for line in out.splitlines() if line.strip()]
+    try:
+        decoded = raw_out.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise CannotEvaluate("non-UTF-8 path in base keyring at %s:%s: %s" % (base_commit[:12], norm, exc))
+    entries = [entry for entry in decoded.split("\0") if entry]
     pub_entries = [p for p in entries if p.endswith(".pub") or p == norm]
     if not pub_entries:
         raise CannotEvaluate("unreadable or missing base keyring at %s:%s (0 .pub keys)" % (base_commit[:12], norm))
@@ -102,6 +107,77 @@ def load_base_keyring_blobs(repo: Path, base_commit: str, keyring_path: str) -> 
             raise CannotEvaluate("cannot read base keyring blob %s:%s: %s" % (base_commit[:12], rel, berr))
         blobs.append(("%s:%s" % (base_commit[:12], rel), raw))
     return blobs
+
+
+def _resolve_expected_digests(
+    repo: Path,
+    base_tip: str,
+    base_ref: str,
+    head_full: str,
+    head: str,
+    config_path: str,
+    require_config: bool,
+    required: list,
+):
+    try:
+        norm_cfg = rc.normalize_tree_relpath(config_path, "--config-path")
+        cfg_data = rc.read_committed_config(repo, base_tip, norm_cfg)
+        cfg_label = "%s:%s" % (base_ref, norm_cfg)
+        if cfg_data is None:
+            if require_config:
+                raise CannotEvaluate("committed config %s not found on %s (--require-config)" % (norm_cfg, base_ref))
+            cfg_data = rc.read_committed_config(repo, head_full, norm_cfg)
+            cfg_label = "%s:%s" % (head, norm_cfg)
+    except rc.ReceiptError as exc:
+        raise CannotEvaluate(str(exc))
+
+    if cfg_data is None:
+        if norm_cfg != rc.DEFAULT_CONFIG_REL:
+            raise CannotEvaluate("committed config %s not found on %s or %s" % (norm_cfg, base_ref, head))
+        return None, cfg_label
+
+    default_part = required[0] if len(required) == 1 else rc.DEFAULT_PART_NAME
+    try:
+        expected_digests = {
+            name: rc.command_digest(rc.canonical_command(argv))
+            for name, argv in rc.parse_config_parts(cfg_data, cfg_label, part_name=default_part)
+        }
+    except rc.ReceiptError as exc:
+        raise CannotEvaluate(str(exc))
+    return expected_digests, cfg_label
+
+
+def _check_required_parts(receipt_parts: list, required: list, expected_digests, cfg_label: str, allow_uncounted: bool) -> list:
+    reasons = []
+    by_name = {}
+    for p in receipt_parts:
+        if isinstance(p, dict) and isinstance(p.get("name"), str):
+            by_name[p["name"]] = p
+    for name in required:
+        p = by_name.get(name)
+        if p is None:
+            reasons.append("required part missing: %s" % name)
+            continue
+        ec = p.get("exit_code")
+        if type(ec) is not int or ec != 0:
+            reasons.append("required part %s exit_code=%r" % (name, ec))
+        tc = p.get("test_count")
+        if tc is None:
+            if not allow_uncounted:
+                reasons.append(
+                    "required part %s reported no test_count (pass --allow-uncounted for non-standard runners)" % name
+                )
+        elif type(tc) is not int or tc < 1:
+            reasons.append("required part %s test_count=%r (requires >= 1)" % (name, tc))
+        if expected_digests is not None:
+            if name not in expected_digests:
+                reasons.append("required part %s not defined in committed config (%s)" % (name, cfg_label))
+            elif p.get("command_sha256") != expected_digests[name]:
+                reasons.append(
+                    "required part %s command_sha256 mismatch: receipt %s != expected %s"
+                    % (name, str(p.get("command_sha256", "?"))[:12], expected_digests[name][:12])
+                )
+    return reasons
 
 
 def verify(
@@ -117,6 +193,7 @@ def verify(
     allow_no_required: bool = False,
     config_path: str = rc.DEFAULT_CONFIG_REL,
     require_config: bool = False,
+    allow_uncounted: bool = False,
 ):
     """Return (exit_code, reasons). 0=VALID, 1=INVALID, 2=CANNOT EVALUATE."""
     try:
@@ -173,48 +250,12 @@ def verify(
                     "base_sha: %d commits behind %s (max %d) -- stale receipt" % (behind, base_ref, max_behind)
                 )
 
-        try:
-            cfg_data = rc.read_committed_config(repo, base_tip, config_path)
-            cfg_label = "%s:%s" % (base_ref, config_path)
-            if cfg_data is None:
-                cfg_data = rc.read_committed_config(repo, head_full, config_path)
-                cfg_label = "%s:%s" % (head, config_path)
-        except rc.ReceiptError as exc:
-            raise CannotEvaluate(str(exc))
-
-        if cfg_data is None:
-            if require_config or config_path != rc.DEFAULT_CONFIG_REL:
-                raise CannotEvaluate("committed config %s not found on %s or %s" % (config_path, base_ref, head))
-            expected_digests = None
-        else:
-            try:
-                expected_digests = {
-                    name: rc.command_digest(rc.canonical_command(argv))
-                    for name, argv in rc.parse_config_parts(cfg_data, cfg_label)
-                }
-            except rc.ReceiptError as exc:
-                raise CannotEvaluate(str(exc))
-
-        by_name = {}
-        for p in receipt["parts"]:
-            if isinstance(p, dict) and isinstance(p.get("name"), str):
-                by_name[p["name"]] = p
-        for name in required:
-            p = by_name.get(name)
-            if p is None:
-                reasons.append("required part missing: %s" % name)
-                continue
-            ec = p.get("exit_code")
-            if type(ec) is not int or ec != 0:
-                reasons.append("required part %s exit_code=%r" % (name, ec))
-            if expected_digests is not None:
-                if name not in expected_digests:
-                    reasons.append("required part %s not defined in committed config (%s)" % (name, cfg_label))
-                elif p.get("command_sha256") != expected_digests[name]:
-                    reasons.append(
-                        "required part %s command_sha256 mismatch: receipt %s != expected %s"
-                        % (name, str(p.get("command_sha256", "?"))[:12], expected_digests[name][:12])
-                    )
+        expected_digests, cfg_label = _resolve_expected_digests(
+            repo, base_tip, base_ref, head_full, head, config_path, require_config, required
+        )
+        reasons.extend(
+            _check_required_parts(receipt["parts"], required, expected_digests, cfg_label, allow_uncounted)
+        )
 
         return (1 if reasons else 0), reasons
     except CannotEvaluate as exc:
@@ -247,7 +288,12 @@ def build_parser():
     p.add_argument(
         "--require-config",
         action="store_true",
-        help="fail closed (exit 2) if committed config is missing on both --base-ref and --head",
+        help="fail closed (exit 2) unless committed config exists on --base-ref (disables --head fallback)",
+    )
+    p.add_argument(
+        "--allow-uncounted",
+        action="store_true",
+        help="permit required parts whose runner emitted no parseable test_count (still rejects test_count=0)",
     )
     return p
 
@@ -281,6 +327,7 @@ def main(argv=None, environ=None) -> int:
         allow_no_required=args.allow_no_required_parts,
         config_path=args.config_path,
         require_config=args.require_config,
+        allow_uncounted=args.allow_uncounted,
     )
     label = {0: "VALID", 1: "INVALID", 2: "CANNOT EVALUATE"}[code]
     raw_receipt = envelope.get("receipt") if isinstance(envelope, dict) else None

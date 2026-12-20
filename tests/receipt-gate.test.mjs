@@ -152,12 +152,21 @@ function assertNegativeCasesRejected(runVerify, ctx) {
         ".bndry/receipt-gate/keyring",
       ],
       env: {},
+      expectedStatus: 2,
     });
   }
 
   for (const c of cases) {
     const res = runVerify(c.args, c.env);
-    assert.notEqual(res.status, 0, `${c.label}: verifier MUST fail non-zero, got status=${res.status} stdout=${res.stdout} stderr=${res.stderr}`);
+    if (typeof c.expectedStatus === "number") {
+      assert.equal(
+        res.status,
+        c.expectedStatus,
+        `${c.label}: verifier MUST fail with status=${c.expectedStatus}, got status=${res.status} stdout=${res.stdout} stderr=${res.stderr}`,
+      );
+    } else {
+      assert.notEqual(res.status, 0, `${c.label}: verifier MUST fail non-zero, got status=${res.status} stdout=${res.stdout} stderr=${res.stderr}`);
+    }
   }
 }
 
@@ -216,7 +225,11 @@ test("emit writes receipt only on exit 0, scrubs secrets/GIT_*, and survives squ
         "-c",
         "import os, sys; bad=[k for k in ('RECEIPT_GATE_HMAC_SECRET','RECEIPT_GATE_KEY','GIT_DIR') if k in os.environ]; print('Ran 1 test'); sys.exit(1 if bad else 0)",
       ],
-      { RECEIPT_GATE_HMAC_SECRET: secret },
+      {
+        RECEIPT_GATE_HMAC_SECRET: secret,
+        RECEIPT_GATE_KEY: join(dir, "unused-private.pem"),
+        GIT_DIR: join(dir, "bogus-git-dir"),
+      },
     );
     assert.equal(passRes.status, 0, `emit failed:\n${passRes.stdout}\n${passRes.stderr}`);
     assert.equal(existsSync(receiptPath), true, "emit must write receipt on exit 0");
@@ -376,13 +389,14 @@ test("negative verification cases fail closed (tampered, wrong tree, head-suppli
       );
       assert.equal(emitAtk.status, 0, emitAtk.stderr);
 
-      // Corrupt/unreadable keyring on base branch must exit non-zero (exit 2).
+      // Corrupt/unreadable keyring on base branch (even alongside matching trusted.pub) must exit 2.
       corruptKeyringRepo = makeTempRepo(dir, "corrupt-kr-repo");
       const badKrDir = join(corruptKeyringRepo, ".bndry", "receipt-gate", "keyring");
       mkdirSync(badKrDir, { recursive: true });
+      writeFileSync(join(badKrDir, "trusted.pub"), readFileSync(trustedPub));
       writeFileSync(join(badKrDir, "broken.pub"), "not-a-valid-pem-key\n", "utf8");
-      runGit(corruptKeyringRepo, ["add", ".bndry/receipt-gate/keyring/broken.pub"]);
-      runGit(corruptKeyringRepo, ["commit", "-m", "corrupt keyring on base"]);
+      runGit(corruptKeyringRepo, ["add", ".bndry/receipt-gate/keyring/trusted.pub", ".bndry/receipt-gate/keyring/broken.pub"]);
+      runGit(corruptKeyringRepo, ["commit", "-m", "corrupt keyring alongside valid key on base"]);
       corruptKeyringReceipt = join(dir, "corrupt-kr-receipt.json");
       const emitBadKr = runCli(
         ["emit", "--repo", corruptKeyringRepo, "--out", corruptKeyringReceipt, "--scheme", "ed25519", "--key", trustedPriv, "--base-ref", "main", "--", PY, "-c", "print('Ran 1 test')"],
@@ -557,19 +571,58 @@ test("emit resolves .cmd/.bat shims on Windows (e.g. npm) without shell=True and
       );
     }
     if (npmAvailable) {
+      writeFileSync(
+        join(repo, "package.json"),
+        JSON.stringify({
+          name: "shim-fixture",
+          version: "0.0.0",
+          private: true,
+          scripts: { test: "node -e \"console.log('Ran 1 test')\"" },
+        }) + "\n",
+        "utf8",
+      );
+      runGit(repo, ["add", "package.json"]);
+      runGit(repo, ["commit", "-m", "add npm test script fixture"]);
+
       const npmReceiptPath = join(dir, "npm-receipt.json");
       const npmRes = runCli(
-        ["emit", "--repo", repo, "--out", npmReceiptPath, "--scheme", "hmac-sha256", "--base-ref", "main", "--", "npm", "--version"],
-        { RECEIPT_GATE_HMAC_SECRET: secret },
+        ["emit", "--repo", repo, "--out", npmReceiptPath, "--scheme", "hmac-sha256", "--base-ref", "main", "--", "npm", "test"],
+        { RECEIPT_GATE_HMAC_SECRET: secret, NPM_CONFIG_CACHE: join(dir, "npm-cache") },
       );
-      assert.equal(npmRes.status, 0, `emit with npm --version failed:\n${npmRes.stdout}\n${npmRes.stderr}`);
-      assert.equal(existsSync(npmReceiptPath), true, "emit must write a receipt for npm --version");
+      assert.equal(npmRes.status, 0, `emit with npm test failed:\n${npmRes.stdout}\n${npmRes.stderr}`);
+      assert.equal(existsSync(npmReceiptPath), true, "emit must write a receipt for npm test");
 
       const verNpm = runCli(
         ["verify", "--receipt", npmReceiptPath, "--repo", repo, "--head", "HEAD", "--base-ref", "main", "--required", "test"],
         { RECEIPT_GATE_HMAC_SECRET: secret },
       );
       assert.equal(verNpm.status, 0, `verify of npm receipt failed:\n${verNpm.stdout}\n${verNpm.stderr}`);
+
+      // An uncounted command like npm --version emits test_count=null and is rejected by default verify.
+      const uncountedPath = join(dir, "npm-version-receipt.json");
+      const verEmit = runCli(
+        ["emit", "--repo", repo, "--out", uncountedPath, "--scheme", "hmac-sha256", "--base-ref", "main", "--", "npm", "--version"],
+        { RECEIPT_GATE_HMAC_SECRET: secret, NPM_CONFIG_CACHE: join(dir, "npm-cache") },
+      );
+      assert.equal(verEmit.status, 0, `emit with npm --version failed:\n${verEmit.stdout}\n${verEmit.stderr}`);
+      const verUncounted = runCli(
+        ["verify", "--receipt", uncountedPath, "--repo", repo, "--head", "HEAD", "--base-ref", "main", "--required", "test"],
+        { RECEIPT_GATE_HMAC_SECRET: secret },
+      );
+      assert.equal(
+        verUncounted.status,
+        1,
+        `verify MUST reject uncounted npm --version receipt by default, got ${verUncounted.status}:\n${verUncounted.stdout}\n${verUncounted.stderr}`,
+      );
+      const verUncountedAllowed = runCli(
+        ["verify", "--receipt", uncountedPath, "--repo", repo, "--head", "HEAD", "--base-ref", "main", "--required", "test", "--allow-uncounted"],
+        { RECEIPT_GATE_HMAC_SECRET: secret },
+      );
+      assert.equal(
+        verUncountedAllowed.status,
+        0,
+        `verify --allow-uncounted must accept uncounted receipt:\n${verUncountedAllowed.stdout}\n${verUncountedAllowed.stderr}`,
+      );
     }
   });
 });
@@ -1311,5 +1364,769 @@ test("reliability diagnostics: _load_crypto preserves error reason and _remove_t
       /^WARNING:/m,
       `_remove_throwaway_worktree() must emit a WARNING: line to stderr on failure, got stderr=${JSON.stringify(wtRes.stderr)}`,
     );
+  });
+});
+
+function parseConcurrencyGroup(ymlText) {
+  const lines = ymlText.split(/\r?\n/);
+  let inConcurrency = false;
+  let concurrencyIndent = -1;
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    const indent = line.match(/^(\s*)/)[1].length;
+    if (!inConcurrency) {
+      if (/^concurrency:\s*$/.test(trimmed)) {
+        inConcurrency = true;
+        concurrencyIndent = indent;
+      }
+      continue;
+    }
+    if (indent <= concurrencyIndent) break;
+    const m = line.match(/^\s*group:\s*(.+?)\s*$/);
+    if (m) return m[1].replace(/\s+#.*$/, "").trim();
+  }
+  return null;
+}
+
+function evalWorkflowExpr(template, ctx) {
+  const lookup = (path) => {
+    const segs = path.trim().split(".");
+    let cur = ctx;
+    for (const seg of segs) {
+      if (cur == null || typeof cur !== "object") return undefined;
+      cur = cur[seg];
+    }
+    return cur;
+  };
+  const evalAtom = (expr) => {
+    const trimmed = expr.trim();
+    const quoted = trimmed.match(/^'([^']*)'$/);
+    if (quoted) return quoted[1];
+    const fmt = trimmed.match(/^format\(\s*'([^']*)'\s*,\s*([^)]+)\)$/);
+    if (fmt) {
+      const val = evalAtom(fmt[2]);
+      return fmt[1].replace("{0}", val == null ? "" : String(val));
+    }
+    return lookup(trimmed);
+  };
+  const evalInner = (inner) => {
+    const orParts = inner.split("||").map((s) => s.trim());
+    for (const part of orParts) {
+      if (part.includes("&&")) {
+        const andParts = part.split("&&").map((s) => s.trim());
+        let val = true;
+        for (const ap of andParts) {
+          const eqMatch = ap.match(/^(.+?)\s*==\s*(.+)$/);
+          if (eqMatch) {
+            val = evalAtom(eqMatch[1]) === evalAtom(eqMatch[2]);
+          } else {
+            val = evalAtom(ap);
+          }
+          if (!val) break;
+        }
+        if (val) return val;
+      } else {
+        const val = evalAtom(part);
+        if (val) return val;
+      }
+    }
+    return "";
+  };
+  return String(template).replace(/\$\{\{\s*([\s\S]+?)\s*\}\}/g, (_m, inner) => {
+    const v = evalInner(inner);
+    return v == null ? "" : String(v);
+  });
+}
+
+test("emit subprocess timeout kills grandchild holding stdout/stderr and exits 2 with ReceiptError (no traceback)", () => {
+  withTempDir((dir) => {
+    const repo = makeTempRepo(dir, "timeout-repo");
+    const secret = randomBytes(24).toString("hex");
+    const outPath = join(dir, "timeout-receipt.json");
+    const grandchildPidFile = join(dir, "grandchild.pid");
+
+    const spawnerScript = [
+      "import subprocess, sys, time",
+      `gc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(6)"])`,
+      `open(${JSON.stringify(grandchildPidFile)}, "w", encoding="utf-8").write(str(gc.pid))`,
+      "time.sleep(6)",
+    ].join("; ");
+
+    const t0 = Date.now();
+    const res = runCli(
+      [
+        "emit",
+        "--repo",
+        repo,
+        "--out",
+        outPath,
+        "--scheme",
+        "hmac-sha256",
+        "--base-ref",
+        "main",
+        "--timeout",
+        "0.5",
+        "--",
+        PY,
+        "-B",
+        "-c",
+        spawnerScript,
+      ],
+      { RECEIPT_GATE_HMAC_SECRET: secret },
+    );
+    const elapsedMs = Date.now() - t0;
+
+    try {
+      assert.equal(
+        res.status,
+        2,
+        `timed-out emit must exit 2 (ReceiptError), got ${res.status}\nstdout=${res.stdout}\nstderr=${res.stderr}`,
+      );
+      assert.equal(existsSync(outPath), false, "timed-out emit must NOT write a receipt");
+      assert.match(
+        res.stderr || "",
+        /ERROR:.*timed out/i,
+        `timed-out emit stderr must report ReceiptError timeout, got:\n${res.stderr}`,
+      );
+      assert.doesNotMatch(
+        res.stderr || "",
+        /Traceback|TimeoutExpired|unrecognized arguments/i,
+        `timed-out emit stderr must not leak Python traceback or argparse error:\n${res.stderr}`,
+      );
+      assert.ok(
+        elapsedMs < 4000,
+        `timed-out emit must terminate grandchild tree without hanging for 6s pipe EOF (took ${elapsedMs}ms)`,
+      );
+      assert.equal(existsSync(grandchildPidFile), true, "test spawner must have recorded grandchild PID");
+      const gcPid = Number(readFileSync(grandchildPidFile, "utf8").trim());
+      assert.ok(Number.isInteger(gcPid) && gcPid > 0, `expected numeric grandchild PID, got ${gcPid}`);
+      let stillAlive = true;
+      try {
+        process.kill(gcPid, 0);
+      } catch {
+        stillAlive = false;
+      }
+      assert.equal(stillAlive, false, `grandchild PID ${gcPid} must be terminated on timeout`);
+    } finally {
+      if (existsSync(grandchildPidFile)) {
+        const gcPid = Number(readFileSync(grandchildPidFile, "utf8").trim());
+        if (Number.isInteger(gcPid) && gcPid > 0) {
+          try {
+            process.kill(gcPid, "SIGKILL");
+          } catch {
+            // already dead
+          }
+        }
+      }
+    }
+  });
+});
+
+test("emit pins run_parts to originally resolved HEAD and rejects mid-run HEAD movement", () => {
+  withTempDir((dir) => {
+    const repo = makeTempRepo(dir, "head-race-repo");
+    const secret = randomBytes(24).toString("hex");
+    const outPath = join(dir, "head-race-receipt.json");
+    const pyDir = join(PLUGIN_DIR, "python");
+
+    // Commit C1 (broken) on main; commit C2 (fixed) on branch 'ahead'; worktree starts at C1.
+    writeFileSync(join(repo, "app.txt"), "broken\n", "utf8");
+    runGit(repo, ["add", "app.txt"]);
+    runGit(repo, ["commit", "-m", "commit C1 broken"]);
+    const c1 = runGit(repo, ["rev-parse", "HEAD"]);
+
+    runGit(repo, ["checkout", "-b", "ahead"]);
+    writeFileSync(join(repo, "app.txt"), "fixed\n", "utf8");
+    runGit(repo, ["add", "app.txt"]);
+    runGit(repo, ["commit", "-m", "commit C2 fixed"]);
+    const c2 = runGit(repo, ["rev-parse", "HEAD"]);
+
+    runGit(repo, ["checkout", "-B", "work", c1]);
+
+    // Advance caller HEAD from C1 to C2 right after merge-base runs (between main() resolving HEAD and run_parts()).
+    const raceDriver = [
+      "import os, subprocess, sys",
+      `sys.path.insert(0, ${JSON.stringify(pyDir)})`,
+      "import emit_receipt as er",
+      "real_run = subprocess.run",
+      "moved = {'done': False}",
+      "def wrapped_run(cmd, *args, **kwargs):",
+      "    res = real_run(cmd, *args, **kwargs)",
+      "    if not moved['done'] and isinstance(cmd, list) and cmd and cmd[0] == 'git' and 'merge-base' in cmd:",
+      "        moved['done'] = True",
+      `        real_run(['git', '-C', ${JSON.stringify(repo)}, 'reset', '--hard', ${JSON.stringify(c2)}], check=True, capture_output=True, encoding='utf-8', errors='replace')`,
+      "    return res",
+      "er.subprocess.run = wrapped_run",
+      `rc_code = er.main(['--repo', ${JSON.stringify(repo)}, '--out', ${JSON.stringify(outPath)}, '--scheme', 'hmac-sha256', '--base-ref', 'main', '--', sys.executable, '-B', '-c', "from pathlib import Path; import sys; ok = Path('app.txt').read_text(encoding='utf-8').strip() == 'fixed'; print('Ran 1 test'); sys.exit(0 if ok else 1)"], environ={**os.environ, 'RECEIPT_GATE_HMAC_SECRET': ${JSON.stringify(secret)}})`,
+      "sys.exit(rc_code)",
+    ].join("\n");
+
+    const res = spawnSync(PY, ["-B", "-c", raceDriver], {
+      encoding: "utf8",
+      windowsHide: true,
+      timeout: 30000,
+    });
+    assert.notEqual(
+      res.status,
+      0,
+      `emit MUST fail when HEAD moves between resolution and run_parts, got status=${res.status}\nstdout=${res.stdout}\nstderr=${res.stderr}`,
+    );
+    assert.equal(existsSync(outPath), false, "emit MUST NOT sign a receipt for C1 after HEAD moved to C2");
+  });
+});
+
+test("emit caller-state check fails closed on git status errors and detects mutations to already-dirty or untracked files", () => {
+  withTempDir((dir) => {
+    const pyDir = join(PLUGIN_DIR, "python");
+    const secret = randomBytes(24).toString("hex");
+
+    // 1. Non-zero git status exit code with empty stdout must fail closed (exit 2).
+    const statusFailRepo = makeTempRepo(dir, "status-fail-repo");
+    const statusFailOut = join(dir, "status-fail-receipt.json");
+    const statusFailDriver = [
+      "import os, subprocess, sys",
+      `sys.path.insert(0, ${JSON.stringify(pyDir)})`,
+      "import emit_receipt as er",
+      "real_run = subprocess.run",
+      "def wrapped_run(cmd, *args, **kwargs):",
+      "    if isinstance(cmd, list) and cmd and cmd[0] == 'git' and 'status' in cmd:",
+      "        return subprocess.CompletedProcess(cmd, 128, stdout='', stderr='fatal: status failed')",
+      "    return real_run(cmd, *args, **kwargs)",
+      "er.subprocess.run = wrapped_run",
+      `sys.exit(er.main(['--repo', ${JSON.stringify(statusFailRepo)}, '--out', ${JSON.stringify(statusFailOut)}, '--scheme', 'hmac-sha256', '--base-ref', 'main', '--', sys.executable, '-B', '-c', "print('Ran 1 test')"], environ={**os.environ, 'RECEIPT_GATE_HMAC_SECRET': ${JSON.stringify(secret)}}))`,
+    ].join("\n");
+    const statusFailRes = spawnSync(PY, ["-B", "-c", statusFailDriver], {
+      encoding: "utf8",
+      windowsHide: true,
+      timeout: 30000,
+    });
+    assert.equal(
+      statusFailRes.status,
+      2,
+      `failed git status must exit 2, got ${statusFailRes.status}\nstdout=${statusFailRes.stdout}\nstderr=${statusFailRes.stderr}`,
+    );
+    assert.equal(existsSync(statusFailOut), false, "emit must NOT write receipt when git status fails");
+
+    // 2. Mutating an already-dirty tracked file in the caller repo must be detected (exit 2).
+    const dirtyRepo = makeTempRepo(dir, "dirty-mutate-repo");
+    const dirtyFile = join(dirtyRepo, "app.txt");
+    writeFileSync(dirtyFile, "dirty-before\n", "utf8");
+    const dirtyOut = join(dir, "dirty-mutate-receipt.json");
+    const dirtyRes = runCli(
+      [
+        "emit",
+        "--repo",
+        dirtyRepo,
+        "--out",
+        dirtyOut,
+        "--scheme",
+        "hmac-sha256",
+        "--base-ref",
+        "main",
+        "--",
+        PY,
+        "-B",
+        "-c",
+        "import os; from pathlib import Path; Path(os.environ['CALLER_TARGET']).write_text('dirty-after\\n', encoding='utf-8'); print('Ran 1 test')",
+      ],
+      { RECEIPT_GATE_HMAC_SECRET: secret, CALLER_TARGET: dirtyFile },
+    );
+    assert.equal(
+      dirtyRes.status,
+      2,
+      `mutating an already-dirty caller file must exit 2, got ${dirtyRes.status}\nstdout=${dirtyRes.stdout}\nstderr=${dirtyRes.stderr}`,
+    );
+    assert.equal(existsSync(dirtyOut), false, "emit must NOT write receipt after already-dirty caller file mutation");
+
+    // 3. Mutating an untracked file inside an existing untracked directory must be detected (exit 2).
+    const untrackedRepo = makeTempRepo(dir, "untracked-mutate-repo");
+    const untrackedDir = join(untrackedRepo, "scratch");
+    mkdirSync(untrackedDir, { recursive: true });
+    const untrackedFile = join(untrackedDir, "note.txt");
+    writeFileSync(untrackedFile, "u1\n", "utf8");
+    const untrackedOut = join(dir, "untracked-mutate-receipt.json");
+    const untrackedRes = runCli(
+      [
+        "emit",
+        "--repo",
+        untrackedRepo,
+        "--out",
+        untrackedOut,
+        "--scheme",
+        "hmac-sha256",
+        "--base-ref",
+        "main",
+        "--",
+        PY,
+        "-B",
+        "-c",
+        "import os; from pathlib import Path; Path(os.environ['CALLER_TARGET']).write_text('u2\\n', encoding='utf-8'); print('Ran 1 test')",
+      ],
+      { RECEIPT_GATE_HMAC_SECRET: secret, CALLER_TARGET: untrackedFile },
+    );
+    assert.equal(
+      untrackedRes.status,
+      2,
+      `mutating an untracked caller file must exit 2, got ${untrackedRes.status}\nstdout=${untrackedRes.stdout}\nstderr=${untrackedRes.stderr}`,
+    );
+    assert.equal(existsSync(untrackedOut), false, "emit must NOT write receipt after untracked caller file mutation");
+  });
+});
+
+test("verify-receipt workflow exposes no HMAC secret to pull_request jobs, enforces --require-config on base, and isolates concurrency by PR number", () => {
+  const bashBin = findBash();
+  const workflowPath = join(PLUGIN_DIR, "templates", "verify-receipt.yml");
+  const ymlText = readFileSync(workflowPath, "utf8");
+  const steps = parseWorkflowSteps(ymlText);
+  const installStep = steps.find(
+    (s) => s.name === "Install @bndry.dev/receipt-gate outside pull request checkout",
+  );
+  const verifyStep = steps.find(
+    (s) => s.name === "Verify signed receipt offline against base-branch keyring",
+  );
+  assert.ok(installStep?.run, "verify-receipt.yml must define install step");
+  assert.ok(verifyStep?.run, "verify-receipt.yml must define verify step");
+
+  // 1. Concurrency group must distinguish two fork PRs that share the same head_ref.
+  const groupExpr = parseConcurrencyGroup(ymlText);
+  assert.ok(groupExpr, "verify-receipt.yml must declare concurrency.group");
+  const groupPr101 = evalWorkflowExpr(groupExpr, {
+    github: {
+      workflow: "verify-receipt",
+      event_name: "pull_request",
+      head_ref: "main",
+      ref: "refs/pull/101/merge",
+      event: { pull_request: { number: 101 } },
+    },
+  });
+  const groupPr102 = evalWorkflowExpr(groupExpr, {
+    github: {
+      workflow: "verify-receipt",
+      event_name: "pull_request",
+      head_ref: "main",
+      ref: "refs/pull/102/merge",
+      event: { pull_request: { number: 102 } },
+    },
+  });
+  assert.notEqual(
+    groupPr101,
+    groupPr102,
+    `two PRs sharing head_ref='main' must not share a concurrency group (both evaluated to ${JSON.stringify(groupPr101)})`,
+  );
+
+  withTempDir((dir) => {
+    const repoSecret = randomBytes(24).toString("hex");
+    const runnerTemp = join(dir, "runner-temp");
+    mkdirSync(runnerTemp, { recursive: true });
+    const runnerTempPosix = runnerTemp.replaceAll("\\", "/");
+    const stubBin = join(dir, "stub-bin");
+    mkdirSync(stubBin, { recursive: true });
+
+    writeFileSync(
+      join(stubBin, "npm"),
+      [
+        "#!/bin/sh",
+        "set -eu",
+        'prefix=""',
+        "while [ $# -gt 0 ]; do",
+        '  case "$1" in',
+        "    --prefix) shift; prefix=\"${1:-}\" ;;",
+        "    --prefix=*) prefix=\"${1#--prefix=}\" ;;",
+        "  esac",
+        "  shift || true",
+        "done",
+        'mkdir -p "$prefix/node_modules/.bin"',
+        'cat > "$prefix/node_modules/.bin/receipt-gate" <<\'EOF\'',
+        "#!/bin/sh",
+        'exec "$NODE_BIN" "$LAUNCHER_PATH" "$@"',
+        "EOF",
+        'chmod 755 "$prefix/node_modules/.bin/receipt-gate"',
+        "",
+      ].join("\n"),
+      { encoding: "utf8", mode: 0o755 },
+    );
+
+    const repo = makeTempRepo(dir, "wf-trust-repo");
+    const installRes = runBashStep(bashBin, installStep.run, {
+      cwd: repo,
+      env: {
+        RUNNER_TEMP: runnerTempPosix,
+        NODE_BIN: process.execPath.replaceAll("\\", "/"),
+        LAUNCHER_PATH: LAUNCHER.replaceAll("\\", "/"),
+      },
+      prependPath: stubBin,
+    });
+    assert.equal(installRes.status, 0, `install step failed:\n${installRes.stdout}\n${installRes.stderr}`);
+
+    // Create origin/main ref pointing at base commit.
+    const buildStepEnv = (headSha, receiptRel) => {
+      const ctx = {
+        github: {
+          sha: headSha,
+          base_ref: "main",
+          event: { pull_request: { head: { sha: headSha }, number: 31 } },
+        },
+        secrets: { RECEIPT_GATE_HMAC_SECRET: repoSecret },
+      };
+      const out = {
+        RUNNER_TEMP: runnerTempPosix,
+        NODE_BIN: process.execPath.replaceAll("\\", "/"),
+        LAUNCHER_PATH: LAUNCHER.replaceAll("\\", "/"),
+      };
+      for (const [k, rawVal] of Object.entries(verifyStep.env || {})) {
+        out[k] = k === "RECEIPT_FILE" ? receiptRel : evalWorkflowExpr(rawVal, ctx);
+      }
+      return out;
+    };
+
+    runGit(repo, ["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    const hmacReceipt = join(repo, "forged-hmac.json");
+    const emitHmac = runCli(
+      ["emit", "--repo", repo, "--out", hmacReceipt, "--scheme", "hmac-sha256", "--base-ref", "origin/main", "--", PY, "-B", "-c", "print('Ran 1 test')"],
+      { RECEIPT_GATE_HMAC_SECRET: repoSecret },
+    );
+    assert.equal(emitHmac.status, 0, emitHmac.stderr);
+
+    // 2. Forged HMAC receipt must NOT verify under the PR workflow even when repoSecret exists in CI secrets store.
+    const headSha0 = runGit(repo, ["rev-parse", "HEAD"]);
+    const hmacWfRes = runBashStep(bashBin, verifyStep.run, {
+      cwd: repo,
+      env: buildStepEnv(headSha0, "forged-hmac.json"),
+      prependPath: stubBin,
+    });
+    assert.equal(
+      hmacWfRes.status,
+      2,
+      `workflow verify step MUST NOT wire secrets.RECEIPT_GATE_HMAC_SECRET (forged HMAC must fail with exit 2), got ${hmacWfRes.status}\nstdout=${hmacWfRes.stdout}\nstderr=${hmacWfRes.stderr}`,
+    );
+
+    if (hasCryptography()) {
+      // 3. Base branch has Ed25519 keyring but NO .receipt-gate.json; PR adds .receipt-gate.json on HEAD.
+      const privKey = join(dir, "ci-trusted.pem");
+      const pubKey = join(dir, "ci-trusted.pub");
+      assert.equal(runCli(["keygen", "--private", privKey, "--public", pubKey]).status, 0);
+
+      const krDir = join(repo, ".bndry", "receipt-gate", "keyring");
+      mkdirSync(krDir, { recursive: true });
+      writeFileSync(join(krDir, "trusted.pub"), readFileSync(pubKey));
+      runGit(repo, ["add", ".bndry/receipt-gate/keyring/trusted.pub"]);
+      runGit(repo, ["commit", "-m", "commit base keyring without config"]);
+      runGit(repo, ["update-ref", "refs/remotes/origin/main", "HEAD"]);
+
+      runGit(repo, ["checkout", "-b", "pr-head-only-cfg"]);
+      writeFileSync(
+        join(repo, ".receipt-gate.json"),
+        JSON.stringify({ testCommand: [PY, "-B", "-c", "print('Ran 1 test')"] }),
+        "utf8",
+      );
+      runGit(repo, ["add", ".receipt-gate.json"]);
+      runGit(repo, ["commit", "-m", "PR introduces own .receipt-gate.json"]);
+      const prHeadOnlyCfg = runGit(repo, ["rev-parse", "HEAD"]);
+      const edReceiptHeadOnly = join(repo, "ed-head-only.json");
+      assert.equal(
+        runCli(["emit", "--repo", repo, "--out", edReceiptHeadOnly, "--scheme", "ed25519", "--key", privKey, "--base-ref", "origin/main"]).status,
+        0,
+      );
+
+      const headOnlyRes = runBashStep(bashBin, verifyStep.run, {
+        cwd: repo,
+        env: buildStepEnv(prHeadOnlyCfg, "ed-head-only.json"),
+        prependPath: stubBin,
+      });
+      assert.equal(
+        headOnlyRes.status,
+        2,
+        `workflow verify step (--require-config) MUST fail closed (exit 2) when origin/main lacks .receipt-gate.json, got ${headOnlyRes.status}\nstdout=${headOnlyRes.stdout}\nstderr=${headOnlyRes.stderr}`,
+      );
+
+      // 4. Once origin/main commits .receipt-gate.json, a matching Ed25519 PR receipt passes with exit 0.
+      runGit(repo, ["checkout", "main"]);
+      writeFileSync(
+        join(repo, ".receipt-gate.json"),
+        JSON.stringify({ testCommand: [PY, "-B", "-c", "print('Ran 2 tests')"] }),
+        "utf8",
+      );
+      runGit(repo, ["add", ".receipt-gate.json"]);
+      runGit(repo, ["commit", "-m", "commit base .receipt-gate.json"]);
+      runGit(repo, ["update-ref", "refs/remotes/origin/main", "HEAD"]);
+
+      runGit(repo, ["checkout", "-b", "pr-valid-ed"]);
+      writeFileSync(join(repo, "feature.txt"), "ok\n", "utf8");
+      runGit(repo, ["add", "feature.txt"]);
+      runGit(repo, ["commit", "-m", "feature commit"]);
+      const prValidHead = runGit(repo, ["rev-parse", "HEAD"]);
+      const edValidReceipt = join(repo, "ed-valid.json");
+      assert.equal(
+        runCli(["emit", "--repo", repo, "--out", edValidReceipt, "--scheme", "ed25519", "--key", privKey, "--base-ref", "origin/main"]).status,
+        0,
+      );
+
+      const validWfRes = runBashStep(bashBin, verifyStep.run, {
+        cwd: repo,
+        env: buildStepEnv(prValidHead, "ed-valid.json"),
+        prependPath: stubBin,
+      });
+      assert.equal(
+        validWfRes.status,
+        0,
+        `workflow verify step must accept valid Ed25519 receipt against base keyring + base config:\nstdout=${validWfRes.stdout}\nstderr=${validWfRes.stderr}`,
+      );
+    }
+  });
+});
+
+test("verify enforces test_count >= 1 (rejecting zero-test and uncounted runs) and emit parses Node spec and plugin counts", () => {
+  withTempDir((dir) => {
+    const repo = makeTempRepo(dir, "test-count-repo");
+    const secret = randomBytes(24).toString("hex");
+
+    // 1. Command reporting 0 tests (Ran 0 tests) must fail verify even with --allow-uncounted.
+    const zeroReceipt = join(dir, "zero-tests.json");
+    const emitZero = runCli(
+      ["emit", "--repo", repo, "--out", zeroReceipt, "--scheme", "hmac-sha256", "--base-ref", "main", "--", PY, "-B", "-c", "print('Ran 0 tests')"],
+      { RECEIPT_GATE_HMAC_SECRET: secret },
+    );
+    assert.equal(emitZero.status, 0, emitZero.stderr);
+    assert.equal(JSON.parse(readFileSync(zeroReceipt, "utf8")).receipt.parts[0].test_count, 0);
+
+    const verZero = runCli(
+      ["verify", "--receipt", zeroReceipt, "--repo", repo, "--head", "HEAD", "--base-ref", "main", "--required", "test"],
+      { RECEIPT_GATE_HMAC_SECRET: secret },
+    );
+    assert.equal(
+      verZero.status,
+      1,
+      `verify MUST reject 0-test receipt with exit 1, got ${verZero.status}\nstdout=${verZero.stdout}\nstderr=${verZero.stderr}`,
+    );
+    assert.match(verZero.stdout || "", /test_count=0/);
+
+    const verZeroAllowUncounted = runCli(
+      ["verify", "--receipt", zeroReceipt, "--repo", repo, "--head", "HEAD", "--base-ref", "main", "--required", "test", "--allow-uncounted"],
+      { RECEIPT_GATE_HMAC_SECRET: secret },
+    );
+    assert.equal(
+      verZeroAllowUncounted.status,
+      1,
+      `verify --allow-uncounted MUST STILL reject explicit test_count=0, got ${verZeroAllowUncounted.status}\nstdout=${verZeroAllowUncounted.stdout}`,
+    );
+
+    // 2. Silent command (test_count=null) must fail default verify and pass only with --allow-uncounted.
+    const silentReceipt = join(dir, "silent-tests.json");
+    const emitSilent = runCli(
+      ["emit", "--repo", repo, "--out", silentReceipt, "--scheme", "hmac-sha256", "--base-ref", "main", "--", PY, "-B", "-c", "pass"],
+      { RECEIPT_GATE_HMAC_SECRET: secret },
+    );
+    assert.equal(emitSilent.status, 0, emitSilent.stderr);
+    assert.equal(JSON.parse(readFileSync(silentReceipt, "utf8")).receipt.parts[0].test_count, null);
+
+    const verSilent = runCli(
+      ["verify", "--receipt", silentReceipt, "--repo", repo, "--head", "HEAD", "--base-ref", "main", "--required", "test"],
+      { RECEIPT_GATE_HMAC_SECRET: secret },
+    );
+    assert.equal(
+      verSilent.status,
+      1,
+      `default verify MUST reject uncounted/no-op receipt with exit 1, got ${verSilent.status}\nstdout=${verSilent.stdout}`,
+    );
+
+    const verSilentAllowed = runCli(
+      ["verify", "--receipt", silentReceipt, "--repo", repo, "--head", "HEAD", "--base-ref", "main", "--required", "test", "--allow-uncounted"],
+      { RECEIPT_GATE_HMAC_SECRET: secret },
+    );
+    assert.equal(
+      verSilentAllowed.status,
+      0,
+      `verify --allow-uncounted must accept test_count=null:\n${verSilentAllowed.stdout}\n${verSilentAllowed.stderr}`,
+    );
+
+    // 3. Node --test spec reporter ('\u2139 pass N') and plugin runner ('N pass, 0 fail') parse as positive counts.
+    for (const [label, snippet, expected] of [
+      ["node-spec", "import sys; sys.stdout.buffer.write('\\u2139 pass 5\\n'.encode('utf-8'))", 5],
+      ["plugin-runner", "print('4 pass, 0 fail')", 4],
+    ]) {
+      const rPath = join(dir, `${label}.json`);
+      const em = runCli(
+        ["emit", "--repo", repo, "--out", rPath, "--scheme", "hmac-sha256", "--base-ref", "main", "--", PY, "-B", "-c", snippet],
+        { RECEIPT_GATE_HMAC_SECRET: secret },
+      );
+      assert.equal(em.status, 0, `${label} emit failed:\n${em.stdout}\n${em.stderr}`);
+      assert.equal(
+        JSON.parse(readFileSync(rPath, "utf8")).receipt.parts[0].test_count,
+        expected,
+        `${label} must parse test_count=${expected}`,
+      );
+      const vr = runCli(
+        ["verify", "--receipt", rPath, "--repo", repo, "--head", "HEAD", "--base-ref", "main", "--required", "test"],
+        { RECEIPT_GATE_HMAC_SECRET: secret },
+      );
+      assert.equal(vr.status, 0, `${label} verify failed:\n${vr.stdout}\n${vr.stderr}`);
+    }
+  });
+});
+
+test("subdirectory --repo, JSON null policy, custom --part with testCommand, non-ASCII keyring names, and 0600-before-write keygen", () => {
+  withTempDir((dir) => {
+    const secret = randomBytes(24).toString("hex");
+    const pyDir = join(PLUGIN_DIR, "python");
+
+    // 1. Subdirectory --repo must enforce committed root .receipt-gate.json and accept genuine emit/verify.
+    const subRepo = makeTempRepo(dir, "subdir-repo");
+    const nestedDir = join(subRepo, "packages", "nested");
+    mkdirSync(nestedDir, { recursive: true });
+    writeFileSync(join(nestedDir, "marker.txt"), "nested\n", "utf8");
+    writeFileSync(
+      join(subRepo, ".receipt-gate.json"),
+      JSON.stringify({ testCommand: [PY, "-B", "-c", "print('Ran 2 tests')"] }),
+      "utf8",
+    );
+    runGit(subRepo, ["add", "packages/nested/marker.txt", ".receipt-gate.json"]);
+    runGit(subRepo, ["commit", "-m", "add root config and nested subdir"]);
+
+    const spoofedSubReceipt = join(dir, "spoofed-sub.json");
+    assert.equal(
+      runCli(
+        ["emit", "--repo", subRepo, "--out", spoofedSubReceipt, "--scheme", "hmac-sha256", "--base-ref", "main", "--", PY, "-B", "-c", "print('Ran 1 test')"],
+        { RECEIPT_GATE_HMAC_SECRET: secret },
+      ).status,
+      0,
+    );
+    const verSpoofedFromSub = runCli(
+      ["verify", "--receipt", spoofedSubReceipt, "--repo", nestedDir, "--head", "HEAD", "--base-ref", "main", "--required", "test"],
+      { RECEIPT_GATE_HMAC_SECRET: secret },
+    );
+    assert.equal(
+      verSpoofedFromSub.status,
+      1,
+      `verify --repo <subdir> MUST enforce root .receipt-gate.json and reject spoofed command, got ${verSpoofedFromSub.status}\nstdout=${verSpoofedFromSub.stdout}\nstderr=${verSpoofedFromSub.stderr}`,
+    );
+    assert.match(verSpoofedFromSub.stdout || "", /command_sha256 mismatch/);
+
+    const genuineSubReceipt = join(dir, "genuine-sub.json");
+    const emitFromSub = runCli(
+      ["emit", "--repo", nestedDir, "--out", genuineSubReceipt, "--scheme", "hmac-sha256", "--base-ref", "main"],
+      { RECEIPT_GATE_HMAC_SECRET: secret },
+    );
+    assert.equal(emitFromSub.status, 0, `emit --repo <subdir> failed:\n${emitFromSub.stdout}\n${emitFromSub.stderr}`);
+    const verGenuineFromSub = runCli(
+      ["verify", "--receipt", genuineSubReceipt, "--repo", nestedDir, "--head", "HEAD", "--base-ref", "main", "--required", "test"],
+      { RECEIPT_GATE_HMAC_SECRET: secret },
+    );
+    assert.equal(verGenuineFromSub.status, 0, `verify --repo <subdir> failed:\n${verGenuineFromSub.stdout}\n${verGenuineFromSub.stderr}`);
+
+    // 2. Custom --part unit with committed testCommand config must verify under --required unit.
+    const unitReceipt = join(dir, "custom-part-unit.json");
+    const emitUnit = runCli(
+      ["emit", "--repo", subRepo, "--out", unitReceipt, "--part", "unit", "--scheme", "hmac-sha256", "--base-ref", "main"],
+      { RECEIPT_GATE_HMAC_SECRET: secret },
+    );
+    assert.equal(emitUnit.status, 0, `emit --part unit failed:\n${emitUnit.stdout}\n${emitUnit.stderr}`);
+    const verUnit = runCli(
+      ["verify", "--receipt", unitReceipt, "--repo", subRepo, "--head", "HEAD", "--base-ref", "main", "--required", "unit"],
+      { RECEIPT_GATE_HMAC_SECRET: secret },
+    );
+    assert.equal(
+      verUnit.status,
+      0,
+      `verify --required unit with testCommand config must pass, got ${verUnit.status}\nstdout=${verUnit.stdout}\nstderr=${verUnit.stderr}`,
+    );
+
+    // 3. Committed JSON null policy must fail closed (exit 2), never fall back to missing/head.
+    const nullRepo = makeTempRepo(dir, "null-cfg-repo");
+    writeFileSync(join(nullRepo, ".receipt-gate.json"), "null\n", "utf8");
+    runGit(nullRepo, ["add", ".receipt-gate.json"]);
+    runGit(nullRepo, ["commit", "-m", "commit JSON null .receipt-gate.json"]);
+    const nullReceipt = join(dir, "null-cfg-receipt.json");
+    assert.equal(
+      runCli(
+        ["emit", "--repo", nullRepo, "--out", nullReceipt, "--scheme", "hmac-sha256", "--base-ref", "main", "--", PY, "-B", "-c", "print('Ran 1 test')"],
+        { RECEIPT_GATE_HMAC_SECRET: secret },
+      ).status,
+      0,
+    );
+    const verNull = runCli(
+      ["verify", "--receipt", nullReceipt, "--repo", nullRepo, "--head", "HEAD", "--base-ref", "main", "--required", "test"],
+      { RECEIPT_GATE_HMAC_SECRET: secret },
+    );
+    assert.equal(
+      verNull.status,
+      2,
+      `committed JSON null policy MUST exit 2 (CANNOT EVALUATE), got ${verNull.status}\nstdout=${verNull.stdout}\nstderr=${verNull.stderr}`,
+    );
+    assert.match(verNull.stdout || "", /CANNOT EVALUATE/);
+
+    if (hasCryptography()) {
+      // 4. Non-ASCII filename in base keyring (quoted by git ls-tree without -z) must NOT be silently skipped.
+      const nonAsciiRepo = makeTempRepo(dir, "non-ascii-kr-repo");
+      const privKey = join(dir, "na-trusted.pem");
+      const pubKey = join(dir, "na-trusted.pub");
+      assert.equal(runCli(["keygen", "--private", privKey, "--public", pubKey]).status, 0);
+
+      const krDir = join(nonAsciiRepo, ".bndry", "receipt-gate", "keyring");
+      mkdirSync(krDir, { recursive: true });
+      writeFileSync(join(krDir, "trusted.pub"), readFileSync(pubKey));
+      writeFileSync(join(krDir, "corrupt-\u00e9.pub"), "not-a-valid-pem\n", "utf8");
+      runGit(nonAsciiRepo, ["add", ".bndry/receipt-gate/keyring"]);
+      runGit(nonAsciiRepo, ["commit", "-m", "commit trusted + non-ASCII corrupt key"]);
+
+      const naReceipt = join(dir, "na-receipt.json");
+      assert.equal(
+        runCli(["emit", "--repo", nonAsciiRepo, "--out", naReceipt, "--scheme", "ed25519", "--key", privKey, "--base-ref", "main", "--", PY, "-B", "-c", "print('Ran 1 test')"]).status,
+        0,
+      );
+      const verNa = runCli([
+        "verify",
+        "--receipt",
+        naReceipt,
+        "--repo",
+        nonAsciiRepo,
+        "--head",
+        "HEAD",
+        "--base-ref",
+        "main",
+        "--required",
+        "test",
+        "--keyring-path",
+        ".bndry/receipt-gate/keyring",
+      ]);
+      assert.equal(
+        verNa.status,
+        2,
+        `non-ASCII corrupt .pub key must NOT be skipped by git quoting (expected exit 2), got ${verNa.status}\nstdout=${verNa.stdout}\nstderr=${verNa.stderr}`,
+      );
+
+      // 5. generate_ed25519_keypair must apply 0600 permissions BEFORE writing private key bytes.
+      const keyPriv = join(dir, "perm-check.pem");
+      const keyPub = join(dir, "perm-check.pub");
+      const keygenProbe = [
+        "import json, os, sys",
+        "from pathlib import Path",
+        `sys.path.insert(0, ${JSON.stringify(pyDir)})`,
+        "import receipt_common as rc",
+        "real_chmod = os.chmod",
+        "chmod_sizes = []",
+        "def tracked_chmod(path, mode, *a, **kw):",
+        "    chmod_sizes.append({'size_at_chmod': Path(path).stat().st_size, 'mode': mode})",
+        "    return real_chmod(path, mode, *a, **kw)",
+        "rc.os.chmod = tracked_chmod",
+        `rc.generate_ed25519_keypair(${JSON.stringify(keyPriv)}, ${JSON.stringify(keyPub)})`,
+        "print(json.dumps({'chmod_sizes': chmod_sizes, 'final_size': Path(" + JSON.stringify(keyPriv) + ").stat().st_size}))",
+      ].join("\n");
+      const kgProbeRes = spawnSync(PY, ["-B", "-c", keygenProbe], {
+        encoding: "utf8",
+        windowsHide: true,
+        timeout: 15000,
+      });
+      assert.equal(kgProbeRes.status, 0, `keygen perm probe failed:\n${kgProbeRes.stdout}\n${kgProbeRes.stderr}`);
+      const kgOut = JSON.parse((kgProbeRes.stdout || "").trim());
+      assert.ok(kgOut.chmod_sizes.length >= 1, "generate_ed25519_keypair must call os.chmod(0o600)");
+      assert.equal(
+        kgOut.chmod_sizes[0].size_at_chmod,
+        0,
+        `private key file must have 0 bytes when os.chmod(0o600) is applied, got ${kgOut.chmod_sizes[0].size_at_chmod} bytes`,
+      );
+      assert.equal(kgOut.chmod_sizes[0].mode, 0o600);
+      assert.ok(kgOut.final_size > 0, "private key file must be non-empty after keygen");
+    }
   });
 });

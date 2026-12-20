@@ -8,12 +8,16 @@ proof and the caller tree is verified untouched. Offline only; zero network call
 
 import argparse
 import datetime
+import hashlib
 import json
+import math
 import os
 import platform
 import re
 import shlex
 import shutil
+import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -28,10 +32,13 @@ import receipt_common as rc  # noqa: E402
 
 ReceiptError = rc.ReceiptError
 
+DEFAULT_PART_TIMEOUT_S = 600
+
 _TEST_COUNT_RES = (
     re.compile(r"^Ran (\d+) tests?\b", re.MULTILINE),
     re.compile(r"\b(\d+) passed\b"),
-    re.compile(r"^# pass (\d+)\b", re.MULTILINE),
+    re.compile(r"^(?:#|\u2139)\s*pass (\d+)\b", re.MULTILINE),
+    re.compile(r"\b(\d+) pass,\s*\d+ fail\b"),
 )
 
 SCRUBBED_ENV_VARS = rc.GIT_ENV_VARS + (rc.KEY_ENV, rc.HMAC_ENV)
@@ -72,18 +79,84 @@ def scrub_child_env(environ):
     return env, sorted(removed)
 
 
+def _snapshot_worktree_path(root: Path, rel_path: str):
+    full = root / rel_path
+    try:
+        st = os.lstat(full)
+    except FileNotFoundError:
+        return ("missing",)
+    except OSError as exc:
+        raise ReceiptError("cannot stat caller path %s: %s" % (rel_path, exc))
+    if stat.S_ISLNK(st.st_mode):
+        try:
+            return ("symlink", os.readlink(full))
+        except OSError as exc:
+            raise ReceiptError("cannot readlink caller path %s: %s" % (rel_path, exc))
+    if stat.S_ISREG(st.st_mode):
+        h = hashlib.sha256()
+        try:
+            with open(full, "rb") as fh:
+                while True:
+                    chunk = fh.read(65536)
+                    if not chunk:
+                        break
+                    h.update(chunk)
+        except OSError as exc:
+            raise ReceiptError("cannot hash caller path %s: %s" % (rel_path, exc))
+        return ("file", bool(st.st_mode & 0o111), int(st.st_size), h.hexdigest())
+    if stat.S_ISDIR(st.st_mode):
+        return ("dir",)
+    return ("other", int(st.st_mode))
+
+
 def _capture_caller_state(repo: Path):
+    toplevel = Path(_git(repo, "rev-parse", "--show-toplevel")).resolve()
+    head = _git(toplevel, "rev-parse", "--verify", "HEAD^{commit}")
+    idx_res = subprocess.run(
+        ["git", "--no-optional-locks", "-C", str(toplevel), "ls-files", "--stage", "-z"],
+        env=rc.scrub_git_env(),
+        capture_output=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=60,
+    )
+    if idx_res.returncode != 0:
+        raise ReceiptError("git ls-files --stage failed: %s" % (idx_res.stderr or "").strip())
+    st_res = subprocess.run(
+        [
+            "git",
+            "--no-optional-locks",
+            "-C",
+            str(toplevel),
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+            "--no-renames",
+        ],
+        env=rc.scrub_git_env(),
+        capture_output=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=60,
+    )
+    if st_res.returncode != 0:
+        raise ReceiptError("git status --porcelain failed: %s" % (st_res.stderr or "").strip())
+    raw_status = st_res.stdout or ""
+    worktree_digests = {}
+    for entry in raw_status.split("\0"):
+        if not entry:
+            continue
+        if len(entry) < 4 or entry[2] != " ":
+            raise ReceiptError("unexpected git status entry: %r" % (entry,))
+        rel_path = entry[3:]
+        worktree_digests[rel_path] = _snapshot_worktree_path(toplevel, rel_path)
     return {
-        "head": _git(repo, "rev-parse", "HEAD"),
-        "tree": _git(repo, "write-tree"),
-        "porcelain": subprocess.run(
-            ["git", "-C", str(repo), "status", "--porcelain"],
-            env=rc.scrub_git_env(),
-            capture_output=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=60,
-        ).stdout,
+        "toplevel": str(toplevel),
+        "head": head,
+        "index": idx_res.stdout or "",
+        "porcelain": raw_status,
+        "worktree_digests": worktree_digests,
     }
 
 
@@ -91,9 +164,9 @@ def _verify_caller_untouched(repo: Path, before: dict):
     after = _capture_caller_state(repo)
     if before["head"] != after["head"]:
         raise ReceiptError("test command mutated caller repo (HEAD changed)")
-    if before["tree"] != after["tree"]:
+    if before["index"] != after["index"]:
         raise ReceiptError("test command mutated caller repo (index changed)")
-    if before["porcelain"] != after["porcelain"]:
+    if before["porcelain"] != after["porcelain"] or before["worktree_digests"] != after["worktree_digests"]:
         raise ReceiptError("test command mutated caller repo (working tree changed)")
 
 
@@ -146,7 +219,7 @@ def _split_cmd(cmd_str: str) -> list[str]:
     return [_unquote_windows_token(tok) for tok in tokens]
 
 
-def load_parts(repo: Path, part_name: str, cmd_str, trailing_argv, config_path):
+def load_parts(repo: Path, part_name: str, cmd_str, trailing_argv, config_path, ref: str = "HEAD"):
     """Resolve configured test command(s) as list[(name, argv)]. Fails closed if none."""
     if trailing_argv:
         argv = list(trailing_argv)
@@ -171,9 +244,9 @@ def load_parts(repo: Path, part_name: str, cmd_str, trailing_argv, config_path):
                 raise ReceiptError("cannot read config %s: %s" % (cfg_file, exc))
             return rc.parse_config_parts(data, str(cfg_file), part_name)
     else:
-        data = rc.read_committed_config(repo, "HEAD")
+        data = rc.read_committed_config(repo, ref)
         if data is not None:
-            return rc.parse_config_parts(data, "HEAD:%s" % rc.DEFAULT_CONFIG_REL, part_name)
+            return rc.parse_config_parts(data, "%s:%s" % (ref, rc.DEFAULT_CONFIG_REL), part_name)
 
     raise ReceiptError(
         "no test command configured: pass -- <argv...>, --cmd <command>, or commit .receipt-gate.json on HEAD"
@@ -207,17 +280,91 @@ def _resolve_exec_argv(argv, path_env, cwd=None):
     return list(argv)
 
 
-def run_parts(repo: Path, specs, environ):
-    """Run every (name, argv) in a detached throwaway worktree at HEAD.
+def _kill_process_tree(proc: subprocess.Popen):
+    if os.name == "nt":
+        try:
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                capture_output=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=10,
+            )
+        except (OSError, subprocess.SubprocessError):
+            pass
+    else:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+    try:
+        proc.kill()
+    except OSError:
+        pass
+    try:
+        proc.wait(timeout=5)
+    except subprocess.SubprocessError:
+        pass
+
+
+def _run_part_command(exec_argv, cwd: Path, run_env: dict, log_dir: Path, idx: int, timeout_s: float, name: str, raw_cmd: str):
+    out_path = log_dir / ("part-%d.stdout" % idx)
+    err_path = log_dir / ("part-%d.stderr" % idx)
+    popen_kwargs = {
+        "cwd": str(cwd),
+        "env": run_env,
+        "stdin": subprocess.DEVNULL,
+    }
+    if os.name == "nt":
+        popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    else:
+        popen_kwargs["start_new_session"] = True
+
+    with open(out_path, "wb") as out_fh, open(err_path, "wb") as err_fh:
+        popen_kwargs["stdout"] = out_fh
+        popen_kwargs["stderr"] = err_fh
+        try:
+            proc = subprocess.Popen(exec_argv, **popen_kwargs)
+        except OSError as exc:
+            raise ReceiptError("failed to execute part %s (%r): %s" % (name, raw_cmd, exc))
+        try:
+            returncode = proc.wait(timeout=timeout_s)
+        except subprocess.TimeoutExpired:
+            _kill_process_tree(proc)
+            raise ReceiptError("part %s timed out after %ss" % (name, timeout_s))
+
+    stdout = out_path.read_bytes().decode("utf-8", errors="replace") if out_path.is_file() else ""
+    stderr = err_path.read_bytes().decode("utf-8", errors="replace") if err_path.is_file() else ""
+    return int(returncode), stdout, stderr
+
+
+def run_parts(repo: Path, specs, environ, head_sha=None, timeout_s: float = DEFAULT_PART_TIMEOUT_S, before_state=None):
+    """Run every (name, argv) in a detached throwaway worktree pinned to head_sha.
 
     Returns (part_results, failures_text). Verifies caller tree is untouched.
     """
-    before = _capture_caller_state(repo)
-    head_sha = before["head"]
+    if (
+        timeout_s is None
+        or isinstance(timeout_s, bool)
+        or not isinstance(timeout_s, (int, float))
+        or not math.isfinite(timeout_s)
+        or timeout_s <= 0
+    ):
+        raise ReceiptError("--timeout must be a finite number > 0")
+
+    before = _capture_caller_state(repo) if before_state is None else before_state
+    if head_sha is not None:
+        if before["head"] != head_sha:
+            raise ReceiptError("caller repo HEAD moved before test run (%s != %s)" % (head_sha[:12], before["head"][:12]))
+        target_head = head_sha
+    else:
+        target_head = before["head"]
+
+    repo_root = Path(before["toplevel"])
     tmp_root = Path(tempfile.mkdtemp(prefix="receipt-gate-wt-"))
     wt = tmp_root / "wt"
     res = subprocess.run(
-        ["git", "-C", str(repo), "worktree", "add", "--detach", "-q", str(wt), head_sha],
+        ["git", "-C", str(repo_root), "worktree", "add", "--detach", "-q", str(wt), target_head],
         env=rc.scrub_git_env(),
         capture_output=True,
         encoding="utf-8",
@@ -232,43 +379,45 @@ def run_parts(repo: Path, specs, environ):
     failures = []
     try:
         child_env, _removed = scrub_child_env(environ)
-        for name, argv in specs:
+        for idx, (name, argv) in enumerate(specs):
             t0 = time.monotonic()
-            with tempfile.TemporaryDirectory(prefix="receipt-part-") as part_tmp:
-                run_env = dict(child_env)
-                run_env["TMPDIR"] = part_tmp
-                exec_argv = _resolve_exec_argv(argv, run_env.get("PATH") or run_env.get("Path"), cwd=wt)
-                try:
-                    proc = subprocess.run(
-                        exec_argv,
-                        cwd=str(wt),
-                        env=run_env,
-                        capture_output=True,
-                        encoding="utf-8",
-                        errors="replace",
-                        timeout=600,
-                    )
-                except OSError as exc:
-                    raise ReceiptError("failed to execute part %s (%r): %s" % (name, argv[0], exc))
+            part_tmp = tmp_root / ("part-tmp-%d" % idx)
+            part_tmp.mkdir(parents=True, exist_ok=True)
+            run_env = dict(child_env)
+            run_env["TMPDIR"] = str(part_tmp)
+            exec_argv = _resolve_exec_argv(argv, run_env.get("PATH") or run_env.get("Path"), cwd=wt)
+            try:
+                returncode, stdout, stderr = _run_part_command(
+                    exec_argv,
+                    wt,
+                    run_env,
+                    tmp_root,
+                    idx,
+                    timeout_s,
+                    name,
+                    argv[0],
+                )
+            finally:
+                shutil.rmtree(part_tmp, ignore_errors=True)
             dur = round(time.monotonic() - t0, 3)
-            combined = (proc.stdout or "") + "\n" + (proc.stderr or "")
+            combined = stdout + "\n" + stderr
             results.append(
                 {
                     "name": name,
                     "command_sha256": rc.command_digest(rc.canonical_command(argv)),
-                    "exit_code": int(proc.returncode),
+                    "exit_code": returncode,
                     "test_count": parse_test_count(combined),
                     "duration_s": dur,
                 }
             )
-            if proc.returncode != 0:
+            if returncode != 0:
                 tail = "\n".join(combined.splitlines()[-20:])
-                failures.append((name, int(proc.returncode), tail))
+                failures.append((name, returncode, tail))
     finally:
-        _remove_throwaway_worktree(repo, wt)
+        _remove_throwaway_worktree(repo_root, wt)
         shutil.rmtree(tmp_root, ignore_errors=True)
 
-    _verify_caller_untouched(repo, before)
+    _verify_caller_untouched(repo_root, before)
     return results, failures
 
 
@@ -301,6 +450,7 @@ def build_parser():
     p.add_argument("--scheme", default="auto", choices=("auto",) + rc.SCHEMES)
     p.add_argument("--key", default=None, help="Ed25519 private key PEM path (default: $%s)" % rc.KEY_ENV)
     p.add_argument("--base-ref", default="origin/main", help="base git ref for merge-base freshness (default: origin/main)")
+    p.add_argument("--timeout", type=float, default=DEFAULT_PART_TIMEOUT_S, help="per-part timeout in seconds (default: %d)" % DEFAULT_PART_TIMEOUT_S)
     p.add_argument("trailing", nargs=argparse.REMAINDER, help="optional command after -- (e.g. -- python -m unittest)")
     return p
 
@@ -319,13 +469,23 @@ def main(argv=None, environ=None) -> int:
         if scheme == "hmac-sha256" and not secret:
             raise ReceiptError("scheme hmac-sha256 requires $%s" % rc.HMAC_ENV)
 
-        specs = load_parts(repo, args.part, args.cmd, args.trailing, args.config)
-        # Validate git refs before running tests so bad config fails fast.
-        head_sha = _git(repo, "rev-parse", "--verify", "HEAD^{commit}")
-        tree_hash = _git(repo, "rev-parse", "--verify", head_sha + "^{tree}")
-        base_sha = _git(repo, "merge-base", head_sha, args.base_ref)
+        # Capture caller state once up front so head_sha, tree_hash, committed config,
+        # throwaway worktree checkout, and caller-untouched verification all pin the exact same commit.
+        before = _capture_caller_state(repo)
+        repo_root = Path(before["toplevel"])
+        head_sha = before["head"]
+        specs = load_parts(repo_root, args.part, args.cmd, args.trailing, args.config, ref=head_sha)
+        tree_hash = _git(repo_root, "rev-parse", "--verify", head_sha + "^{tree}")
+        base_sha = _git(repo_root, "merge-base", head_sha, args.base_ref)
 
-        parts, failures = run_parts(repo, specs, environ)
+        parts, failures = run_parts(
+            repo_root,
+            specs,
+            environ,
+            head_sha=head_sha,
+            timeout_s=args.timeout,
+            before_state=before,
+        )
         if failures:
             for name, code, tail in failures:
                 print("FAILED part=%s exit=%d" % (name, code), file=sys.stderr)
