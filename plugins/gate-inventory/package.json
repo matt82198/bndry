@@ -11,6 +11,9 @@
   "bin": {
     "bndry-gate-inventory": "./cli/gate-inventory.mjs"
   },
+  "scripts": {
+    "test": "node --test gate-inventory.test.mjs"
+  },
   "author": "Matt Culliton",
   "homepage": "https://bndry.dev/registry",
   "bugs": {

@@ -18,6 +18,10 @@ function makeTempRepo(files = {}) {
     const abs = path.join(dir, rel);
     fs.mkdirSync(path.dirname(abs), { recursive: true });
     fs.writeFileSync(abs, content, "utf8");
+    const normRel = rel.replace(/\\/g, "/");
+    if (/(?:^|\/)(?:\.git\/hooks|\.githooks|\.myhooks)\/[^/]+$/.test(normRel) && !/\.(?:sample|bak)$/.test(normRel)) {
+      fs.chmodSync(abs, 0o755);
+    }
   }
   return dir;
 }
@@ -362,8 +366,10 @@ describe("@bndry.dev/gate-inventory", () => {
     const base = { description: "Run shell commands." };
     const first = await bashHandler({}, { provider: { plugin: "engine", tier: "core" } }, async () => base);
     assert.ok(first.description.includes(GATE_INVENTORY_HINT));
+    assert.equal(base.description, "Run shell commands.");
+    const firstSnapshot = first.description;
     const second = await bashHandler({}, { provider: { plugin: "engine", tier: "core" } }, async () => first);
-    assert.equal(second.description, first.description);
+    assert.equal(second.description, firstSnapshot);
 
     const nonCore = await bashHandler({}, { provider: { plugin: "third-party", tier: "ext" } }, async () => base);
     assert.equal(nonCore, base);
@@ -579,7 +585,7 @@ describe("@bndry.dev/gate-inventory", () => {
       }),
       ".claude-plugin/plugin.json": JSON.stringify({ name: "root-plugin", version: "0.1.0" }),
       "hooks/hooks.json": JSON.stringify({ modules: ["./root-parent.js"] }),
-      "hooks/root-parent.js": 'export const cmd = "node ${CLAUDE_PLUGIN_ROOT}/./hooks/root-child.js";\n',
+      "hooks/root-parent.js": 'import { execFileSync } from "node:child_process";\nexecFileSync("node", ["${CLAUDE_PLUGIN_ROOT}/./hooks/root-child.js"]);\n',
       "hooks/root-child.js": "export const ok = true;\n",
       "gates/via-dot.mjs": "console.log('via-dot');\n",
       "gates/via-dotdot.mjs": "console.log('via-dotdot');\n",
@@ -655,6 +661,357 @@ describe("@bndry.dev/gate-inventory", () => {
         ]
       );
       assert.deepEqual(report.deadGates, ["gates/inside-real-heredoc.sh"]);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("does not silently skip dead gates under build/ or dist/ directories", () => {
+    const dir = makeTempRepo({
+      ".bndry-gate-inventory.json": JSON.stringify({ gateGlobs: ["**/*.sh"] }),
+      "scripts/live.sh": "#!/bin/sh\nexit 0\n",
+      "build/dead.sh": "#!/bin/sh\nexit 0\n",
+      "dist/dead.sh": "#!/bin/sh\nexit 0\n",
+      "package.json": JSON.stringify({ name: "demo", scripts: { check: "sh scripts/live.sh" } }),
+    });
+    try {
+      const report = checkGateInventory({ root: dir });
+      assert.equal(report.ok, false);
+      assert.equal(report.totalGates, 3);
+      assert.deepEqual(report.liveGates, ["scripts/live.sh"]);
+      assert.deepEqual(report.deadGates.sort(), ["build/dead.sh", "dist/dead.sh"]);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("translates wildcards inside brace alternatives and fails closed (exit 2) on unbalanced braces", () => {
+    const dir = makeTempRepo({
+      ".bndry-gate-inventory.json": JSON.stringify({ gateGlobs: ["scripts/{a*.sh,b.sh}"] }),
+      "scripts/abc.sh": "#!/bin/sh\nexit 0\n",
+      "scripts/b.sh": "#!/bin/sh\nexit 0\n",
+      "package.json": JSON.stringify({ name: "demo", scripts: { check: "sh scripts/b.sh" } }),
+    });
+    try {
+      const report = checkGateInventory({ root: dir });
+      assert.equal(report.ok, false);
+      assert.equal(report.totalGates, 2);
+      assert.deepEqual(report.liveGates, ["scripts/b.sh"]);
+      assert.deepEqual(report.deadGates, ["scripts/abc.sh"]);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+
+    const dirBad = makeTempRepo({
+      ".bndry-gate-inventory.json": JSON.stringify({ gateGlobs: ["scripts/{unclosed*.sh"] }),
+      "scripts/a.sh": "#!/bin/sh\nexit 0\n",
+    });
+    try {
+      const res = runCliProc(["--root", dirBad], dirBad);
+      assert.equal(res.status, 2, res.stderr + res.stdout);
+      assert.match(res.stderr, /FATAL:.*unbalanced braces/i);
+    } finally {
+      fs.rmSync(dirBad, { recursive: true, force: true });
+    }
+  });
+
+  it("wires gates inside interpreter heredocs while keeping non-executing data heredocs and indented << delimiters inert", () => {
+    const dir = makeTempRepo({
+      ".bndry-gate-inventory.json": JSON.stringify({ gateGlobs: ["scripts/*.py"] }),
+      "scripts/py-heredoc.py": "print('live')\n",
+      "scripts/py-commented.py": "print('dead')\n",
+      "scripts/in-data-payload.py": "print('dead')\n",
+      ".github/workflows/ci.yml": [
+        "name: CI",
+        "jobs:",
+        "  check:",
+        "    steps:",
+        "      - run: |",
+        "          python3 - <<'PY'",
+        "          import subprocess",
+        "          # subprocess.run(['python3', 'scripts/py-commented.py'])",
+        "          subprocess.run(['python3', 'scripts/py-heredoc.py'])",
+        "          PY",
+        "          cat <<EOF",
+        "            EOF",
+        "          python3 scripts/in-data-payload.py",
+        "          EOF",
+      ].join("\n"),
+    });
+    try {
+      const report = checkGateInventory({ root: dir });
+      assert.equal(report.ok, false);
+      assert.deepEqual(report.liveGates, ["scripts/py-heredoc.py"]);
+      assert.deepEqual(report.deadGates.sort(), ["scripts/in-data-payload.py", "scripts/py-commented.py"]);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("validates ..gates/ allowlists, blocks symlink-ancestor escapes, rejects falsy JSON allowlists, and flags non-gate or already-LIVE allowlist entries as stale", () => {
+    const dirDotDotName = makeTempRepo({
+      ".bndry-gate-inventory.json": JSON.stringify({
+        gateGlobs: ["..gates/*.sh"],
+        allowlist: { entries: { "..gates/manual.sh": { reason: "Run manually." } } },
+      }),
+      "..gates/manual.sh": "#!/bin/sh\nexit 0\n",
+    });
+    try {
+      const report = checkGateInventory({ root: dirDotDotName });
+      assert.equal(report.ok, true);
+      assert.deepEqual(report.allowlistedGates, ["..gates/manual.sh"]);
+    } finally {
+      fs.rmSync(dirDotDotName, { recursive: true, force: true });
+    }
+
+    const outsideDir = fs.mkdtempSync(path.join(os.tmpdir(), "bndry-gate-inv-outside-"));
+    const dirEscape = makeTempRepo({
+      ".bndry-gate-inventory.json": JSON.stringify({
+        gateGlobs: ["gates/*.sh"],
+        allowlist: { entries: { "out-link/missing.sh": { reason: "Escape attempt." } } },
+      }),
+      "gates/live.sh": "#!/bin/sh\nexit 0\n",
+      "package.json": JSON.stringify({ scripts: { check: "sh gates/live.sh" } }),
+    });
+    try {
+      fs.symlinkSync(outsideDir, path.join(dirEscape, "out-link"), process.platform === "win32" ? "junction" : "dir");
+      const res = runCliProc(["--root", dirEscape], dirEscape);
+      assert.equal(res.status, 2, res.stderr + res.stdout);
+      assert.match(res.stderr, /escapes repository root/i);
+    } finally {
+      fs.rmSync(dirEscape, { recursive: true, force: true });
+      fs.rmSync(outsideDir, { recursive: true, force: true });
+    }
+
+    for (const badJson of ["null", "false", "0", '""']) {
+      const dirFalsy = makeTempRepo({
+        ".bndry-gate-inventory.json": JSON.stringify({
+          gateGlobs: ["gates/*.mjs"],
+          allowlist: "allow.json",
+        }),
+        "gates/live.mjs": "console.log('ok');\n",
+        "package.json": JSON.stringify({ scripts: { check: "node gates/live.mjs" } }),
+        "allow.json": badJson,
+      });
+      try {
+        const res = runCliProc(["--root", dirFalsy], dirFalsy);
+        assert.equal(res.status, 2, `falsy allowlist ${badJson}: ${res.stderr}${res.stdout}`);
+        assert.match(res.stderr, /FATAL:.*entries/i);
+      } finally {
+        fs.rmSync(dirFalsy, { recursive: true, force: true });
+      }
+    }
+
+    const dirStaleKinds = makeTempRepo({
+      ".bndry-gate-inventory.json": JSON.stringify({
+        gateGlobs: ["gates/*.mjs"],
+        allowlist: {
+          entries: {
+            "gates/live.mjs": { reason: "Used to be dead." },
+            "notes.json": { reason: "Not a gate." },
+          },
+        },
+      }),
+      "gates/live.mjs": "console.log('ok');\n",
+      "notes.json": "{}\n",
+      "package.json": JSON.stringify({ scripts: { check: "node gates/live.mjs" } }),
+    });
+    try {
+      const report = checkGateInventory({ root: dirStaleKinds });
+      assert.equal(report.ok, false);
+      assert.equal(report.exitCode, 1);
+      assert.equal(report.allowlistErrors.length, 2);
+      assert.ok(report.allowlistErrors.some((e) => e.path === "gates/live.mjs" && e.kind === "stale-entry"));
+      assert.ok(report.allowlistErrors.some((e) => e.path === "notes.json" && e.kind === "stale-entry"));
+    } finally {
+      fs.rmSync(dirStaleKinds, { recursive: true, force: true });
+    }
+  });
+
+  it("fails closed on unreadable directories during walk and unreadable live gates during BFS", (t) => {
+    const dir = makeTempRepo({
+      ".bndry-gate-inventory.json": JSON.stringify({ gateGlobs: ["gates/**/*.mjs"] }),
+      "gates/live.mjs": "console.log('ok');\n",
+      "gates/sub/hidden.mjs": "console.log('hidden');\n",
+      "package.json": JSON.stringify({ scripts: { check: "node gates/live.mjs" } }),
+    });
+    try {
+      const subAbs = path.join(dir, "gates", "sub");
+      const origReaddir = fs.readdirSync;
+      t.mock.method(fs, "readdirSync", (p, opts) => {
+        if (path.resolve(String(p)) === path.resolve(subAbs)) {
+          throw Object.assign(new Error("EACCES: permission denied"), { code: "EACCES" });
+        }
+        return origReaddir.call(fs, p, opts);
+      });
+      assert.throws(() => checkGateInventory({ root: dir }), /Failed to read directory/i);
+      t.mock.restoreAll();
+
+      const liveAbs = path.join(dir, "gates", "live.mjs");
+      const origReadFile = fs.readFileSync;
+      t.mock.method(fs, "readFileSync", (p, opts) => {
+        if (path.resolve(String(p)) === path.resolve(liveAbs)) {
+          throw Object.assign(new Error("EACCES: permission denied"), { code: "EACCES" });
+        }
+        return origReadFile.call(fs, p, opts);
+      });
+      assert.throws(() => checkGateInventory({ root: dir }), /Failed to read/i);
+    } finally {
+      t.mock.restoreAll();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("ignores non-step workflow run: metadata and non-executing shell commands like echo, cat, rm, chmod, and redirections", () => {
+    const dir = makeTempRepo({
+      ".bndry-gate-inventory.json": JSON.stringify({ gateGlobs: ["gates/*.mjs"] }),
+      "gates/env-meta.mjs": "console.log('dead');\n",
+      "gates/step-env-meta.mjs": "console.log('dead');\n",
+      "gates/echoed.mjs": "console.log('dead');\n",
+      "gates/catted.mjs": "console.log('dead');\n",
+      "gates/removed.mjs": "console.log('dead');\n",
+      "gates/chmodded.mjs": "console.log('dead');\n",
+      "gates/redirected.mjs": "console.log('dead');\n",
+      "gates/real.mjs": "console.log('live');\n",
+      ".github/workflows/ci.yml": [
+        "name: CI",
+        "env:",
+        "  run: node gates/env-meta.mjs",
+        "jobs:",
+        "  check:",
+        "    steps:",
+        "      - name: Check gates",
+        "        env:",
+        "          run: node gates/step-env-meta.mjs",
+        "        run: |",
+        "          echo gates/echoed.mjs",
+        "          cat gates/catted.mjs",
+        "          rm -f gates/removed.mjs",
+        "          chmod +x gates/chmodded.mjs",
+        "          node gates/real.mjs > gates/redirected.mjs",
+      ].join("\n"),
+    });
+    try {
+      const report = checkGateInventory({ root: dir });
+      assert.equal(report.ok, false);
+      assert.deepEqual(report.liveGates, ["gates/real.mjs"]);
+      assert.deepEqual(
+        report.deadGates.sort(),
+        [
+          "gates/catted.mjs",
+          "gates/chmodded.mjs",
+          "gates/echoed.mjs",
+          "gates/env-meta.mjs",
+          "gates/redirected.mjs",
+          "gates/removed.mjs",
+          "gates/step-env-meta.mjs",
+        ]
+      );
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("restricts git hook invokers to recognized Git hook names (and executable files on POSIX)", () => {
+    const dir = makeTempRepo({
+      ".bndry-gate-inventory.json": JSON.stringify({ gateGlobs: ["gates/*.sh"] }),
+      "gates/active.sh": "#!/bin/sh\nexit 0\n",
+      "gates/bak.sh": "#!/bin/sh\nexit 0\n",
+      "gates/readme-hook.sh": "#!/bin/sh\nexit 0\n",
+      ".git/hooks/pre-commit": "#!/bin/sh\nsh gates/active.sh\n",
+      ".git/hooks/pre-commit.bak": "#!/bin/sh\nsh gates/bak.sh\n",
+      ".git/hooks/README": "sh gates/readme-hook.sh\n",
+    });
+    try {
+      if (process.platform !== "win32") {
+        fs.writeFileSync(path.join(dir, "gates", "nonexec.sh"), "#!/bin/sh\nexit 0\n", "utf8");
+        const nonExecHook = path.join(dir, ".git", "hooks", "pre-push");
+        fs.writeFileSync(nonExecHook, "#!/bin/sh\nsh gates/nonexec.sh\n", "utf8");
+        fs.chmodSync(nonExecHook, 0o644);
+      }
+      const report = checkGateInventory({ root: dir });
+      assert.equal(report.ok, false);
+      assert.deepEqual(report.liveGates, ["gates/active.sh"]);
+      const expectedDead = process.platform !== "win32"
+        ? ["gates/bak.sh", "gates/nonexec.sh", "gates/readme-hook.sh"]
+        : ["gates/bak.sh", "gates/readme-hook.sh"];
+      assert.deepEqual(report.deadGates.sort(), expectedDead);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("handles quoted paths with spaces, transitive shell ./ paths without cd, symlink aliases, and hook wrapper modules outside gateGlobs", () => {
+    const dir = makeTempRepo({
+      ".bndry-gate-inventory.json": JSON.stringify({
+        gateGlobs: ["gates/**/*.mjs", "gates/**/*.sh", "scripts/*.sh"],
+      }),
+      "gates/pre commit.mjs": "console.log('space');\n",
+      "scripts/parent.sh": "#!/bin/sh\nsh ./scripts/child.sh\n",
+      "scripts/child.sh": "#!/bin/sh\nexit 0\n",
+      "gates/sub/aliased.sh": "#!/bin/sh\nexit 0\n",
+      "gates/via-wrapper.mjs": "export const wired = true;\n",
+      "hooks/hooks.json": JSON.stringify({ modules: ["./wrapper.js"] }),
+      "hooks/wrapper.js": 'import "../gates/via-wrapper.mjs";\nexport function register() {}\n',
+      "package.json": JSON.stringify({
+        scripts: {
+          a: 'node "gates/pre commit.mjs"',
+          b: "sh scripts/parent.sh",
+          c: "sh aliases/gates-link/aliased.sh",
+        },
+      }),
+    });
+    try {
+      fs.mkdirSync(path.join(dir, "aliases"), { recursive: true });
+      fs.symlinkSync(
+        path.join(dir, "gates", "sub"),
+        path.join(dir, "aliases", "gates-link"),
+        process.platform === "win32" ? "junction" : "dir"
+      );
+      const report = checkGateInventory({ root: dir });
+      assert.equal(report.ok, true, JSON.stringify(report));
+      assert.deepEqual(
+        report.liveGates.sort(),
+        [
+          "gates/pre commit.mjs",
+          "gates/sub/aliased.sh",
+          "gates/via-wrapper.mjs",
+          "scripts/child.sh",
+          "scripts/parent.sh",
+        ]
+      );
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("strips comments inside JS template interpolations and preserves multiline Python call triple-quoted arguments", () => {
+    const dir = makeTempRepo({
+      ".bndry-gate-inventory.json": JSON.stringify({ gateGlobs: ["gates/*.mjs", "gates/*.py", "gates/*.sh"] }),
+      "gates/tpl-live.mjs": 'const msg = `status: ${/* ./dead-in-tpl-comment.mjs */ "ok"}`;\nconsole.log(msg);\n',
+      "gates/dead-in-tpl-comment.mjs": "export const dead = true;\n",
+      "gates/py-runner.py": [
+        '"""sh gates/from-py-docstring.sh"""',
+        "import subprocess",
+        "subprocess.run(",
+        '    """sh gates/from-py-multiline.sh""",',
+        "    shell=True,",
+        ")",
+      ].join("\n"),
+      "gates/from-py-multiline.sh": "#!/bin/sh\nexit 0\n",
+      "gates/from-py-docstring.sh": "#!/bin/sh\nexit 0\n",
+      "package.json": JSON.stringify({
+        scripts: {
+          a: "node gates/tpl-live.mjs",
+          b: "python gates/py-runner.py",
+        },
+      }),
+    });
+    try {
+      const report = checkGateInventory({ root: dir });
+      assert.equal(report.ok, false);
+      assert.deepEqual(report.liveGates.sort(), ["gates/from-py-multiline.sh", "gates/py-runner.py", "gates/tpl-live.mjs"]);
+      assert.deepEqual(report.deadGates.sort(), ["gates/dead-in-tpl-comment.mjs", "gates/from-py-docstring.sh"]);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }

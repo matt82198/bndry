@@ -13,11 +13,10 @@ claude plugin marketplace add matt82198/bndry
 claude plugin install gate-inventory@bndry
 ```
 
-As a standalone CLI / npm package:
+As a standalone CLI / npm package (pre-release — `@bndry.dev/gate-inventory` is not yet published on npm; install via the Claude Code marketplace above or a locally packed tarball until the first GitHub Release):
 
 ```bash
-npm install --save-dev @bndry.dev/gate-inventory
-npx bndry-gate-inventory
+node ./plugins/gate-inventory/cli/gate-inventory.mjs
 ```
 
 ## Configuration
@@ -55,10 +54,10 @@ Create `.bndry-gate-inventory.json` in your repository root (or pass `--config <
 ```
 
 Every allowlist entry must:
-1. Reference an existing file inside the repository root (stale entries fail with exit code `1`).
+1. Reference an existing, unwired gate matching `gateGlobs` (or `documentedGates`) inside the repository root; deleted files, non-gate files, and already-`LIVE` gates fail as stale with exit code `1`.
 2. Provide a non-empty `reason` string (missing or blank reasons fail with exit code `1`).
 
-Unreadable or malformed config or allowlist files fail closed with exit code `2`.
+Unreadable or malformed config, allowlist, or directory/file reads fail closed with exit code `2`. Workspace traversal skips `.git`, `node_modules`, `.venv`, `venv`, and `__pycache__`.
 
 ## Invoker Surfaces Checked
 
@@ -91,7 +90,9 @@ bndry-gate-inventory [--root <dir>] [--config <path>] [--allowlist <path>] [--js
 Static reachability analysis has explicit blind spots:
 
 - **Invokers assembled at run time**: dynamically constructed paths, environment-variable indirection, or reflection-based dispatch cannot be resolved statically.
+- **Local composite actions, reusable workflows, and external task runners**: local composite actions (`uses: ./.github/actions/...` `action.yml`), reusable workflows invoked via `uses:`, `Makefile`s, or other non-scanned task runners are not scanned unless invoked from a scanned `run:` step.
 - **Hooks installed outside the repository**: global git hooks (`~/.config/git/hooks`), user-level `~/.claude/settings.json`, or external CI pipelines outside `.github/workflows/` are outside the scanned repository root.
+- **In-code string literals vs. execution sinks in general-purpose languages**: non-executing shell commands (`echo`, `cat`, `rm`, `chmod`, output redirections `>`, etc.) are filtered out, whereas during transitive scanning of already-`LIVE` JS/TS/Python/PowerShell gates, path literals in data tables (common in table-driven gate runners) are treated as references without interprocedural dataflow analysis.
 - **Conditional or disabled triggers**: a workflow step gated behind `if: false` or an unscheduled manual trigger still appears in `.github/workflows/*.yml` and is treated as a root invoker.
 - **Runtime success**: this tool verifies that a gate is wired into an invoker, not that the gate enforces its policy correctly when executed.
 
