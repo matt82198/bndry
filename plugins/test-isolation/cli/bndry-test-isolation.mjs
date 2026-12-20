@@ -3,7 +3,7 @@
 // Zero-dependency fail-closed test runner wrapper:
 //   1. Throwaway HOME, USERPROFILE, XDG_CONFIG_HOME, APPDATA, LOCALAPPDATA, GIT_CONFIG_GLOBAL
 //   2. Home tripwire: SHA-256 hashes configurable real-home paths before/after
-//   3. Remote tripwire: `git ls-remote --heads <remote>` before/after (SKIPPED when no remote configured)
+//   3. Remote tripwire: `git ls-remote --refs -- <remote>` before/after (SKIPPED when no remote configured)
 //   4. Fail closed: any unreadable baseline or post-run snapshot fails the run
 
 import { spawnSync } from "node:child_process";
@@ -23,6 +23,28 @@ export const DEFAULT_WATCH_PATHS = Object.freeze([
 ]);
 const REMOTE_PROBE_TIMEOUT_MS = 20_000;
 const GIT_REF_LINE_RE = /^[0-9a-f]{40,64}\trefs\/.+$/;
+const SCRUBBED_GIT_REPO_ENV_SET = new Set([
+  "GIT_DIR",
+  "GIT_WORK_TREE",
+  "GIT_INDEX_FILE",
+  "GIT_COMMON_DIR",
+  "GIT_PREFIX",
+  "GIT_OBJECT_DIRECTORY",
+  "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+  "GIT_NAMESPACE",
+  "GIT_QUARANTINE_PATH",
+  "GIT_SUPER_PREFIX",
+]);
+
+function scrubGitRepoEnv(env) {
+  const copy = { ...env };
+  for (const key of Object.keys(copy)) {
+    if (SCRUBBED_GIT_REPO_ENV_SET.has(key.toUpperCase())) {
+      delete copy[key];
+    }
+  }
+  return copy;
+}
 
 const USAGE = `Usage: bndry-test-isolation [options] -- <command> [args...]
 
@@ -32,7 +54,7 @@ Options:
                       Repeatable or comma-separated. Defaults: .claude/settings.json,
                       .claude/settings.local.json, .claude/CLAUDE.md, .gitconfig, .config/git
   --repo <dir>        Git repository directory for the remote tripwire (default: cwd)
-  --remote <name>     Git remote name to check via ls-remote --heads (default: origin)
+  --remote <name>     Git remote name to check via ls-remote --refs (default: origin)
   --version           Print version and exit
   -h, --help          Show this help and exit
 `;
@@ -125,7 +147,7 @@ export function buildIsolatedEnv(baseEnv, isolatedHome) {
   fs.writeFileSync(gitConfigGlobal, "", "utf8");
 
   const nextEnv = {
-    ...baseEnv,
+    ...scrubGitRepoEnv(baseEnv),
     HOME: resolvedHome,
     USERPROFILE: resolvedHome,
     XDG_CONFIG_HOME: xdgConfigHome,
@@ -168,32 +190,81 @@ function hashFileSync(filePath, fsOps) {
   return hash.digest("hex");
 }
 
-function resolveWatchTarget(homeRoot, rawWatch) {
-  if (rawWatch === "~") return homeRoot;
-  if (rawWatch.startsWith("~/") || rawWatch.startsWith("~\\")) {
-    return path.resolve(homeRoot, rawWatch.slice(2));
+function pathHelperFor(fsOps) {
+  const sep = (fsOps && fsOps.sep) || path.sep;
+  return { sep, pathMod: sep === "\\" ? path.win32 : path.posix };
+}
+
+function resolveExistingStep(targetPath, fsOps, pathMod) {
+  if (typeof fsOps.realpathSync !== "function") return pathMod.resolve(targetPath);
+  try {
+    return fsOps.realpathSync(targetPath);
+  } catch (err) {
+    if (err && err.code === "ENOENT") return pathMod.resolve(targetPath);
+    throw err;
   }
-  return path.isAbsolute(rawWatch) ? path.resolve(rawWatch) : path.resolve(homeRoot, rawWatch);
+}
+
+export function resolveWatchTarget(homeRoot, rawWatch, fsOps = fs) {
+  const { sep, pathMod } = pathHelperFor(fsOps);
+  const resolvedHome = resolveExistingStep(homeRoot, fsOps, pathMod);
+  if (rawWatch === "~") return resolvedHome;
+
+  let cur;
+  let rest;
+  if (rawWatch.startsWith("~/") || rawWatch.startsWith("~\\")) {
+    cur = resolvedHome;
+    rest = rawWatch.slice(2);
+  } else if (pathMod.isAbsolute(rawWatch)) {
+    const parsed = pathMod.parse(rawWatch);
+    cur = resolveExistingStep(parsed.root || sep, fsOps, pathMod);
+    rest = rawWatch.slice(parsed.root.length);
+  } else {
+    cur = resolvedHome;
+    rest = rawWatch;
+  }
+
+  const sepRe = sep === "\\" ? /[\\/]+/ : /\/+/;
+  const segs = rest.split(sepRe).filter((s) => s.length > 0 && s !== ".");
+  if (segs.length === 0) return cur;
+
+  for (let i = 0; i < segs.length - 1; i += 1) {
+    const seg = segs[i];
+    if (seg === "..") {
+      cur = resolveExistingStep(pathMod.dirname(cur), fsOps, pathMod);
+    } else {
+      cur = resolveExistingStep(pathMod.join(cur, seg), fsOps, pathMod);
+    }
+  }
+
+  const last = segs[segs.length - 1];
+  if (last === "..") {
+    return resolveExistingStep(pathMod.dirname(cur), fsOps, pathMod);
+  }
+  return pathMod.join(cur, last);
 }
 
 function safeRealpath(targetPath, fsOps) {
-  return typeof fsOps.realpathSync === "function" ? fsOps.realpathSync(targetPath) : path.resolve(targetPath);
+  const { pathMod } = pathHelperFor(fsOps);
+  return typeof fsOps.realpathSync === "function" ? fsOps.realpathSync(targetPath) : pathMod.resolve(targetPath);
 }
 
 function walkTreeEntries(rootDir, curDir, entries, fsOps, visitedRealDirs) {
+  const { sep, pathMod } = pathHelperFor(fsOps);
   const names = fsOps.readdirSync(curDir).sort(compareCodepoints);
   for (const name of names) {
-    const full = path.join(curDir, name);
-    const rel = path.relative(rootDir, full).replace(/\\/g, "/");
+    const full = pathMod.join(curDir, name);
+    const rawRel = pathMod.relative(rootDir, full);
+    const rel = sep === "\\" ? rawRel.replace(/\\/g, "/") : rawRel;
     const st = fsOps.lstatSync(full);
     if (st.isSymbolicLink()) {
-      entries[rel] = `symlink:${fsOps.readlinkSync(full)}`;
+      const linkTarget = fsOps.readlinkSync(full);
       let targetSt;
       try {
         targetSt = fsOps.statSync(full);
       } catch (err) {
         if (err && err.code === "ENOENT") {
-          entries[`${rel}->`] = "dangling";
+          entries[rel] = `symlink:${JSON.stringify(linkTarget)}->dangling`;
           continue;
         }
         throw err;
@@ -201,20 +272,20 @@ function walkTreeEntries(rootDir, curDir, entries, fsOps, visitedRealDirs) {
       if (targetSt.isDirectory()) {
         const realDir = safeRealpath(full, fsOps);
         if (visitedRealDirs.has(realDir)) {
-          entries[`${rel}->`] = `cycle:${realDir}`;
+          entries[rel] = `symlink:${JSON.stringify(linkTarget)}->cycle:${realDir}`;
         } else {
-          entries[`${rel}->`] = "dir";
+          entries[rel] = `symlink:${JSON.stringify(linkTarget)}->dir`;
           const nextVisited = new Set(visitedRealDirs);
           nextVisited.add(realDir);
           walkTreeEntries(rootDir, full, entries, fsOps, nextVisited);
         }
       } else if (targetSt.isFile()) {
-        entries[`${rel}->`] = `file:${hashFileSync(full, fsOps)}`;
+        entries[rel] = `symlink:${JSON.stringify(linkTarget)}->file:${hashFileSync(full, fsOps)}`;
       } else {
-        entries[`${rel}->`] = `other:${targetSt.mode}`;
+        entries[rel] = `symlink:${JSON.stringify(linkTarget)}->other:${targetSt.mode}`;
       }
     } else if (st.isDirectory()) {
-      entries[`${rel}/`] = "dir";
+      entries[rel] = "dir";
       const realDir = safeRealpath(full, fsOps);
       if (!visitedRealDirs.has(realDir)) {
         const nextVisited = new Set(visitedRealDirs);
@@ -241,7 +312,7 @@ function snapshotResolvedTarget(absPath, fsOps) {
     return { kind: "file", sha256: hashFileSync(absPath, fsOps) };
   }
   if (targetSt.isDirectory()) {
-    const entries = {};
+    const entries = Object.create(null);
     const visited = new Set([safeRealpath(absPath, fsOps)]);
     walkTreeEntries(absPath, absPath, entries, fsOps, visited);
     return { kind: "dir", entries };
@@ -267,9 +338,17 @@ export function snapshotHomePaths(homeRoot, watchPaths, fsOps = fs) {
     };
   }
 
-  const targets = {};
+  const targets = Object.create(null);
   for (const rawWatch of watchPaths) {
-    const absPath = resolveWatchTarget(homeRoot, rawWatch);
+    let absPath;
+    try {
+      absPath = resolveWatchTarget(homeRoot, rawWatch, fsOps);
+    } catch (err) {
+      return {
+        ok: false,
+        error: `home-tripwire baseline error for ${rawWatch}: ${err?.code || err?.message || String(err)}`,
+      };
+    }
     let st;
     try {
       st = fsOps.lstatSync(absPath);
@@ -294,7 +373,7 @@ export function snapshotHomePaths(homeRoot, watchPaths, fsOps = fs) {
       } else if (st.isFile()) {
         targets[absPath] = { kind: "file", sha256: hashFileSync(absPath, fsOps) };
       } else if (st.isDirectory()) {
-        const entries = {};
+        const entries = Object.create(null);
         const visited = new Set([safeRealpath(absPath, fsOps)]);
         walkTreeEntries(absPath, absPath, entries, fsOps, visited);
         targets[absPath] = { kind: "dir", entries };
@@ -380,14 +459,95 @@ export function diffHomeSnapshots(beforeTargets, afterTargets) {
 
 function runGit(repoDir, args, baseEnv) {
   return spawnSync("git", ["-C", repoDir, ...args], {
-    env: { ...baseEnv, GIT_TERMINAL_PROMPT: "0" },
+    env: { ...scrubGitRepoEnv(baseEnv), GIT_TERMINAL_PROMPT: "0" },
     encoding: "utf8",
     timeout: REMOTE_PROBE_TIMEOUT_MS,
     stdio: ["ignore", "pipe", "pipe"],
   });
 }
 
-export function snapshotRemoteHeads(repoDir, remoteName = "origin", baseEnv = process.env) {
+function normalizeRemoteDestination(repoDir, rawUrl) {
+  if (/^[A-Za-z][A-Za-z0-9+.-]*:\/\//.test(rawUrl)) return rawUrl;
+  if (/^[^/\\:]+@[^/\\:]+:.+/.test(rawUrl)) return rawUrl;
+  if (!/^[A-Za-z]:[\\/]/.test(rawUrl) && /^[^/\\:]+\.[^/\\:]+:.+/.test(rawUrl)) return rawUrl;
+  const candidate = path.isAbsolute(rawUrl) ? path.resolve(rawUrl) : path.resolve(repoDir, rawUrl);
+  if (
+    path.isAbsolute(rawUrl) ||
+    rawUrl.startsWith("./") ||
+    rawUrl.startsWith("../") ||
+    rawUrl.startsWith(".\\") ||
+    rawUrl.startsWith("..\\") ||
+    fs.existsSync(candidate)
+  ) {
+    return candidate;
+  }
+  return rawUrl;
+}
+
+function resolveRemoteDestinations(repoDir, remoteName, baseEnv) {
+  const fetchRes = runGit(repoDir, ["remote", "get-url", "--all", "--", remoteName], baseEnv);
+  if (fetchRes.error || fetchRes.status !== 0) {
+    const detail = fetchRes.error ? fetchRes.error.message : (fetchRes.stderr || "").trim();
+    return {
+      ok: false,
+      error: `remote-tripwire: git remote get-url failed for '${remoteName}': ${detail || `exit ${fetchRes.status}`}`,
+    };
+  }
+  const pushRes = runGit(repoDir, ["remote", "get-url", "--push", "--all", "--", remoteName], baseEnv);
+  if (pushRes.error || pushRes.status !== 0) {
+    const detail = pushRes.error ? pushRes.error.message : (pushRes.stderr || "").trim();
+    return {
+      ok: false,
+      error: `remote-tripwire: git remote get-url --push failed for '${remoteName}': ${detail || `exit ${pushRes.status}`}`,
+    };
+  }
+
+  const seen = new Set();
+  const urls = [];
+  for (const out of [fetchRes.stdout || "", pushRes.stdout || ""]) {
+    for (const rawLine of out.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line) continue;
+      const dest = normalizeRemoteDestination(repoDir, line);
+      if (!seen.has(dest)) {
+        seen.add(dest);
+        urls.push(dest);
+      }
+    }
+  }
+  if (urls.length === 0) {
+    return { ok: false, error: `remote-tripwire: remote '${remoteName}' has no configured URLs` };
+  }
+  return { ok: true, urls };
+}
+
+function queryRemoteUrlRefs(gitCwd, targetUrl, remoteName, baseEnv) {
+  const lsRes = runGit(gitCwd, ["ls-remote", "--refs", "--", targetUrl], baseEnv);
+  if (lsRes.error || lsRes.status !== 0) {
+    const detail = lsRes.error ? lsRes.error.message : (lsRes.stderr || "").trim();
+    return {
+      ok: false,
+      error: `remote-tripwire: cannot read refs from '${remoteName}' (${targetUrl}): ${detail || `exit ${lsRes.status}`}`,
+    };
+  }
+
+  const refs = Object.create(null);
+  for (const rawLine of (lsRes.stdout || "").split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    if (!GIT_REF_LINE_RE.test(line)) {
+      return {
+        ok: false,
+        error: `remote-tripwire: unparseable ls-remote output line: ${line.slice(0, 120)}`,
+      };
+    }
+    const [sha, ref] = line.split("\t");
+    refs[ref] = sha;
+  }
+  return { ok: true, refs };
+}
+
+function inspectRepoRemoteConfig(repoDir, remoteName, baseEnv) {
   let repoStat;
   try {
     repoStat = fs.statSync(repoDir);
@@ -432,29 +592,22 @@ export function snapshotRemoteHeads(repoDir, remoteName = "origin", baseEnv = pr
     return { status: "skipped", reason: `no remote '${remoteName}' configured` };
   }
 
-  const lsRes = runGit(repoDir, ["ls-remote", "--refs", "--", remoteName], baseEnv);
-  if (lsRes.error || lsRes.status !== 0) {
-    const detail = lsRes.error ? lsRes.error.message : (lsRes.stderr || "").trim();
-    return {
-      status: "error",
-      error: `remote-tripwire: cannot read baseline from '${remoteName}': ${detail || `exit ${lsRes.status}`}`,
-    };
-  }
+  const dests = resolveRemoteDestinations(repoDir, remoteName, baseEnv);
+  if (!dests.ok) return { status: "error", error: dests.error };
+  return { status: "ok", urls: dests.urls };
+}
 
-  const refs = {};
-  for (const rawLine of (lsRes.stdout || "").split(/\r?\n/)) {
-    const line = rawLine.trim();
-    if (!line) continue;
-    if (!GIT_REF_LINE_RE.test(line)) {
-      return {
-        status: "error",
-        error: `remote-tripwire: unparseable ls-remote output line: ${line.slice(0, 120)}`,
-      };
-    }
-    const [sha, ref] = line.split("\t");
-    refs[ref] = sha;
+export function snapshotRemoteHeads(repoDir, remoteName = "origin", baseEnv = process.env) {
+  const cfg = inspectRepoRemoteConfig(repoDir, remoteName, baseEnv);
+  if (cfg.status !== "ok") return cfg;
+
+  const byUrl = Object.create(null);
+  for (const url of cfg.urls) {
+    const queried = queryRemoteUrlRefs(repoDir, url, remoteName, baseEnv);
+    if (!queried.ok) return { status: "error", error: queried.error };
+    byUrl[url] = queried.refs;
   }
-  return { status: "ok", refs };
+  return { status: "ok", refs: byUrl[cfg.urls[0]], urls: cfg.urls, byUrl };
 }
 
 export function diffRemoteHeads(beforeRefs, afterRefs, remoteName = "origin") {
@@ -475,11 +628,18 @@ export function diffRemoteHeads(beforeRefs, afterRefs, remoteName = "origin") {
   return findings;
 }
 
-export function resolveWindowsShim(cmd, env = process.env) {
+export function resolveWindowsShim(cmd, env = process.env, cwd = process.cwd()) {
   if (process.platform !== "win32") return null;
   const lower = cmd.toLowerCase();
   if (lower.endsWith(".cmd") || lower.endsWith(".bat")) return cmd;
-  if (path.isAbsolute(cmd) || cmd.includes("\\") || cmd.includes("/")) return null;
+  if (path.isAbsolute(cmd) || cmd.includes("\\") || cmd.includes("/")) {
+    if (path.extname(cmd) !== "") return null;
+    const base = path.isAbsolute(cmd) ? cmd : path.resolve(cwd, cmd);
+    if (fs.existsSync(`${base}.exe`)) return null;
+    if (fs.existsSync(`${base}.cmd`)) return `${base}.cmd`;
+    if (fs.existsSync(`${base}.bat`)) return `${base}.bat`;
+    return null;
+  }
   const pathEnv = env.PATH || env.Path || "";
   for (const dir of pathEnv.split(path.delimiter)) {
     if (!dir) continue;
@@ -539,7 +699,7 @@ export function buildWindowsCmdLine(cmdPath, commandArgs) {
 }
 
 function spawnWrappedCommand(command, commandArgs, env, cwd) {
-  const shimPath = resolveWindowsShim(command, env);
+  const shimPath = resolveWindowsShim(command, env, cwd);
   let res;
   if (shimPath) {
     let cmdLine;
@@ -622,19 +782,40 @@ export function runIsolated(options, baseEnv = process.env, cwd = process.cwd())
   }
 
   if (remoteBefore.status === "ok") {
-    const remoteAfter = snapshotRemoteHeads(options.repoDir, options.remoteName, baseEnv);
-    if (remoteAfter.status !== "ok") {
-      tripwireFailed = true;
-      const reason = remoteAfter.error || remoteAfter.reason || "remote disappeared during test run";
-      process.stderr.write(`[bndry-test-isolation] FAIL-CLOSED: ${reason}\n`);
-    } else {
-      const remoteFindings = diffRemoteHeads(remoteBefore.refs, remoteAfter.refs, options.remoteName);
+    const probeCwd =
+      fs.existsSync(options.repoDir) && fs.statSync(options.repoDir).isDirectory()
+        ? options.repoDir
+        : os.tmpdir();
+    for (const url of remoteBefore.urls) {
+      const afterTarget = queryRemoteUrlRefs(probeCwd, url, options.remoteName, baseEnv);
+      if (!afterTarget.ok) {
+        tripwireFailed = true;
+        process.stderr.write(`[bndry-test-isolation] FAIL-CLOSED: ${afterTarget.error}\n`);
+        continue;
+      }
+      const label = remoteBefore.urls.length > 1 ? `${options.remoteName} [${url}]` : options.remoteName;
+      const remoteFindings = diffRemoteHeads(remoteBefore.byUrl[url], afterTarget.refs, label);
       if (remoteFindings.length > 0) {
         tripwireFailed = true;
         for (const f of remoteFindings) {
           process.stderr.write(`[bndry-test-isolation] ${f}\n`);
         }
       }
+    }
+
+    const afterCfg = inspectRepoRemoteConfig(options.repoDir, options.remoteName, baseEnv);
+    if (afterCfg.status !== "ok") {
+      tripwireFailed = true;
+      const reason = afterCfg.error || afterCfg.reason || "remote disappeared during test run";
+      process.stderr.write(`[bndry-test-isolation] FAIL-CLOSED: ${reason}\n`);
+    } else if (
+      afterCfg.urls.length !== remoteBefore.urls.length ||
+      afterCfg.urls.some((u, idx) => u !== remoteBefore.urls[idx])
+    ) {
+      tripwireFailed = true;
+      process.stderr.write(
+        `[bndry-test-isolation] remote-tripwire (${options.remoteName}): configured remote URLs changed during test run (${remoteBefore.urls.join(", ")} -> ${afterCfg.urls.join(", ")})\n`,
+      );
     }
   }
 

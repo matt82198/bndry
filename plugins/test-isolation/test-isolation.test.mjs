@@ -17,10 +17,70 @@ function rmDir(dir) {
   fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
 }
 
+const SUITE_FAKE_PARENT_HOME = makeTempDir("bndry-iso-suite-parent-");
+process.on("exit", () => {
+  try {
+    rmDir(SUITE_FAKE_PARENT_HOME);
+  } catch {}
+});
+
+const SCRUBBED_GIT_ENV_KEYS = new Set([
+  "GIT_DIR",
+  "GIT_WORK_TREE",
+  "GIT_INDEX_FILE",
+  "GIT_COMMON_DIR",
+  "GIT_PREFIX",
+  "GIT_OBJECT_DIRECTORY",
+  "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+  "GIT_NAMESPACE",
+  "GIT_QUARANTINE_PATH",
+  "GIT_SUPER_PREFIX",
+]);
+
+function cleanTestEnv(extraEnv = {}, { preserveGitVars = false } = {}) {
+  const next = { ...process.env };
+  if (!preserveGitVars) {
+    for (const k of Object.keys(next)) {
+      if (SCRUBBED_GIT_ENV_KEYS.has(k.toUpperCase())) delete next[k];
+    }
+  }
+  const safeHome = SUITE_FAKE_PARENT_HOME;
+  Object.assign(next, {
+    HOME: safeHome,
+    USERPROFILE: safeHome,
+    XDG_CONFIG_HOME: path.join(safeHome, ".config"),
+    XDG_DATA_HOME: path.join(safeHome, ".local", "share"),
+    XDG_STATE_HOME: path.join(safeHome, ".local", "state"),
+    XDG_CACHE_HOME: path.join(safeHome, ".cache"),
+    APPDATA: path.join(safeHome, "AppData", "Roaming"),
+    LOCALAPPDATA: path.join(safeHome, "AppData", "Local"),
+    CLAUDE_CONFIG_DIR: path.join(safeHome, ".claude"),
+    GIT_CONFIG_GLOBAL: path.join(safeHome, ".gitconfig"),
+  });
+  for (const [k, v] of Object.entries(extraEnv)) {
+    if (!preserveGitVars && SCRUBBED_GIT_ENV_KEYS.has(k.toUpperCase())) continue;
+    next[k] = v;
+  }
+  return next;
+}
+
+function isInsideDir(childPath, parentDir) {
+  const rel = path.relative(path.resolve(parentDir), path.resolve(childPath));
+  return rel !== "" && !rel.startsWith("..") && !path.isAbsolute(rel);
+}
+
+function assertFailedClosedExit(res, label) {
+  assert.equal(res.error, undefined, `${label}: spawn must complete without error (${res.error?.message})`);
+  assert.equal(res.signal, null, `${label}: process must not be killed by signal (${res.signal})`);
+  assert.equal(typeof res.status, "number", `${label}: exit status must be numeric`);
+  assert.notEqual(res.status, 0, `${label}: must exit non-zero`);
+  assert.match(res.stderr, /FAIL-CLOSED/, `${label}: stderr must report FAIL-CLOSED`);
+}
+
 function runCli(args, opts = {}) {
   return spawnSync(process.execPath, [CLI_PATH, ...args], {
     cwd: opts.cwd ?? PKG_DIR,
-    env: opts.env ?? process.env,
+    env: opts.rawEnv ?? cleanTestEnv(opts.env ?? {}),
     encoding: "utf8",
     timeout: 30_000,
   });
@@ -30,7 +90,7 @@ function git(cwd, args, extraEnv = {}) {
   return execFileSync("git", args, {
     cwd,
     encoding: "utf8",
-    env: { ...process.env, GIT_TERMINAL_PROMPT: "0", ...extraEnv },
+    env: cleanTestEnv({ GIT_TERMINAL_PROMPT: "0", ...extraEnv }),
     stdio: ["ignore", "pipe", "pipe"],
   });
 }
@@ -55,9 +115,11 @@ function setupBareAndClone(baseDir) {
 
 test("T1: isolates HOME/USERPROFILE/XDG_CONFIG_HOME/APPDATA/LOCALAPPDATA/GIT_CONFIG_GLOBAL, passes exit code, cleans up", () => {
   const tmp = makeTempDir("bndry-iso-t1-");
+  const parentHome = path.join(tmp, "parent-home");
   const fakeHome = path.join(tmp, "real-home");
   const nonGitDir = path.join(tmp, "not-a-repo");
   const reportFile = path.join(tmp, "child-env.json");
+  fs.mkdirSync(parentHome, { recursive: true });
   fs.mkdirSync(fakeHome, { recursive: true });
   fs.mkdirSync(nonGitDir, { recursive: true });
 
@@ -66,7 +128,12 @@ test("T1: isolates HOME/USERPROFILE/XDG_CONFIG_HOME/APPDATA/LOCALAPPDATA/GIT_CON
       "const fs = require('node:fs');",
       "const path = require('node:path');",
       `const report = ${JSON.stringify(reportFile)};`,
-      "fs.writeFileSync(path.join(process.env.HOME, 'ephemeral.txt'), 'temp');",
+      `const parentHome = ${JSON.stringify(parentHome)};`,
+      "const realHome = fs.realpathSync(process.env.HOME);",
+      "const inside = (p) => { const r = path.relative(realHome, fs.realpathSync(p)); return r !== '' && !r.startsWith('..') && !path.isAbsolute(r); };",
+      "if (path.resolve(process.env.HOME) !== path.resolve(parentHome)) {",
+      "  fs.writeFileSync(path.join(process.env.HOME, 'ephemeral.txt'), 'temp');",
+      "}",
       "fs.writeFileSync(report, JSON.stringify({",
       "  HOME: process.env.HOME,",
       "  USERPROFILE: process.env.USERPROFILE,",
@@ -74,6 +141,10 @@ test("T1: isolates HOME/USERPROFILE/XDG_CONFIG_HOME/APPDATA/LOCALAPPDATA/GIT_CON
       "  APPDATA: process.env.APPDATA,",
       "  LOCALAPPDATA: process.env.LOCALAPPDATA,",
       "  GIT_CONFIG_GLOBAL: process.env.GIT_CONFIG_GLOBAL,",
+      "  xdgInside: inside(process.env.XDG_CONFIG_HOME),",
+      "  appDataInside: inside(process.env.APPDATA),",
+      "  localAppDataInside: inside(process.env.LOCALAPPDATA),",
+      "  gitConfigInside: inside(process.env.GIT_CONFIG_GLOBAL),",
       "  gitConfigExists: fs.existsSync(process.env.GIT_CONFIG_GLOBAL),",
       "  gitConfigContent: fs.readFileSync(process.env.GIT_CONFIG_GLOBAL, 'utf8'),",
       "}));",
@@ -84,16 +155,21 @@ test("T1: isolates HOME/USERPROFILE/XDG_CONFIG_HOME/APPDATA/LOCALAPPDATA/GIT_CON
       "--repo", nonGitDir,
       "--",
       process.execPath, "-e", childScript,
-    ]);
+    ], { env: { HOME: parentHome, USERPROFILE: parentHome } });
     assert.equal(res.status, 0, `expected exit 0, stderr:\n${res.stderr}`);
 
     const seen = JSON.parse(fs.readFileSync(reportFile, "utf8"));
-    assert.ok(seen.HOME && seen.HOME !== fakeHome && seen.HOME !== os.homedir(), "HOME must be a throwaway dir");
+    assert.ok(seen.HOME && seen.HOME !== parentHome && seen.HOME !== fakeHome && seen.HOME !== os.homedir(), "HOME must be a throwaway dir");
+    assert.equal(fs.existsSync(path.join(parentHome, "ephemeral.txt")), false, "parent HOME must never be written");
     assert.equal(seen.USERPROFILE, seen.HOME);
-    assert.ok(seen.XDG_CONFIG_HOME.startsWith(seen.HOME), "XDG_CONFIG_HOME inside throwaway home");
-    assert.ok(seen.APPDATA.startsWith(seen.HOME), "APPDATA inside throwaway home");
-    assert.ok(seen.LOCALAPPDATA.startsWith(seen.HOME), "LOCALAPPDATA inside throwaway home");
-    assert.ok(seen.GIT_CONFIG_GLOBAL.startsWith(seen.HOME), "GIT_CONFIG_GLOBAL inside throwaway home");
+    assert.equal(seen.xdgInside, true, "XDG_CONFIG_HOME must resolve inside throwaway home");
+    assert.equal(seen.appDataInside, true, "APPDATA must resolve inside throwaway home");
+    assert.equal(seen.localAppDataInside, true, "LOCALAPPDATA must resolve inside throwaway home");
+    assert.equal(seen.gitConfigInside, true, "GIT_CONFIG_GLOBAL must resolve inside throwaway home");
+    assert.equal(isInsideDir(seen.XDG_CONFIG_HOME, seen.HOME), true);
+    assert.equal(isInsideDir(seen.APPDATA, seen.HOME), true);
+    assert.equal(isInsideDir(seen.LOCALAPPDATA, seen.HOME), true);
+    assert.equal(isInsideDir(seen.GIT_CONFIG_GLOBAL, seen.HOME), true);
     assert.equal(seen.gitConfigExists, true);
     assert.equal(seen.gitConfigContent, "");
     assert.equal(fs.existsSync(seen.HOME), false, "throwaway home must be removed after exit");
@@ -280,7 +356,7 @@ test("T5: fails closed when a tripwire cannot read its own baseline or CLI args 
       "--",
       process.execPath, "-e", `require('node:fs').writeFileSync(${JSON.stringify(marker)}, 'ran');`,
     ]);
-    assert.notEqual(brokenRemote.status, 0, "unreadable remote baseline MUST exit non-zero");
+    assertFailedClosedExit(brokenRemote, "unreadable remote baseline");
     assert.doesNotMatch(brokenRemote.stdout + brokenRemote.stderr, /SKIPPED/, "broken configured remote must NOT report SKIPPED");
     assert.equal(fs.existsSync(marker), false, "child must not run when baseline fails closed");
 
@@ -359,10 +435,12 @@ test("T6: hooks/register.js plugin contract holds and package has zero internal/
   const agentFn = handlers.find((h) => h.event === "tool.describe" && h.match?.tool === "Agent").fn;
 
   const first = await bashFn({}, { tool: "Bash", provider: core }, async () => ({ description: "Core", isDeferred: false }));
-  assert.match(first.description, /bndry-test-isolation/);
+  const firstDesc = first.description;
+  assert.match(firstDesc, /bndry-test-isolation/);
   assert.equal(first.isDeferred, false);
-  const second = await bashFn({}, { tool: "Bash", provider: core }, async () => first);
-  assert.equal(second.description, first.description, "tool.describe must be idempotent");
+  const second = await bashFn({}, { tool: "Bash", provider: core }, async () => ({ ...first }));
+  assert.equal(second.description, firstDesc, "tool.describe must be idempotent");
+  assert.equal(second.description, `Core\n\n${mod.SHELL_ISOLATION_HINT}`);
 
   const agentRes = await agentFn({}, { tool: "Agent", provider: core }, async () => ({ description: "Core Agent", isDeferred: false }));
   assert.equal(agentRes.isDeferred, true, "Agent must stay deferred");
@@ -482,7 +560,7 @@ test("T8: fails closed when --repo does not exist or is not a directory (never S
       "--",
       process.execPath, "-e", `require('node:fs').writeFileSync(${JSON.stringify(marker)}, 'ran');`,
     ]);
-    assert.notEqual(resMissing.status, 0, "nonexistent --repo MUST fail closed");
+    assertFailedClosedExit(resMissing, "nonexistent --repo");
     assert.doesNotMatch(resMissing.stdout + resMissing.stderr, /SKIPPED/, "nonexistent --repo must NOT report SKIPPED");
     assert.equal(fs.existsSync(marker), false, "child must not run when --repo is missing");
 
@@ -492,7 +570,7 @@ test("T8: fails closed when --repo does not exist or is not a directory (never S
       "--",
       process.execPath, "-e", `require('node:fs').writeFileSync(${JSON.stringify(marker)}, 'ran');`,
     ]);
-    assert.notEqual(resFile.status, 0, "file --repo MUST fail closed");
+    assertFailedClosedExit(resFile, "file --repo");
     assert.equal(fs.existsSync(marker), false, "child must not run when --repo is a file");
   } finally {
     rmDir(tmp);
@@ -515,7 +593,7 @@ test("T9: fails closed when --profile-dir does not exist or is not a directory",
       "--",
       process.execPath, "-e", `require('node:fs').writeFileSync(${JSON.stringify(marker)}, 'ran');`,
     ]);
-    assert.notEqual(resMissing.status, 0, "nonexistent --profile-dir MUST fail closed");
+    assertFailedClosedExit(resMissing, "nonexistent --profile-dir");
     assert.match(resMissing.stderr, /--profile-dir/, "stderr must name --profile-dir");
     assert.equal(fs.existsSync(marker), false, "child must not run when --profile-dir is missing");
 
@@ -525,7 +603,7 @@ test("T9: fails closed when --profile-dir does not exist or is not a directory",
       "--",
       process.execPath, "-e", `require('node:fs').writeFileSync(${JSON.stringify(marker)}, 'ran');`,
     ]);
-    assert.notEqual(resFile.status, 0, "file --profile-dir MUST fail closed");
+    assertFailedClosedExit(resFile, "file --profile-dir");
     assert.equal(fs.existsSync(marker), false, "child must not run when --profile-dir is a file");
   } finally {
     rmDir(tmp);
@@ -590,19 +668,26 @@ test("T11: remote tripwire passes -- before remoteName and detects leaked refs/t
   const { snapshotRemoteHeads } = await import("./cli/bndry-test-isolation.mjs");
   const tmp = makeTempDir("bndry-iso-t11-");
   const fakeHome = path.join(tmp, "real-home");
+  const pushOkMarker = path.join(tmp, "tag-push-ok.marker");
   fs.mkdirSync(fakeHome, { recursive: true });
-  const { workDir } = setupBareAndClone(tmp);
+  const { bareDir, workDir } = setupBareAndClone(tmp);
 
   try {
-    // 11a: unconfigured dash-prefixed remote name is safely SKIPPED (never parsed as git flag)
-    const dashRes = snapshotRemoteHeads(workDir, "--help");
+    // 11a: unconfigured dash-prefixed remote is SKIPPED, AND configured dash-prefixed remote resolves refs cleanly via --
+    const dashRes = snapshotRemoteHeads(workDir, "--help", cleanTestEnv());
     assert.equal(dashRes.status, "skipped");
+    git(workDir, ["config", "remote.-dash-origin.url", bareDir]);
+    const configuredDash = snapshotRemoteHeads(workDir, "-dash-origin", cleanTestEnv());
+    assert.equal(configuredDash.status, "ok", `configured dash-prefixed remote must succeed: ${configuredDash.error}`);
+    assert.match(configuredDash.refs["refs/heads/main"], /^[0-9a-f]{40,64}$/);
 
     // 11b: pushing a tag to the local bare remote fails closed and names refs/tags/leaked-tag
     const tagPushScript = [
       "const { execFileSync } = require('node:child_process');",
+      "const fs = require('node:fs');",
       "execFileSync('git', ['tag', 'leaked-tag'], { stdio: 'inherit' });",
       "execFileSync('git', ['push', 'origin', 'refs/tags/leaked-tag'], { stdio: 'inherit' });",
+      `fs.writeFileSync(${JSON.stringify(pushOkMarker)}, 'pushed');`,
     ].join(" ");
     const tagRes = runCli([
       "--profile-dir", fakeHome,
@@ -610,8 +695,15 @@ test("T11: remote tripwire passes -- before remoteName and detects leaked refs/t
       "--",
       process.execPath, "-e", tagPushScript,
     ], { cwd: workDir });
+    assert.equal(fs.existsSync(pushOkMarker), true, "child tag push must have succeeded");
+    const bareTagSha = git(bareDir, ["rev-parse", "--verify", "refs/tags/leaked-tag"]).trim();
+    assert.match(bareTagSha, /^[0-9a-f]{40,64}$/, "tag must actually exist in bare remote");
     assert.notEqual(tagRes.status, 0, "pushing a tag to remote MUST fail closed");
-    assert.match(tagRes.stderr, /refs\/tags\/leaked-tag/, "stderr must name the leaked tag ref");
+    assert.match(
+      tagRes.stderr,
+      /\[bndry-test-isolation\] remote-tripwire \(origin\): new ref refs\/tags\/leaked-tag/,
+      "stderr must emit tripwire diagnostic naming leaked tag ref",
+    );
   } finally {
     rmDir(tmp);
   }
@@ -809,5 +901,313 @@ test("T14: Windows .cmd/.bat quoting doubles backslashes before injected quotes 
     } finally {
       rmDir(tmp);
     }
+  }
+});
+
+test("T15: scrubs inherited GIT_DIR/GIT_WORK_TREE/GIT_INDEX_FILE/GIT_COMMON_DIR/GIT_PREFIX from probes and child", () => {
+  const tmp = makeTempDir("bndry-iso-t15-");
+  const fakeHome = path.join(tmp, "real-home");
+  const outerRepo = path.join(tmp, "outer-no-remote");
+  const reportFile = path.join(tmp, "hook-env-report.json");
+  fs.mkdirSync(fakeHome, { recursive: true });
+  fs.mkdirSync(outerRepo, { recursive: true });
+  git(outerRepo, ["init", "-b", "main"]);
+  fs.writeFileSync(path.join(outerRepo, "outer.txt"), "outer\n", "utf8");
+  git(outerRepo, ["add", "outer.txt"]);
+  git(outerRepo, ["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "outer"]);
+
+  const { workDir } = setupBareAndClone(tmp);
+
+  try {
+    const hookEnv = cleanTestEnv({
+      GIT_DIR: path.join(outerRepo, ".git"),
+      GIT_WORK_TREE: outerRepo,
+      GIT_INDEX_FILE: path.join(outerRepo, ".git", "index"),
+      GIT_COMMON_DIR: path.join(outerRepo, ".git"),
+      GIT_PREFIX: "nested/",
+    }, { preserveGitVars: true });
+
+    const childScript = [
+      "const fs = require('node:fs');",
+      "const { execFileSync } = require('node:child_process');",
+      `fs.writeFileSync(${JSON.stringify(reportFile)}, JSON.stringify({`,
+      "  GIT_DIR: process.env.GIT_DIR ?? null,",
+      "  GIT_WORK_TREE: process.env.GIT_WORK_TREE ?? null,",
+      "  GIT_INDEX_FILE: process.env.GIT_INDEX_FILE ?? null,",
+      "  GIT_COMMON_DIR: process.env.GIT_COMMON_DIR ?? null,",
+      "  GIT_PREFIX: process.env.GIT_PREFIX ?? null,",
+      "}));",
+      "execFileSync('git', ['push', 'origin', 'HEAD:refs/heads/leaked-under-hook'], { stdio: 'inherit' });",
+    ].join(" ");
+
+    const res = runCli([
+      "--profile-dir", fakeHome,
+      "--repo", workDir,
+      "--",
+      process.execPath, "-e", childScript,
+    ], { cwd: workDir, rawEnv: hookEnv });
+
+    const seen = JSON.parse(fs.readFileSync(reportFile, "utf8"));
+    assert.deepEqual(seen, {
+      GIT_DIR: null,
+      GIT_WORK_TREE: null,
+      GIT_INDEX_FILE: null,
+      GIT_COMMON_DIR: null,
+      GIT_PREFIX: null,
+    }, "wrapper must scrub inherited git hook repository variables from child");
+    assert.doesNotMatch(res.stderr, /SKIPPED/, "remote probe must inspect --repo, not outer GIT_DIR");
+    assert.notEqual(res.status, 0, "push under outer GIT_DIR hook env MUST still trip remote-tripwire");
+    assert.match(res.stderr, /remote-tripwire \(origin\): new ref refs\/heads\/leaked-under-hook/);
+  } finally {
+    rmDir(tmp);
+  }
+});
+
+test("T16: CLI help documents ls-remote --refs and register.js hints name executable CLI path", async () => {
+  const helpRes = runCli(["--help"]);
+  assert.equal(helpRes.status, 0, `expected --help exit 0, stderr:\n${helpRes.stderr}`);
+  assert.match(helpRes.stdout, /ls-remote --refs/, "--help must document ls-remote --refs");
+  assert.doesNotMatch(helpRes.stdout, /ls-remote --heads/, "--help must not inaccurately say ls-remote --heads");
+
+  const mod = await import("./hooks/register.js");
+  assert.match(mod.SHELL_ISOLATION_HINT, /cli\/bndry-test-isolation\.mjs/, "SHELL_ISOLATION_HINT must name executable CLI script path");
+  assert.match(mod.DELEGATION_ISOLATION_HINT, /cli\/bndry-test-isolation\.mjs/, "DELEGATION_ISOLATION_HINT must name executable CLI script path");
+});
+
+test("T17: watch paths resolve parent symlinks before .., avoid POSIX key/symlink collisions, and detect __proto__ files", async () => {
+  const { snapshotHomePaths, diffHomeSnapshots } = await import("./cli/bndry-test-isolation.mjs");
+  const tmp = makeTempDir("bndry-iso-t17-");
+  const fakeHome = path.join(tmp, "real-home");
+  const nonGitDir = path.join(tmp, "not-a-repo");
+  const outside = path.join(tmp, "outside");
+  const outsideSub = path.join(outside, "subdir");
+  fs.mkdirSync(path.join(fakeHome, ".config", "git"), { recursive: true });
+  fs.mkdirSync(nonGitDir, { recursive: true });
+  fs.mkdirSync(outsideSub, { recursive: true });
+  const targetCfg = path.join(outside, "real.cfg");
+  fs.writeFileSync(targetCfg, "v1\n", "utf8");
+  const linkType = process.platform === "win32" ? "junction" : "dir";
+  fs.symlinkSync(outsideSub, path.join(fakeHome, "link"), linkType);
+
+  try {
+    // 17a: link/../real.cfg resolves link through filesystem -> outside/real.cfg
+    const parentSymRes = runCli([
+      "--profile-dir", fakeHome,
+      "--watch", "link/../real.cfg",
+      "--repo", nonGitDir,
+      "--",
+      process.execPath, "-e", `require('node:fs').appendFileSync(${JSON.stringify(targetCfg)}, 'v2\\n');`,
+    ]);
+    assert.notEqual(parentSymRes.status, 0, "modifying target resolved via symlink/../ MUST fail closed");
+    assert.match(parentSymRes.stderr, /real\.cfg/, "stderr must name modified target");
+
+    // 17b: POSIX literal backslash filename `a\\b` and nested `a/b` stay distinct in directory snapshots
+    const makePosixMockFs = (nestedBytes) => {
+      const files = new Map([
+        ["/h/d/a\\b", Buffer.from("backslash-file")],
+        ["/h/d/a/b", Buffer.from(nestedBytes)],
+      ]);
+      const dirs = new Map([
+        ["/h", ["d"]],
+        ["/h/d", ["a", "a\\b"]],
+        ["/h/d/a", ["b"]],
+      ]);
+      let nextFd = 1;
+      const openFds = new Map();
+      const mkStat = (isDir, isFile) => ({
+        isDirectory: () => isDir,
+        isFile: () => isFile,
+        isSymbolicLink: () => false,
+        mode: 0o100644,
+      });
+      return {
+        sep: "/",
+        statSync(p) {
+          if (dirs.has(p)) return mkStat(true, false);
+          if (files.has(p)) return mkStat(false, true);
+          const e = new Error("ENOENT"); e.code = "ENOENT"; throw e;
+        },
+        lstatSync(p) { return this.statSync(p); },
+        realpathSync(p) { return p; },
+        readdirSync(p) { return [...(dirs.get(p) || [])]; },
+        openSync(p) { const fd = nextFd++; openFds.set(fd, { buf: files.get(p), pos: 0 }); return fd; },
+        readSync(fd, target, offset, len) {
+          const st = openFds.get(fd);
+          const rem = st.buf.length - st.pos;
+          if (rem <= 0) return 0;
+          const n = Math.min(len, rem);
+          st.buf.copy(target, offset, st.pos, st.pos + n);
+          st.pos += n;
+          return n;
+        },
+        closeSync(fd) { openFds.delete(fd); },
+      };
+    };
+    const bPosix = snapshotHomePaths("/h", ["d"], makePosixMockFs("v1"));
+    const aPosix = snapshotHomePaths("/h", ["d"], makePosixMockFs("v2"));
+    assert.equal(bPosix.ok, true);
+    assert.equal(aPosix.ok, true);
+    const posixDiff = diffHomeSnapshots(bPosix.targets, aPosix.targets);
+    assert.ok(posixDiff.length > 0, "modifying nested a/b alongside a\\b must be detected");
+
+    // 17c: symlink `config` and sibling file `config->` do not collide in directory snapshots
+    const makeSymlinkCollisionFs = (linkedContent) => {
+      const files = new Map([
+        ["/h/d/config", Buffer.from(linkedContent)],
+        ["/h/d/config->", Buffer.from("ordinary-file")],
+      ]);
+      let nextFd = 1;
+      const openFds = new Map();
+      return {
+        sep: "/",
+        statSync(p) {
+          if (p === "/h" || p === "/h/d") return { isDirectory: () => true, isFile: () => false, isSymbolicLink: () => false };
+          if (files.has(p)) return { isDirectory: () => false, isFile: () => true, isSymbolicLink: () => false };
+          const e = new Error("ENOENT"); e.code = "ENOENT"; throw e;
+        },
+        lstatSync(p) {
+          if (p === "/h/d/config") return { isDirectory: () => false, isFile: () => false, isSymbolicLink: () => true };
+          return this.statSync(p);
+        },
+        readlinkSync(p) { if (p === "/h/d/config") return "/elsewhere/real.conf"; throw new Error("not link"); },
+        realpathSync(p) { return p; },
+        readdirSync(p) { return p === "/h/d" ? ["config", "config->"] : ["d"]; },
+        openSync(p) { const fd = nextFd++; openFds.set(fd, { buf: files.get(p), pos: 0 }); return fd; },
+        readSync(fd, target, offset, len) {
+          const st = openFds.get(fd);
+          const rem = st.buf.length - st.pos;
+          if (rem <= 0) return 0;
+          const n = Math.min(len, rem);
+          st.buf.copy(target, offset, st.pos, st.pos + n);
+          st.pos += n;
+          return n;
+        },
+        closeSync(fd) { openFds.delete(fd); },
+      };
+    };
+    const bSym = snapshotHomePaths("/h", ["d"], makeSymlinkCollisionFs("before"));
+    const aSym = snapshotHomePaths("/h", ["d"], makeSymlinkCollisionFs("after"));
+    assert.equal(bSym.ok, true);
+    assert.equal(aSym.ok, true);
+    const symDiff = diffHomeSnapshots(bSym.targets, aSym.targets);
+    assert.ok(symDiff.some((f) => /config/.test(f)), "symlink `config` target change must not be masked by sibling `config->`");
+
+    // 17d: file literally named `__proto__` inside watched directory is detected on create and modify
+    const protoPath = path.join(fakeHome, ".config", "git", "__proto__");
+    const protoCreate = runCli([
+      "--profile-dir", fakeHome,
+      "--repo", nonGitDir,
+      "--",
+      process.execPath, "-e", `require('node:fs').writeFileSync(${JSON.stringify(protoPath)}, 'v1');`,
+    ]);
+    assert.notEqual(protoCreate.status, 0, "creating __proto__ in watched dir MUST fail closed");
+    assert.match(protoCreate.stderr, /__proto__/, "stderr must name __proto__");
+
+    const protoMod = runCli([
+      "--profile-dir", fakeHome,
+      "--repo", nonGitDir,
+      "--",
+      process.execPath, "-e", `require('node:fs').writeFileSync(${JSON.stringify(protoPath)}, 'v2');`,
+    ]);
+    assert.notEqual(protoMod.status, 0, "modifying __proto__ in watched dir MUST fail closed");
+    assert.match(protoMod.stderr, /__proto__/, "stderr must name __proto__");
+  } finally {
+    rmDir(tmp);
+  }
+});
+
+test("T18: remote tripwire monitors separate pushurl and detects pushes even if origin is retargeted to a decoy", () => {
+  const tmp = makeTempDir("bndry-iso-t18-");
+  const fakeHome = path.join(tmp, "real-home");
+  const pushBareDir = path.join(tmp, "push-target.git");
+  const decoyBareDir = path.join(tmp, "decoy.git");
+  fs.mkdirSync(fakeHome, { recursive: true });
+  fs.mkdirSync(pushBareDir, { recursive: true });
+  fs.mkdirSync(decoyBareDir, { recursive: true });
+
+  const { bareDir, workDir } = setupBareAndClone(tmp);
+  git(pushBareDir, ["init", "--bare"]);
+  git(decoyBareDir, ["init", "--bare"]);
+  git(workDir, ["push", pushBareDir, "main"]);
+  git(workDir, ["push", decoyBareDir, "main"]);
+
+  try {
+    // 18a: separate pushurl catches push even though fetch url (bareDir) is untouched
+    git(workDir, ["remote", "set-url", "--push", "origin", pushBareDir]);
+    const pushUrlRes = runCli([
+      "--profile-dir", fakeHome,
+      "--repo", workDir,
+      "--",
+      "git", "push", "origin", "HEAD:refs/heads/leaked-via-pushurl",
+    ], { cwd: workDir });
+    assert.notEqual(pushUrlRes.status, 0, "push to separate pushurl MUST fail closed");
+    assert.match(pushUrlRes.stderr, /refs\/heads\/leaked-via-pushurl/, "stderr must name leaked ref on pushurl");
+
+    // Reset origin to bareDir only for 18b
+    git(workDir, ["remote", "set-url", "--push", "origin", bareDir]);
+
+    // 18b: push moves main on bareDir, then child retargets origin to decoyBareDir (which has original refs)
+    const retargetScript = [
+      "const { execFileSync } = require('node:child_process');",
+      "const fs = require('node:fs');",
+      "fs.appendFileSync('README.txt', 'retargeted\\n');",
+      "execFileSync('git', ['add', 'README.txt'], { stdio: 'inherit' });",
+      "execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-m', 'retarget'], { stdio: 'inherit' });",
+      "execFileSync('git', ['push', 'origin', 'main'], { stdio: 'inherit' });",
+      `execFileSync('git', ['remote', 'set-url', 'origin', ${JSON.stringify(decoyBareDir)}], { stdio: 'inherit' });`,
+    ].join(" ");
+    const retargetRes = runCli([
+      "--profile-dir", fakeHome,
+      "--repo", workDir,
+      "--",
+      process.execPath, "-e", retargetScript,
+    ], { cwd: workDir });
+    assert.notEqual(retargetRes.status, 0, "push followed by remote set-url to decoy MUST fail closed");
+    assert.match(retargetRes.stderr, /refs\/heads\/main/, "stderr must detect moved ref on retained baseline remote");
+  } finally {
+    rmDir(tmp);
+  }
+});
+
+test("T19: Windows shim lookup resolves extensionless path-qualified commands like .\\node_modules\\.bin\\tool", async () => {
+  const { resolveWindowsShim } = await import("./cli/bndry-test-isolation.mjs");
+  if (process.platform !== "win32") return;
+
+  const tmp = makeTempDir("bndry-iso-t19-");
+  const fakeHome = path.join(tmp, "real-home");
+  const nonGitDir = path.join(tmp, "not-a-repo");
+  const localBin = path.join(tmp, "node_modules", ".bin");
+  fs.mkdirSync(fakeHome, { recursive: true });
+  fs.mkdirSync(nonGitDir, { recursive: true });
+  fs.mkdirSync(localBin, { recursive: true });
+
+  try {
+    const posixStub = path.join(localBin, "echo-args");
+    const cmdShim = path.join(localBin, "echo-args.cmd");
+    fs.writeFileSync(posixStub, "#!/bin/sh\nexit 1\n", "utf8");
+    fs.writeFileSync(
+      cmdShim,
+      `@echo off\r\n"${process.execPath}" -e "console.log(JSON.stringify(process.argv.slice(1)))" %*\r\n`,
+      "utf8",
+    );
+
+    const relCmd = ".\\node_modules\\.bin\\echo-args";
+    assert.equal(
+      path.resolve(resolveWindowsShim(relCmd, process.env, tmp) || ""),
+      path.resolve(cmdShim),
+      "resolveWindowsShim must find adjacent .cmd for extensionless path-qualified command",
+    );
+
+    const res = runCli([
+      "--profile-dir", fakeHome,
+      "--repo", nonGitDir,
+      "--",
+      relCmd,
+      "spaced arg",
+    ], { cwd: tmp });
+    assert.equal(res.status, 0, `expected exit 0 for path-qualified shim, stderr:\n${res.stderr}`);
+    assert.deepEqual(JSON.parse(res.stdout.trim()), ["spaced arg"]);
+  } finally {
+    rmDir(tmp);
   }
 });
