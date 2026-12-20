@@ -48,14 +48,20 @@ npx bndry-trust-boundary verify .bndry/trust-boundary-denials.jsonl
 
 Exits `0` when the SHA-256 hash chain is intact, or exits `1` and reports the 1-based line number of the first broken link.
 
+## Entry points (`hooks/register.js` vs `cli/trust-boundary.mjs`)
+
+- **`hooks/register.js`** is a zero-import, self-contained Claude Code plugin module (`tool.describe` + `tool.check`). It guards `Edit`, `Write`, `NotebookEdit`, `Bash`, and `PowerShell` in-process using the host `$` capability bag (`$.session.cwd`, `$.env.get`, `$.fs.stat`, `$.fs.read`) without importing `node:*` or sibling files.
+- **`cli/trust-boundary.mjs`** is the Node `PreToolUse` stdin command hook (wired by `hooks/hooks.json`) and `verify` CLI. It adds OS-level `realpathSync.native` symlink/junction resolution, `.bndry-trust-boundary.json` loading, full git config inspection, and the SHA-256 hash-chained denial log (writing denials as both structured JSON on stdout and human-readable text on stderr with exit code `2`).
+
 ## Known shell-write detection limits
 
-Shell-write detection handles redirections, mutating commands (`sed -i`, `tee`, `cp`, `mv`, `rm`, `ln`, `dd`, PowerShell `Set-Content`/`Add-Content`/`Out-File`/`Copy-Item`/`Remove-Item`), `cd`/`Set-Location` tracking, nested `sh -c`/`bash -c`/`pwsh -Command`/`eval`, inline `node -e`/`python -c` writes, quote-split filenames (`set""tings.json`), string concatenation (`'a'+'b'`, `os.path.join`, `Join-Path`), shell variables (`$d/$f`), globs, and worktree-to-primary symlinks.
+Shell-write detection handles redirections (including `>|` and `>&file`), mutating commands (`sed -i`, `tee`, `cp`, `mv`, `rm`, `ln`, `dd`, PowerShell `Set-Content`/`Add-Content`/`Out-File`/`Copy-Item`/`Remove-Item` with Windows backslash paths), parent-directory deletes/renames overlapping guardrails (`.claude`, `~/.claude`, `.git`, `.bndry`), `cd`/`Set-Location` tracking, nested `sh -c`/`bash -c`/`pwsh -Command`/`eval`, inline `node -e`/`python -c` writes, quote-split filenames (`set""tings.json`), brace expansions (`settings.{json,bak}`), string concatenation (`'a'+'b'`, `os.path.join`, `Join-Path`), shell variables (`$d/$f`), globs, worktree-to-primary symlinks, and patch/archive commands (`git apply`/`git am`, `tar` extract, `unzip`) in primary checkouts.
 
 It does **not** catch:
 - Base64, hex, or character-code obfuscated payloads (for example `chr(46)` or `Buffer.from(..., 'base64')`) that never name a protected path in plain or concatenated text.
 - Pre-existing external scripts or compiled binaries whose bodies are not inspected.
 - Indirect writes performed by a separate local daemon, background service, or network endpoint.
+- Arbitrary git working-tree updates (such as `git checkout`/`git switch`, `git reset --hard`, or `git stash pop`) that overwrite tracked files inside a primary checkout without committing or pushing to the default branch.
 
 Pair this hook with OS-level permissions and GitHub branch protection for server-side enforcement.
 

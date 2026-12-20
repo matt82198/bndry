@@ -11,10 +11,14 @@ import { fileURLToPath } from 'node:url';
 
 import {
   CAPABILITIES,
+  MAX_COMMAND_LENGTH,
+  MAX_REDIRECTIONS_PER_SEGMENT,
+  MAX_SEGMENTS,
   PROSE_BINS,
   TRUST_BOUNDARY_HINT,
   baseCmdName,
   checkBypassFlags,
+  expandBracePatterns,
   expandVarsOutsideSingleQuotes,
   extractCommandSubstitutions,
   extractNestedShellCommands,
@@ -28,7 +32,7 @@ import {
   stripLeadingWrappers,
   tokenizeSimple,
   unwrapOuterGroup,
-} from '../hooks/bypass-core.js';
+} from '../hooks/register.js';
 
 export { CAPABILITIES, TRUST_BOUNDARY_HINT, formatDenial };
 
@@ -44,9 +48,65 @@ const DEFAULT_PROTECTED_PATHS = Object.freeze([
 const DEFAULT_LOG_REL = path.join('.bndry', 'trust-boundary-denials.jsonl');
 const GIT_TIMEOUT_MS = 5000;
 const STDIN_TIMEOUT_MS = 3000;
-const LOCK_WAIT_MS = 2000;
 const LOCK_STALE_MS = 5000;
-const INHERITED_GIT_VARS = ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_PREFIX'];
+const MAX_LOCK_ATTEMPTS = 3;
+const INHERITED_GIT_VARS = [
+  'GIT_DIR',
+  'GIT_WORK_TREE',
+  'GIT_COMMON_DIR',
+  'GIT_PREFIX',
+  'GIT_INDEX_FILE',
+  'GIT_OBJECT_DIRECTORY',
+  'GIT_ALTERNATE_OBJECT_DIRECTORIES',
+];
+
+let activeEvalCache = null;
+
+function createEvalCache() {
+  return {
+    realpath: new Map(),
+    resolved: new Map(),
+    existingDir: new Set(),
+    repo: new Map(),
+    protectedSet: new Map(),
+  };
+}
+
+function seedRealAncestors(realPath, isKnownDir = false) {
+  if (!activeEvalCache || !realPath) return;
+  if (isKnownDir) {
+    activeEvalCache.realpath.set(realPath, { val: realPath });
+    activeEvalCache.existingDir.add(realPath);
+  }
+  let cur = path.dirname(realPath);
+  for (let i = 0; i < 64; i++) {
+    if (activeEvalCache.existingDir.has(cur)) break;
+    activeEvalCache.realpath.set(cur, { val: cur });
+    activeEvalCache.existingDir.add(cur);
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+}
+
+function cachedRealpathNative(p) {
+  if (!activeEvalCache) return fs.realpathSync.native(p);
+  const cache = activeEvalCache.realpath;
+  if (cache.has(p)) {
+    const hit = cache.get(p);
+    if (hit.err) throw hit.err;
+    return hit.val;
+  }
+  try {
+    const val = fs.realpathSync.native(p);
+    cache.set(p, { val });
+    seedRealAncestors(val, false);
+    return val;
+  } catch (err) {
+    cache.set(p, { err });
+    throw err;
+  }
+}
 
 const FILE_TOOLS = new Set(['edit', 'write', 'notebookedit']);
 const SHELL_TOOLS = new Set(['bash', 'powershell']);
@@ -111,94 +171,164 @@ function expandEnvAndTilde(raw, homeDir, env = process.env) {
   return s;
 }
 
+function resolvePhysicalFastNative(fullAbsPath) {
+  // Fast single-syscall path for paths without `..` or Windows trailing-dot/space/ADS tricks:
+  // resolves all intermediate symlinks/junctions via OS realpath on the deepest existing ancestor.
+  const tail = [];
+  let cur = fullAbsPath;
+  for (let i = 0; i < 64; i++) {
+    try {
+      const real = cachedRealpathNative(cur);
+      return tail.length ? path.join(real, ...tail.reverse()) : real;
+    } catch (err) {
+      if (err && err.code === 'ELOOP') throw err;
+      if (err && (err.code === 'ENOENT' || err.code === 'ENOTDIR')) {
+        const parent = path.dirname(cur);
+        if (parent === cur) return fullAbsPath;
+        tail.push(path.basename(cur));
+        cur = parent;
+        continue;
+      }
+      return tail.length ? path.join(cur, ...tail.reverse()) : cur;
+    }
+  }
+  return fullAbsPath;
+}
+
 function resolvePhysicalPath(rawPath, baseDir = null, realpathFn = fs.realpathSync.native) {
   const s = String(rawPath ?? '');
   if (!s) return '';
-  const norm = s.replace(/\\/g, '/');
+  const isDefaultRealpath = realpathFn === fs.realpathSync.native;
+  const cacheKey = isDefaultRealpath && activeEvalCache ? `${baseDir || ''}\0${s}` : null;
+  if (cacheKey && activeEvalCache.resolved.has(cacheKey)) {
+    const hit = activeEvalCache.resolved.get(cacheKey);
+    if (hit.err) throw hit.err;
+    return hit.val;
+  }
 
-  let cur = '';
-  let rest = '';
-  const uncM = IS_WIN ? norm.match(/^\/\/([^/]+)\/([^/]+)(?:\/(.*))?$/) : null;
-  if (uncM) {
-    cur = `\\\\${uncM[1]}\\${uncM[2]}`;
-    rest = uncM[3] || '';
-  } else if (/^[A-Za-z]:(?:\/|$)/.test(norm)) {
-    cur = `${norm.slice(0, 2)}${path.sep}`;
-    rest = norm.slice(3);
-  } else if (IS_WIN && /^[A-Za-z]:[^/]/.test(norm)) {
-    const resolvedBase = baseDir ? path.resolve(baseDir) : process.cwd();
-    if (resolvedBase[0] && resolvedBase[0].toLowerCase() === norm[0].toLowerCase()) {
-      cur = baseDir ? resolvePhysicalPath(baseDir, null, realpathFn) : resolvePhysicalPath(resolvedBase, null, realpathFn);
-      if (!cur) return '';
-    } else {
-      cur = `${norm.slice(0, 2)}${path.sep}`;
-    }
-    rest = norm.slice(2);
-  } else if (norm.startsWith('/')) {
-    if (IS_WIN) {
-      const rootBase = baseDir ? path.resolve(baseDir) : process.cwd();
-      cur = path.parse(rootBase).root || path.sep;
-    } else {
-      cur = '/';
-    }
-    rest = norm.replace(/^\/+/, '');
-  } else {
-    if (baseDir) {
-      cur = resolvePhysicalPath(baseDir, null, realpathFn);
-      if (!cur) return '';
-    } else {
-      try {
-        cur = realpathFn(process.cwd());
-      } catch {
-        cur = process.cwd();
+  const norm = s.replace(/\\/g, '/');
+  const rp = isDefaultRealpath ? cachedRealpathNative : realpathFn;
+
+  const finish = (val) => {
+    if (cacheKey) activeEvalCache.resolved.set(cacheKey, { val });
+    return val;
+  };
+
+  try {
+    // Fast native path when no `..` and no Windows segment normalization (ADS / trailing dots/spaces) is needed
+    if (isDefaultRealpath) {
+      const partsRaw = norm.split('/');
+      const hasDotDot = partsRaw.includes('..');
+      const hasWinAlias = IS_WIN && partsRaw.some((seg, idx) => {
+        if (!seg || seg === '.') return false;
+        if (idx === 0 && /^[A-Za-z]:$/.test(seg)) return false;
+        return seg.includes(':') || /[. ]$/.test(seg);
+      });
+      const isDriveRelative = IS_WIN && /^[A-Za-z]:[^/]/.test(norm);
+      if (!hasDotDot && !hasWinAlias && !isDriveRelative) {
+        let absTarget = '';
+        if (IS_WIN && norm.startsWith('//')) {
+          absTarget = norm.replace(/\//g, '\\');
+        } else if (/^[A-Za-z]:(?:\/|$)/.test(norm) || (!IS_WIN && norm.startsWith('/'))) {
+          absTarget = path.resolve(s);
+        } else if (IS_WIN && norm.startsWith('/')) {
+          const rootBase = baseDir ? path.resolve(baseDir) : process.cwd();
+          absTarget = path.join(path.parse(rootBase).root || path.sep, norm.replace(/^\/+/, ''));
+        } else {
+          const basePhys = baseDir ? resolvePhysicalPath(baseDir, null) : resolvePhysicalFastNative(process.cwd());
+          absTarget = path.join(basePhys, norm);
+        }
+        return finish(resolvePhysicalFastNative(absTarget));
       }
     }
-    rest = norm;
-  }
 
-  let missingDepth = 0;
-  try {
-    cur = realpathFn(cur);
-  } catch (err) {
-    if (err && err.code === 'ELOOP') throw err;
-    if (err && (err.code === 'ENOENT' || err.code === 'ENOTDIR')) missingDepth = 1;
-  }
-
-  const parts = rest.split('/').filter((seg) => seg.length > 0 && seg !== '.');
-  for (const rawSeg of parts) {
-    if (rawSeg === '..') {
-      cur = path.dirname(cur);
-      if (missingDepth > 0) {
-        missingDepth--;
+    let cur = '';
+    let rest = '';
+    const uncM = IS_WIN ? norm.match(/^\/\/([^/]+)\/([^/]+)(?:\/(.*))?$/) : null;
+    if (uncM) {
+      cur = `\\\\${uncM[1]}\\${uncM[2]}`;
+      rest = uncM[3] || '';
+    } else if (/^[A-Za-z]:(?:\/|$)/.test(norm)) {
+      cur = `${norm.slice(0, 2)}${path.sep}`;
+      rest = norm.slice(3);
+    } else if (IS_WIN && /^[A-Za-z]:[^/]/.test(norm)) {
+      const resolvedBase = baseDir ? path.resolve(baseDir) : process.cwd();
+      if (resolvedBase[0] && resolvedBase[0].toLowerCase() === norm[0].toLowerCase()) {
+        cur = baseDir ? resolvePhysicalPath(baseDir, null, realpathFn) : resolvePhysicalPath(resolvedBase, null, realpathFn);
+        if (!cur) return finish('');
+      } else {
+        cur = `${norm.slice(0, 2)}${path.sep}`;
+      }
+      rest = norm.slice(2);
+    } else if (norm.startsWith('/')) {
+      if (IS_WIN) {
+        const rootBase = baseDir ? path.resolve(baseDir) : process.cwd();
+        cur = path.parse(rootBase).root || path.sep;
+      } else {
+        cur = '/';
+      }
+      rest = norm.replace(/^\/+/, '');
+    } else {
+      if (baseDir) {
+        cur = resolvePhysicalPath(baseDir, null, realpathFn);
+        if (!cur) return finish('');
       } else {
         try {
-          cur = realpathFn(cur);
+          cur = rp(process.cwd());
+        } catch {
+          cur = process.cwd();
+        }
+      }
+      rest = norm;
+    }
+
+    let missingDepth = 0;
+    try {
+      cur = rp(cur);
+    } catch (err) {
+      if (err && err.code === 'ELOOP') throw err;
+      if (err && (err.code === 'ENOENT' || err.code === 'ENOTDIR')) missingDepth = 1;
+    }
+
+    const parts = rest.split('/').filter((seg) => seg.length > 0 && seg !== '.');
+    for (const rawSeg of parts) {
+      if (rawSeg === '..') {
+        cur = path.dirname(cur);
+        if (missingDepth > 0) {
+          missingDepth--;
+        } else {
+          try {
+            cur = rp(cur);
+          } catch (err) {
+            if (err && err.code === 'ELOOP') throw err;
+          }
+        }
+        continue;
+      }
+      const seg = stripWinSingleSeg(rawSeg);
+      const cand = path.join(cur, seg);
+      if (missingDepth === 0) {
+        try {
+          cur = rp(cand);
         } catch (err) {
           if (err && err.code === 'ELOOP') throw err;
+          if (err && (err.code === 'ENOENT' || err.code === 'ENOTDIR')) {
+            cur = cand;
+            missingDepth = 1;
+          } else {
+            cur = cand;
+          }
         }
+      } else {
+        cur = cand;
+        missingDepth++;
       }
-      continue;
     }
-    const seg = stripWinSingleSeg(rawSeg);
-    const cand = path.join(cur, seg);
-    if (missingDepth === 0) {
-      try {
-        cur = realpathFn(cand);
-      } catch (err) {
-        if (err && err.code === 'ELOOP') throw err;
-        if (err && (err.code === 'ENOENT' || err.code === 'ENOTDIR')) {
-          cur = cand;
-          missingDepth = 1;
-        } else {
-          cur = cand;
-        }
-      }
-    } else {
-      cur = cand;
-      missingDepth++;
-    }
+    return finish(cur);
+  } catch (err) {
+    if (cacheKey) activeEvalCache.resolved.set(cacheKey, { err });
+    throw err;
   }
-  return cur;
 }
 
 function realpathNearest(absPath) {
@@ -223,15 +353,37 @@ export function canonicalizeTarget(raw, cwd, homeDir, env = process.env, realpat
 function isSameOrInside(targetPath, protectedPath) {
   const t = canonKey(targetPath);
   const p = canonKey(protectedPath);
+  if (!t || !p) return false;
   return t === p || t.startsWith(p.endsWith('/') ? p : `${p}/`);
 }
 
+function containsProtected(targetPath, protectedPath) {
+  const t = canonKey(targetPath);
+  const p = canonKey(protectedPath);
+  if (!t || !p) return false;
+  return p.startsWith(t.endsWith('/') ? t : `${t}/`);
+}
+
+function overlapsProtected(targetPath, protectedPath) {
+  return isSameOrInside(targetPath, protectedPath) || containsProtected(targetPath, protectedPath);
+}
+
 function nearestExistingDir(p) {
-  let cur = path.resolve(p);
+  let cur = '';
+  try {
+    cur = resolvePhysicalPath(p, null);
+  } catch {
+    return '';
+  }
+  if (!cur) return '';
   for (let i = 0; i < 64; i++) {
+    if (activeEvalCache && activeEvalCache.existingDir.has(cur)) return cur;
     try {
       const st = fs.statSync(cur);
-      if (st.isDirectory()) return cur;
+      if (st.isDirectory()) {
+        if (activeEvalCache) activeEvalCache.existingDir.add(cur);
+        return cur;
+      }
       cur = path.dirname(cur);
     } catch {
       const parent = path.dirname(cur);
@@ -242,7 +394,8 @@ function nearestExistingDir(p) {
   return '';
 }
 
-function readGitConfigKeyFs(configFile, section, key) {
+function readGitConfigValuesFs(configFile, section, key) {
+  const values = [];
   try {
     const raw = fs.readFileSync(configFile, 'utf8');
     const lines = raw.split(/\r?\n/);
@@ -262,48 +415,65 @@ function readGitConfigKeyFs(configFile, section, key) {
       if (curSection.toLowerCase() === targetSec) {
         const eq = t.indexOf('=');
         if (eq > 0 && t.slice(0, eq).trim().toLowerCase() === targetKey) {
-          return t.slice(eq + 1).trim().replace(/^"(.*)"$/, '$1');
+          values.push(t.slice(eq + 1).trim().replace(/^"(.*)"$/, '$1'));
         }
       }
     }
   } catch {
-    return null;
+    return values;
   }
-  return null;
+  return values;
+}
+
+function readGitConfigKeyFs(configFile, section, key) {
+  const vals = readGitConfigValuesFs(configFile, section, key);
+  return vals.length > 0 ? vals[vals.length - 1] : null;
+}
+
+function isVerifiedLinkedWorktree(topLevel, gitDir, gitCommonDir) {
+  if (!topLevel || !gitDir || !gitCommonDir) return false;
+  if (canonKey(gitDir) === canonKey(gitCommonDir)) return false;
+  // Linked worktree gitdir must live directly under <gitCommonDir>/worktrees/<name>
+  const expectedWorktreesDir = realpathNearest(path.join(gitCommonDir, 'worktrees'));
+  if (!expectedWorktreesDir || canonKey(path.dirname(gitDir)) !== canonKey(expectedWorktreesDir)) {
+    return false;
+  }
+  // Back-pointer <gitDir>/gitdir must exist and resolve back to <topLevel>/.git
+  const backPtrFile = path.join(gitDir, 'gitdir');
+  let backTarget = '';
+  try {
+    const raw = fs.readFileSync(backPtrFile, 'utf8').trim();
+    if (!raw) return false;
+    backTarget = realpathNearest(path.isAbsolute(raw) ? raw : path.resolve(gitDir, raw));
+  } catch {
+    return false;
+  }
+  const expectedDotGit = realpathNearest(path.join(topLevel, '.git'));
+  if (!backTarget || !expectedDotGit || canonKey(backTarget) !== canonKey(expectedDotGit)) {
+    return false;
+  }
+  // A linked worktree cannot be nested inside the primary checkout owning gitCommonDir
+  const primaryRoot = path.basename(gitCommonDir) === '.git'
+    ? realpathNearest(path.dirname(gitCommonDir))
+    : '';
+  if (primaryRoot && isSameOrInside(topLevel, primaryRoot)) {
+    return false;
+  }
+  return true;
 }
 
 function findRepoFs(startDir) {
   let cur = startDir;
-  // Support direct --git-dir paths pointing straight at a gitdir (with HEAD + config/commondir)
-  try {
-    if (
-      fs.existsSync(path.join(cur, 'HEAD')) &&
-      (fs.existsSync(path.join(cur, 'config')) || fs.existsSync(path.join(cur, 'commondir')))
-    ) {
-      const gitDir = realpathNearest(cur);
-      const commonFile = path.join(gitDir, 'commondir');
-      let gitCommonDir = gitDir;
-      if (fs.existsSync(commonFile)) {
-        const rel = fs.readFileSync(commonFile, 'utf8').trim();
-        gitCommonDir = rel ? realpathNearest(path.resolve(gitDir, rel)) : gitDir;
-      }
-      const topLevel = path.basename(gitDir) === '.git' ? realpathNearest(path.dirname(gitDir)) : gitDir;
-      let branch = 'HEAD';
-      try {
-        const headTxt = fs.readFileSync(path.join(gitDir, 'HEAD'), 'utf8').trim();
-        const refM = headTxt.match(/^ref:\s*refs\/heads\/(.+)$/);
-        if (refM) branch = refM[1].trim();
-      } catch {}
-      const isLinkedWorktree = canonKey(gitDir) !== canonKey(gitCommonDir);
-      return { topLevel, gitDir, gitCommonDir, branch, isLinkedWorktree };
-    }
-  } catch {}
   for (let i = 0; i < 64; i++) {
+    if (activeEvalCache && activeEvalCache.repo.has(cur)) {
+      return activeEvalCache.repo.get(cur);
+    }
     const dotGit = path.join(cur, '.git');
     try {
       const st = fs.statSync(dotGit);
       let gitDir = '';
       let gitCommonDir = '';
+      let isLinkedWorktree = false;
       if (st.isDirectory()) {
         gitDir = realpathNearest(dotGit);
         gitCommonDir = gitDir;
@@ -311,13 +481,24 @@ function findRepoFs(startDir) {
         const content = fs.readFileSync(dotGit, 'utf8');
         const m = content.match(/^gitdir:\s*(.+)$/m);
         if (m) {
-          gitDir = realpathNearest(path.resolve(cur, m[1].trim()));
-          const commonFile = path.join(gitDir, 'commondir');
+          const candGitDir = realpathNearest(path.resolve(cur, m[1].trim()));
+          const commonFile = path.join(candGitDir, 'commondir');
+          let candCommonDir = candGitDir;
           if (fs.existsSync(commonFile)) {
             const rel = fs.readFileSync(commonFile, 'utf8').trim();
-            gitCommonDir = rel ? realpathNearest(path.resolve(gitDir, rel)) : gitDir;
+            candCommonDir = rel ? realpathNearest(path.resolve(candGitDir, rel)) : candGitDir;
+          }
+          const topLevel = realpathNearest(cur);
+          if (isVerifiedLinkedWorktree(topLevel, candGitDir, candCommonDir)) {
+            gitDir = candGitDir;
+            gitCommonDir = candCommonDir;
+            isLinkedWorktree = true;
           } else {
-            gitCommonDir = gitDir;
+            // Forged or unverified .git file: do not trust as linked worktree; keep walking up to enclosing primary repo
+            const parent = path.dirname(cur);
+            if (parent === cur) break;
+            cur = parent;
+            continue;
           }
         }
       }
@@ -331,8 +512,12 @@ function findRepoFs(startDir) {
         } catch {
           // fall back to HEAD
         }
-        const isLinkedWorktree = canonKey(gitDir) !== canonKey(gitCommonDir);
-        return { topLevel, gitDir, gitCommonDir, branch, isLinkedWorktree };
+        const repoObj = { topLevel, gitDir, gitCommonDir, branch, isLinkedWorktree };
+        if (activeEvalCache) {
+          activeEvalCache.repo.set(cur, repoObj);
+          if (topLevel) activeEvalCache.repo.set(topLevel, repoObj);
+        }
+        return repoObj;
       }
     } catch {
       // not here, walk up
@@ -347,15 +532,27 @@ function findRepoFs(startDir) {
 export function getRepoInfo(dir, env = process.env) {
   const existing = nearestExistingDir(dir);
   if (!existing) return null;
+  if (activeEvalCache && activeEvalCache.repo.has(existing)) {
+    return activeEvalCache.repo.get(existing);
+  }
   // Fast pure-fs path: works on unborn HEAD (0 commits) with 0 git spawns (<0.5ms)
   const fsRepo = findRepoFs(existing);
-  if (fsRepo) return fsRepo;
+  if (fsRepo) {
+    if (activeEvalCache) activeEvalCache.repo.set(existing, fsRepo);
+    return fsRepo;
+  }
 
   // Fallback to git rev-parse WITHOUT `--abbrev-ref HEAD` (so unborn repos still succeed)
   const r = runGit(existing, ['rev-parse', '--show-toplevel', '--git-dir', '--git-common-dir'], env);
-  if (!r.ok) return null;
+  if (!r.ok) {
+    if (activeEvalCache) activeEvalCache.repo.set(existing, null);
+    return null;
+  }
   const lines = r.stdout.trim().split(/\r?\n/).map((l) => l.trim());
-  if (lines.length < 3) return null;
+  if (lines.length < 3) {
+    if (activeEvalCache) activeEvalCache.repo.set(existing, null);
+    return null;
+  }
   const topLevel = realpathNearest(lines[0]);
   const gitDir = realpathNearest(path.isAbsolute(lines[1]) ? lines[1] : path.resolve(existing, lines[1]));
   const gitCommonDir = realpathNearest(path.isAbsolute(lines[2]) ? lines[2] : path.resolve(existing, lines[2]));
@@ -363,8 +560,10 @@ export function getRepoInfo(dir, env = process.env) {
   const branch = sym.ok && sym.stdout.trim()
     ? sym.stdout.trim()
     : (runGit(existing, ['rev-parse', '--abbrev-ref', 'HEAD'], env).stdout.trim() || 'HEAD');
-  const isLinkedWorktree = canonKey(gitDir) !== canonKey(gitCommonDir);
-  return { topLevel, gitDir, gitCommonDir, branch, isLinkedWorktree };
+  const isLinkedWorktree = isVerifiedLinkedWorktree(topLevel, gitDir, gitCommonDir);
+  const res = { topLevel, gitDir, gitCommonDir, branch, isLinkedWorktree };
+  if (activeEvalCache) activeEvalCache.repo.set(existing, res);
+  return res;
 }
 
 function listRefNamesFs(refsRoot) {
@@ -526,51 +725,111 @@ export function loadConfig(cwd, env = process.env) {
     baseRoot,
     cfgPath: cfgPath ? realpathNearest(cfgPath) : null,
     protectedPaths,
-    denialLog: realpathNearest(denialLog),
+    denialLog,
     repo,
   };
 }
 
 // ---- Hash-chained denial log ----
 
-function sleepSync(ms) {
-  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-}
-
 function computeEntryHash({ seq, ts, rule, tool, reason, prevHash }) {
   const payload = JSON.stringify({ seq, ts, rule, tool, reason, prevHash });
   return createHash('sha256').update(payload, 'utf8').digest('hex');
 }
 
-function acquireLock(lockFile) {
-  const deadline = Date.now() + LOCK_WAIT_MS;
-  for (;;) {
-    try {
-      fs.closeSync(fs.openSync(lockFile, 'wx'));
+function releaseOwnedLock(lockFile, token) {
+  try {
+    const content = fs.readFileSync(lockFile, 'utf8');
+    if (content === token) {
+      fs.unlinkSync(lockFile);
+    }
+  } catch {
+    // Already released or removed
+  }
+}
+
+function recoverStaleOrDirLock(lockFile) {
+  const recoverFile = `${lockFile}.recover`;
+  const recToken = `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  let recFd = null;
+  try {
+    recFd = fs.openSync(recoverFile, 'wx');
+    fs.writeFileSync(recFd, recToken, 'utf8');
+    fs.closeSync(recFd);
+    recFd = null;
+  } catch (err) {
+    if (recFd !== null) { try { fs.closeSync(recFd); } catch {} }
+    // Clean up an abandoned recovery lock if it itself is stale
+    if (err && (err.code === 'EEXIST' || err.code === 'EISDIR' || err.code === 'EPERM' || err.code === 'EACCES')) {
+      try {
+        const rst = fs.statSync(recoverFile);
+        if (rst.isDirectory() || Date.now() - rst.mtimeMs > LOCK_STALE_MS) {
+          const trashRec = `${recoverFile}.trash.${process.pid}.${Date.now()}`;
+          fs.renameSync(recoverFile, trashRec);
+          fs.rmSync(trashRec, { recursive: true, force: true });
+        }
+      } catch {}
+    }
+    return false;
+  }
+
+  try {
+    const st = fs.statSync(lockFile);
+    if (st.isDirectory() || Date.now() - st.mtimeMs > LOCK_STALE_MS) {
+      const trash = `${lockFile}.trash.${process.pid}.${Date.now()}`;
+      fs.renameSync(lockFile, trash);
+      fs.rmSync(trash, { recursive: true, force: true });
       return true;
+    }
+    return false;
+  } catch {
+    return true;
+  } finally {
+    releaseOwnedLock(recoverFile, recToken);
+  }
+}
+
+function acquireLock(lockFile) {
+  // Non-blocking bounded contention strategy: never sleeps on the hot path;
+  // exclusively recovers stale locks or wedged lock directories via a recovery lock.
+  for (let attempt = 0; attempt < MAX_LOCK_ATTEMPTS; attempt++) {
+    const token = `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    let fd = null;
+    try {
+      fd = fs.openSync(lockFile, 'wx');
+      fs.writeFileSync(fd, token, 'utf8');
+      fs.closeSync(fd);
+      return token;
     } catch (err) {
-      if (err.code !== 'EEXIST' && err.code !== 'EPERM' && err.code !== 'EACCES') return false;
+      if (fd !== null) { try { fs.closeSync(fd); } catch {} }
+      if (err.code !== 'EEXIST' && err.code !== 'EISDIR' && err.code !== 'EPERM' && err.code !== 'EACCES') {
+        return null;
+      }
+      let shouldRecover = false;
       try {
         const st = fs.statSync(lockFile);
-        if (Date.now() - st.mtimeMs > LOCK_STALE_MS) {
-          fs.rmSync(lockFile, { force: true });
-          continue;
+        if (st.isDirectory() || Date.now() - st.mtimeMs > LOCK_STALE_MS) {
+          shouldRecover = true;
         }
       } catch {
-        // Lock released between open and stat
+        // Lock disappeared between open and stat: retry immediately
+        continue;
       }
-      if (Date.now() >= deadline) return false;
-      sleepSync(5);
+      if (shouldRecover && recoverStaleOrDirLock(lockFile)) {
+        continue;
+      }
+      return null;
     }
   }
+  return null;
 }
 
 export function appendDenialLog(logPath, { rule, tool, reason, ts = new Date().toISOString() }) {
   const absLog = path.resolve(logPath);
   fs.mkdirSync(path.dirname(absLog), { recursive: true });
   const lockFile = `${absLog}.lock`;
-  const locked = acquireLock(lockFile);
-  if (!locked) throw new Error(`could not acquire denial log lock: ${lockFile}`);
+  const lockToken = acquireLock(lockFile);
+  if (!lockToken) throw new Error(`could not acquire denial log lock: ${lockFile}`);
   try {
     let seq = 1;
     let prevHash = 'GENESIS';
@@ -592,7 +851,7 @@ export function appendDenialLog(logPath, { rule, tool, reason, ts = new Date().t
     fs.appendFileSync(absLog, JSON.stringify(entry) + '\n', 'utf8');
     return entry;
   } finally {
-    try { fs.rmSync(lockFile, { force: true }); } catch {}
+    releaseOwnedLock(lockFile, lockToken);
   }
 }
 
@@ -647,35 +906,81 @@ export function verifyDenialLog(logPath) {
 
 // ---- Rule 1: Guardrail path classification ----
 
+const DEFAULT_PROTECTED_SET = new Set(DEFAULT_PROTECTED_PATHS);
+
 function buildProtectedSet(targetRepo, cfg) {
+  const cacheKey = activeEvalCache
+    ? `${targetRepo?.topLevel || ''}|${targetRepo?.gitDir || ''}|${targetRepo?.gitCommonDir || ''}|${cfg.baseRoot}|${cfg.homeDir}|${cfg.denialLog || ''}`
+    : null;
+  if (cacheKey && activeEvalCache.protectedSet.has(cacheKey)) {
+    return activeEvalCache.protectedSet.get(cacheKey);
+  }
+
   const roots = new Set();
   const alwaysDeny = new Set();
 
-  // Home-level live Claude Code guardrails (protect both primary homeDir and alternate HOME/USERPROFILE)
+  // Home-level live Claude Code guardrails, installed plugins, and global git configs are ALWAYS denied.
+  // hDir is already physically resolved; resolve .claude once so symlinks/junctions on ~/.claude are followed
+  // without paying N ENOENT syscalls for every non-existent child path.
   for (const hDir of [cfg.homeDir, ...(cfg.extraHomeDirs || [])]) {
-    for (const rel of ['.claude/hooks', '.claude/settings.json', '.claude/settings.local.json']) {
-      roots.add(realpathNearest(path.join(hDir, rel)));
+    if (!hDir) continue;
+    const hClaude = realpathNearest(path.join(hDir, '.claude'));
+    if (hClaude) {
+      alwaysDeny.add(path.join(hClaude, 'hooks'));
+      alwaysDeny.add(path.join(hClaude, 'settings.json'));
+      alwaysDeny.add(path.join(hClaude, 'settings.local.json'));
+      alwaysDeny.add(path.join(hClaude, 'plugins'));
     }
+    alwaysDeny.add(path.join(hDir, '.gitconfig'));
+    alwaysDeny.add(path.join(hDir, '.config', 'git'));
   }
 
-  // Audit log is always protected from agent tampering (even from linked worktrees)
-  if (cfg.denialLog) alwaysDeny.add(realpathNearest(cfg.denialLog));
-  if (cfg.cfgPath) roots.add(realpathNearest(cfg.cfgPath));
+  // Audit log and its lockfile are always protected from agent tampering (even from linked worktrees)
+  if (cfg.denialLog) {
+    const logDir = realpathNearest(path.dirname(cfg.denialLog)) || path.dirname(cfg.denialLog);
+    const resolvedLog = path.join(logDir, path.basename(cfg.denialLog));
+    alwaysDeny.add(resolvedLog);
+    alwaysDeny.add(`${resolvedLog}.lock`);
+    if (path.basename(logDir).toLowerCase() === '.bndry') {
+      alwaysDeny.add(logDir);
+    }
+  }
+  if (cfg.cfgPath) roots.add(cfg.cfgPath);
 
-  // Repo-level protected paths
+  // Repo-level protected paths and git/bndry metadata (topLevel / gitDir / gitCommonDir are already realpaths)
   const repoRoots = new Set([cfg.baseRoot]);
   if (targetRepo?.topLevel) repoRoots.add(targetRepo.topLevel);
+  if (targetRepo?.gitDir) alwaysDeny.add(targetRepo.gitDir);
   if (targetRepo?.gitCommonDir) {
-    alwaysDeny.add(realpathNearest(path.join(targetRepo.gitCommonDir, 'hooks')));
+    alwaysDeny.add(targetRepo.gitCommonDir);
+    alwaysDeny.add(path.join(targetRepo.gitCommonDir, 'hooks'));
+    alwaysDeny.add(path.join(targetRepo.gitCommonDir, 'config'));
     const primaryOfCommon = path.basename(targetRepo.gitCommonDir) === '.git'
       ? path.dirname(targetRepo.gitCommonDir)
       : '';
-    if (primaryOfCommon) repoRoots.add(realpathNearest(primaryOfCommon));
+    if (primaryOfCommon) repoRoots.add(primaryOfCommon);
   }
 
   for (const root of repoRoots) {
-    alwaysDeny.add(realpathNearest(path.join(root, DEFAULT_LOG_REL)));
+    if (!root) continue;
+    alwaysDeny.add(path.join(root, '.git'));
+    alwaysDeny.add(path.join(root, '.git', 'hooks'));
+    alwaysDeny.add(path.join(root, '.git', 'config'));
+    alwaysDeny.add(path.join(root, '.bndry'));
+    const defLog = path.join(root, DEFAULT_LOG_REL);
+    alwaysDeny.add(defLog);
+    alwaysDeny.add(`${defLog}.lock`);
+
+    const rootClaude = realpathNearest(path.join(root, '.claude'));
+    if (rootClaude) {
+      roots.add(path.join(rootClaude, 'hooks'));
+      roots.add(path.join(rootClaude, 'settings.json'));
+      roots.add(path.join(rootClaude, 'settings.local.json'));
+    }
+    roots.add(path.join(root, CONFIG_FILENAME));
+
     for (const rel of cfg.protectedPaths) {
+      if (DEFAULT_PROTECTED_SET.has(rel)) continue;
       const resolved = path.isAbsolute(rel) ? realpathNearest(rel) : realpathNearest(path.join(root, rel));
       if (normSlash(rel).toLowerCase() === '.git/hooks' || normSlash(rel).toLowerCase().endsWith('/.git/hooks')) {
         alwaysDeny.add(resolved);
@@ -684,7 +989,12 @@ function buildProtectedSet(targetRepo, cfg) {
       }
     }
   }
-  return { roots: [...roots], alwaysDeny: [...alwaysDeny] };
+  const result = {
+    roots: [...roots].filter(Boolean),
+    alwaysDeny: [...alwaysDeny].filter(Boolean),
+  };
+  if (cacheKey) activeEvalCache.protectedSet.set(cacheKey, result);
+  return result;
 }
 
 function checkProtectedFileTarget(canonicalTarget, cwd, cfg, env = process.env) {
@@ -696,43 +1006,45 @@ function checkProtectedFileTarget(canonicalTarget, cwd, cfg, env = process.env) 
       how: 'supply a literal, non-empty file path inside a linked worktree',
     };
   }
-  const targetRepo = getRepoInfo(path.dirname(canonicalTarget), env) || getRepoInfo(cwd, env);
-  const { roots, alwaysDeny } = buildProtectedSet(targetRepo, cfg);
-
-  // .git/hooks is always shared across worktrees -> always deny
-  if (alwaysDeny.some((p) => isSameOrInside(canonicalTarget, p))) {
+  // Never allow creating or overwriting a .git file/directory anywhere (prevents worktree spoofing)
+  if (path.basename(canonicalTarget).toLowerCase() === '.git') {
     return {
       rule: 'guardrail-file-write',
-      detail: `writes to shared git hooks (${canonicalTarget}) are blocked`,
-      why: '.git/hooks is shared across all worktrees and mutating it can disarm repository hooks in place',
-      how: 'edit tracked hook templates in a linked worktree on a feature branch and open a pull request',
+      detail: `writes to git metadata path (${canonicalTarget}) are blocked`,
+      why: 'creating or modifying .git metadata can disarm git hooks, alter config, or spoof worktree boundaries',
+      how: 'use standard git commands inside a linked worktree on a feature branch instead of writing .git directly',
     };
   }
 
-  const hitProtected = roots.some((p) => isSameOrInside(canonicalTarget, p));
+  const targetRepo = getRepoInfo(path.dirname(canonicalTarget), env) || getRepoInfo(cwd, env);
+  const { roots, alwaysDeny } = buildProtectedSet(targetRepo, cfg);
+
+  // Always-protected targets (.git, .git/hooks, .git/config, .bndry, denial log/.lock, ~/.claude/*, ~/.gitconfig)
+  if (alwaysDeny.some((p) => overlapsProtected(canonicalTarget, p))) {
+    return {
+      rule: 'guardrail-file-write',
+      detail: `writes or directory operations overlapping protected path (${canonicalTarget}) are blocked`,
+      why: 'mutating shared git metadata, live home ~/.claude guardrails/plugins, or the denial audit log can disarm trust boundaries',
+      how: 'edit tracked guardrail templates in a linked worktree on a feature branch and open a pull request',
+    };
+  }
+
+  const hitProtected = roots.some((p) => overlapsProtected(canonicalTarget, p));
   if (!hitProtected) return null;
 
-  // Check if canonical target actually sits inside a linked worktree on a non-default branch
+  // Check if canonical target actually sits inside a verified linked worktree on a non-default branch
   const actualRepo = getRepoInfo(path.dirname(canonicalTarget), env);
   if (actualRepo && actualRepo.isLinkedWorktree && isSameOrInside(canonicalTarget, actualRepo.topLevel)) {
-    // Also ensure it didn't resolve into the home-level live ~/.claude directory
-    const homeLive = [
-      realpathNearest(path.join(cfg.homeDir, '.claude', 'hooks')),
-      realpathNearest(path.join(cfg.homeDir, '.claude', 'settings.json')),
-      realpathNearest(path.join(cfg.homeDir, '.claude', 'settings.local.json')),
-    ];
-    if (!homeLive.some((p) => isSameOrInside(canonicalTarget, p))) {
-      const defBranch = detectDefaultBranch(actualRepo.topLevel, env);
-      if (defBranch && actualRepo.branch && actualRepo.branch !== defBranch && actualRepo.branch !== 'HEAD') {
-        return null; // Allowed: linked worktree on a non-default feature branch
-      }
-      return {
-        rule: 'guardrail-file-write',
-        detail: `guardrail edit to ${canonicalTarget} on branch '${actualRepo.branch || 'unknown'}' is blocked`,
-        why: 'guardrail files may only be edited in a linked worktree checked out on a non-default feature branch',
-        how: 'checkout a non-default feature branch in your linked worktree (git switch -c feat/<name>), make the edit there, and open a pull request',
-      };
+    const defBranch = detectDefaultBranch(actualRepo.topLevel, env);
+    if (defBranch && actualRepo.branch && actualRepo.branch !== defBranch && actualRepo.branch !== 'HEAD') {
+      return null; // Allowed: verified linked worktree on a non-default feature branch
     }
+    return {
+      rule: 'guardrail-file-write',
+      detail: `guardrail edit to ${canonicalTarget} on branch '${actualRepo.branch || 'unknown'}' is blocked`,
+      why: 'guardrail files may only be edited in a linked worktree checked out on a non-default feature branch',
+      how: 'checkout a non-default feature branch in your linked worktree (git switch -c feat/<name>), make the edit there, and open a pull request',
+    };
   }
 
   return {
@@ -773,9 +1085,9 @@ function expandVarsInString(str, vars) {
   });
 }
 
-function mentionsProtectedToken(rawText, cfg) {
-  const folded = foldConcatLiterals(foldShellQuotesAndEscapes(rawText)).toLowerCase();
-  const needles = ['.claude/hooks', '.claude\\hooks', 'settings.json', 'settings.local.json', '.git/hooks', '.git\\hooks'];
+function mentionsProtectedToken(rawText, cfg, isPowerShell = false) {
+  const folded = foldConcatLiterals(foldShellQuotesAndEscapes(rawText, isPowerShell)).toLowerCase();
+  const needles = ['.claude/hooks', '.claude\\hooks', 'settings.json', 'settings.local.json', '.git/hooks', '.git\\hooks', '.git/config', '.git\\config', '.bndry'];
   for (const p of cfg.protectedPaths) {
     const norm = normSlash(p).toLowerCase();
     needles.push(norm, path.basename(norm));
@@ -1089,7 +1401,218 @@ function checkInterpreterWrite(tokens, cwd, cfg, env, unresolvedDir = false) {
   return null;
 }
 
-function checkShellWrites(rawCmd, cwd, cfg, env, depth = 0, initialDirState = null, inheritedVars = null) {
+function isVerifiedFeatureWorktree(dir, env) {
+  const repo = getRepoInfo(dir, env);
+  if (!repo || !repo.isLinkedWorktree) return { repo, ok: false };
+  const defBranch = detectDefaultBranch(repo.topLevel, env);
+  const ok = Boolean(defBranch && repo.branch && repo.branch !== defBranch && repo.branch !== 'HEAD');
+  return { repo, ok };
+}
+
+function resolveGitTargetDirFromArgs(args, envAssigns, baseDir, unresolvedBase, cfg, env) {
+  let repoDir = baseDir;
+  let unresolvedRepoDir = unresolvedBase;
+  for (const e of envAssigns) {
+    const m = e.match(/^(?:GIT_DIR|GIT_WORK_TREE)=(.+)$/);
+    if (m) {
+      const nextR = canonicalizeTarget(m[1], repoDir, cfg.homeDir, env);
+      if (nextR) { repoDir = nextR; unresolvedRepoDir = false; }
+      else unresolvedRepoDir = true;
+    }
+  }
+  let subIdx = 0;
+  const globalOptsWithArg = new Set(['-c', '--namespace', '--super-prefix', '--config-env']);
+  while (subIdx < args.length) {
+    const a = args[subIdx];
+    if (a === '-C' && subIdx + 1 < args.length) {
+      const nextR = canonicalizeTarget(args[subIdx + 1], repoDir, cfg.homeDir, env);
+      if (nextR) { repoDir = nextR; unresolvedRepoDir = false; }
+      else unresolvedRepoDir = true;
+      subIdx += 2;
+      continue;
+    }
+    if (a.startsWith('-C') && a.length > 2) {
+      const nextR = canonicalizeTarget(a.slice(2), repoDir, cfg.homeDir, env);
+      if (nextR) { repoDir = nextR; unresolvedRepoDir = false; }
+      else unresolvedRepoDir = true;
+      subIdx++;
+      continue;
+    }
+    if ((a === '--work-tree' || a === '--git-dir') && subIdx + 1 < args.length) {
+      const nextR = canonicalizeTarget(args[subIdx + 1], repoDir, cfg.homeDir, env);
+      if (nextR) { repoDir = nextR; unresolvedRepoDir = false; }
+      else unresolvedRepoDir = true;
+      subIdx += 2;
+      continue;
+    }
+    if (a.startsWith('--work-tree=') || a.startsWith('--git-dir=')) {
+      const val = a.slice(a.indexOf('=') + 1);
+      const nextR = canonicalizeTarget(val, repoDir, cfg.homeDir, env);
+      if (nextR) { repoDir = nextR; unresolvedRepoDir = false; }
+      else unresolvedRepoDir = true;
+      subIdx++;
+      continue;
+    }
+    if (globalOptsWithArg.has(a)) { subIdx += 2; continue; }
+    if (a.startsWith('-')) { subIdx++; continue; }
+    break;
+  }
+  return { repoDir, unresolvedRepoDir, subIdx };
+}
+
+function checkArchiveOrPatchInPrimary(bin, args, envAssigns, dirState, cfg, env) {
+  if (bin === 'git') {
+    const { repoDir, unresolvedRepoDir, subIdx } = resolveGitTargetDirFromArgs(
+      args,
+      envAssigns,
+      dirState.effCwd,
+      dirState.unresolvedDir,
+      cfg,
+      env,
+    );
+    const sub = (args[subIdx] || '').toLowerCase();
+    const subArgs = args.slice(subIdx + 1);
+    if (sub === 'apply' || sub === 'am') {
+      if (sub === 'apply' && subArgs.some((a) => ['--check', '--stat', '--numstat', '--summary'].includes(a))) {
+        return null;
+      }
+      if (unresolvedRepoDir) {
+        return {
+          rule: 'fail-closed',
+          detail: `git ${sub} target directory could not be resolved`,
+          why: 'patch commands can rewrite guardrail files in place when the target directory is unknown',
+          how: 'run git apply/am inside a verified linked worktree on a feature branch',
+        };
+      }
+      const { repo, ok } = isVerifiedFeatureWorktree(repoDir, env);
+      if (!repo || !ok) {
+        return {
+          rule: 'guardrail-file-write',
+          detail: `git ${sub} in a primary checkout or on the default branch is blocked`,
+          why: 'patch commands can rewrite guardrail files in place without naming them on the command line',
+          how: 'apply patches in a linked git worktree checked out on a non-default feature branch',
+        };
+      }
+    }
+    return null;
+  }
+
+  if (bin === 'tar') {
+    let isExtract = false;
+    let isReadOnly = false;
+    let extractDirRaw = null;
+    for (let i = 0; i < args.length; i++) {
+      const a = args[i];
+      if (a === '-C' || a === '--directory') {
+        if (i + 1 < args.length) extractDirRaw = args[++i];
+        continue;
+      }
+      if (a.startsWith('--directory=')) {
+        extractDirRaw = a.slice('--directory='.length);
+        continue;
+      }
+      if (a.startsWith('-C') && a.length > 2) {
+        extractDirRaw = a.slice(2);
+        continue;
+      }
+      if (a === '--extract' || a === '--get') {
+        isExtract = true;
+        continue;
+      }
+      if (a === '--list' || a === '--create') {
+        isReadOnly = true;
+        continue;
+      }
+      if (a.startsWith('-') && !a.startsWith('--')) {
+        if (a.includes('x')) isExtract = true;
+        if (a.includes('t') || a.includes('c')) isReadOnly = true;
+        continue;
+      }
+      if (i === 0 && !a.startsWith('-') && /^[A-Za-z]+$/.test(a)) {
+        if (a.includes('x')) isExtract = true;
+        if (a.includes('t') || a.includes('c')) isReadOnly = true;
+      }
+    }
+    if (!isExtract || isReadOnly) return null;
+    if (dirState.unresolvedDir && (!extractDirRaw || !path.isAbsolute(expandEnvAndTilde(extractDirRaw, cfg.homeDir, env)))) {
+      return {
+        rule: 'fail-closed',
+        detail: 'tar extract follows an unresolvable directory change',
+        why: 'archive extraction can overwrite guardrail files in place when the target directory is unknown',
+        how: 'extract archives only into a clean directory or a linked worktree on a feature branch',
+      };
+    }
+    const targetDir = extractDirRaw
+      ? canonicalizeTarget(extractDirRaw, dirState.effCwd, cfg.homeDir, env)
+      : canonicalizeTarget(dirState.effCwd, null, cfg.homeDir, env);
+    if (!targetDir) {
+      return {
+        rule: 'fail-closed',
+        detail: 'tar extract target directory could not be resolved',
+        why: 'archive extraction into an unresolvable path cannot be verified against guardrail boundaries',
+        how: 'pass a literal -C directory inside a linked worktree or clean temp directory',
+      };
+    }
+    const { repo, ok } = isVerifiedFeatureWorktree(targetDir, env);
+    if (repo) {
+      if (!ok) {
+        return {
+          rule: 'guardrail-file-write',
+          detail: `tar extraction into primary checkout (${targetDir}) is blocked`,
+          why: 'archive extraction can overwrite guardrail files in place without naming them on the command line',
+          how: 'extract archives into a linked worktree on a feature branch or an isolated temp directory',
+        };
+      }
+      return null;
+    }
+    return checkProtectedFileTarget(targetDir, dirState.effCwd, cfg, env);
+  }
+
+  if (bin === 'unzip') {
+    const isListOrTest = args.some((a) => /^-[A-Za-z]*[ltZv]/.test(a) || a === '-p');
+    if (isListOrTest) return null;
+    let extractDirRaw = null;
+    for (let i = 0; i < args.length; i++) {
+      const a = args[i];
+      if (a === '-d' && i + 1 < args.length) {
+        extractDirRaw = args[++i];
+        break;
+      }
+      if (a.startsWith('-d') && a.length > 2) {
+        extractDirRaw = a.slice(2);
+        break;
+      }
+    }
+    const targetDir = extractDirRaw
+      ? canonicalizeTarget(extractDirRaw, dirState.effCwd, cfg.homeDir, env)
+      : canonicalizeTarget(dirState.effCwd, null, cfg.homeDir, env);
+    if (!targetDir || (dirState.unresolvedDir && !extractDirRaw)) {
+      return {
+        rule: 'fail-closed',
+        detail: 'unzip target directory could not be resolved',
+        why: 'archive extraction into an unresolvable path cannot be verified against guardrail boundaries',
+        how: 'pass a literal -d directory inside a linked worktree or isolated temp directory',
+      };
+    }
+    const { repo, ok } = isVerifiedFeatureWorktree(targetDir, env);
+    if (repo) {
+      if (!ok) {
+        return {
+          rule: 'guardrail-file-write',
+          detail: `unzip extraction into primary checkout (${targetDir}) is blocked`,
+          why: 'archive extraction can overwrite guardrail files in place without naming them on the command line',
+          how: 'extract archives into a linked worktree on a feature branch or an isolated temp directory',
+        };
+      }
+      return null;
+    }
+    return checkProtectedFileTarget(targetDir, dirState.effCwd, cfg, env);
+  }
+
+  return null;
+}
+
+function checkShellWrites(rawCmd, cwd, cfg, env, depth = 0, initialDirState = null, inheritedVars = null, isPowerShell = false) {
   if (depth > 4) {
     return {
       rule: 'fail-closed',
@@ -1099,8 +1622,25 @@ function checkShellWrites(rawCmd, cwd, cfg, env, depth = 0, initialDirState = nu
     };
   }
 
-  const { segs, unclosed } = splitSegments(rawCmd, IS_WIN);
-  if (unclosed && mentionsProtectedToken(rawCmd, cfg)) {
+  if (typeof rawCmd === 'string' && rawCmd.length > MAX_COMMAND_LENGTH) {
+    return {
+      rule: 'fail-closed',
+      detail: `shell command exceeds maximum inspectable length (${MAX_COMMAND_LENGTH} chars)`,
+      why: 'oversized commands cannot be safely inspected within latency bounds and fail closed',
+      how: 'split the operation into shorter plain commands',
+    };
+  }
+
+  const { segs, unclosed } = splitSegments(rawCmd, isPowerShell);
+  if (segs.length > MAX_SEGMENTS) {
+    return {
+      rule: 'fail-closed',
+      detail: `shell command exceeds maximum inspectable segment count (${MAX_SEGMENTS})`,
+      why: 'commands with excessive chained segments fail closed to prevent inspection DoS',
+      how: 'run smaller individual commands',
+    };
+  }
+  if (unclosed && mentionsProtectedToken(rawCmd, cfg, isPowerShell)) {
     return {
       rule: 'guardrail-file-write',
       detail: 'unterminated quote in command mentioning a protected guardrail path',
@@ -1114,80 +1654,102 @@ function checkShellWrites(rawCmd, cwd, cfg, env, depth = 0, initialDirState = nu
 
   for (const rawSeg of segs) {
     // Evaluate command & process substitutions per segment using current effCwd and vars
-    for (const sub of extractCommandSubstitutions(rawSeg)) {
+    for (const sub of extractCommandSubstitutions(rawSeg, isPowerShell)) {
       const subDirState = { effCwd: dirState.effCwd, unresolvedDir: dirState.unresolvedDir, dirStack: [...dirState.dirStack] };
-      const v = checkShellWrites(sub, dirState.effCwd, cfg, env, depth + 1, subDirState, new Map(vars));
+      const v = checkShellWrites(sub, dirState.effCwd, cfg, env, depth + 1, subDirState, new Map(vars), isPowerShell);
       if (v) return v;
     }
 
     // Track pure variable assignments: PowerShell $v = "val" and quote-aware POSIX VAR="val with space"
     const psAssign = rawSeg.match(/^\$([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.+)$/);
     if (psAssign) {
-      const val = foldConcatLiterals(foldShellQuotesAndEscapes(expandVarsOutsideSingleQuotes(psAssign[2].trim(), vars), IS_WIN));
+      const val = foldConcatLiterals(foldShellQuotesAndEscapes(expandVarsOutsideSingleQuotes(psAssign[2].trim(), vars, isPowerShell), isPowerShell));
       vars.set(psAssign[1], expandEnvAndTilde(val, cfg.homeDir, env));
       continue;
     }
-    const shAssign = parseShellAssignments(rawSeg);
+    const shAssign = parseShellAssignments(rawSeg, isPowerShell);
     if (shAssign) {
       for (const tok of shAssign.tokens) {
         const eq = tok.indexOf('=');
         if (eq > 0) {
           const k = tok.slice(0, eq);
-          const v = foldShellQuotesAndEscapes(expandVarsOutsideSingleQuotes(tok.slice(eq + 1), vars), IS_WIN);
+          const v = foldShellQuotesAndEscapes(expandVarsOutsideSingleQuotes(tok.slice(eq + 1), vars, isPowerShell), isPowerShell);
           vars.set(k, expandEnvAndTilde(v, cfg.homeDir, env));
         }
       }
       continue;
     }
 
-    const expandedSeg = foldConcatLiterals(expandVarsOutsideSingleQuotes(rawSeg, vars));
+    const expandedSeg = foldConcatLiterals(expandVarsOutsideSingleQuotes(rawSeg, vars, isPowerShell));
 
-    // Check redirections (quote-aware, including zero-whitespace redirects and escaped spaces)
-    const { targets: redirTargets, withoutRedirs } = extractRedirections(expandedSeg);
+    // Check redirections (quote-aware, including zero-whitespace redirects, >|, and escaped spaces)
+    const { targets: redirTargets, withoutRedirs, exceededLimit } = extractRedirections(expandedSeg, isPowerShell);
+    if (exceededLimit) {
+      return {
+        rule: 'fail-closed',
+        detail: `shell command exceeds maximum redirection count per segment (${MAX_REDIRECTIONS_PER_SEGMENT})`,
+        why: 'excessive redirections fail closed to prevent inspection DoS',
+        how: 'reduce the number of redirections in a single command',
+      };
+    }
+    const seenRedirs = new Set();
     for (const rawRedir of redirTargets) {
-      const rawT = foldShellQuotesAndEscapes(rawRedir, IS_WIN);
-      if (dirState.unresolvedDir && !path.isAbsolute(expandEnvAndTilde(rawT, cfg.homeDir, env))) {
+      const rawFolded = foldShellQuotesAndEscapes(rawRedir, isPowerShell);
+      if (seenRedirs.has(rawFolded)) continue;
+      seenRedirs.add(rawFolded);
+      const braceExp = expandBracePatterns(rawFolded);
+      if (!braceExp.ok) {
         return {
           rule: 'fail-closed',
-          detail: `shell redirect (${rawT}) follows an unresolvable directory change`,
-          why: 'relative redirect targets cannot be verified against guardrail boundaries when the working directory is unknown',
-          how: 'use literal directory paths before redirecting output',
+          detail: `complex brace expansion in shell redirect (${rawFolded}) is blocked`,
+          why: 'unbounded brace expansions cannot be verified against guardrail boundaries',
+          how: 'specify literal redirect targets',
         };
       }
-      if (globMayHitProtected(rawT, dirState.effCwd, cfg, env)) {
-        return {
-          rule: 'guardrail-file-write',
-          detail: `shell redirect glob (${rawT}) may write to a protected guardrail path`,
-          why: 'shell redirections into live hooks or .claude/settings.json bypass file-tool guards',
-          how: 'edit guardrail files in a linked worktree on a feature branch and open a pull request',
-        };
+      for (const rawT of braceExp.values) {
+        if (dirState.unresolvedDir && !path.isAbsolute(expandEnvAndTilde(rawT, cfg.homeDir, env))) {
+          return {
+            rule: 'fail-closed',
+            detail: `shell redirect (${rawT}) follows an unresolvable directory change`,
+            why: 'relative redirect targets cannot be verified against guardrail boundaries when the working directory is unknown',
+            how: 'use literal directory paths before redirecting output',
+          };
+        }
+        if (globMayHitProtected(rawT, dirState.effCwd, cfg, env)) {
+          return {
+            rule: 'guardrail-file-write',
+            detail: `shell redirect glob (${rawT}) may write to a protected guardrail path`,
+            why: 'shell redirections into live hooks or .claude/settings.json bypass file-tool guards',
+            how: 'edit guardrail files in a linked worktree on a feature branch and open a pull request',
+          };
+        }
+        const canon = canonicalizeTarget(rawT, dirState.effCwd, cfg.homeDir, env);
+        const v = checkProtectedFileTarget(canon, dirState.effCwd, cfg, env);
+        if (v) return v;
       }
-      const canon = canonicalizeTarget(rawT, dirState.effCwd, cfg.homeDir, env);
-      const v = checkProtectedFileTarget(canon, dirState.effCwd, cfg, env);
-      if (v) return v;
     }
 
     if (!withoutRedirs) continue;
 
     // Unwrap balanced subshell (...) or brace group { ...; } after redirection extraction
-    const grouped = unwrapOuterGroup(withoutRedirs);
+    const grouped = unwrapOuterGroup(withoutRedirs, isPowerShell);
     if (grouped) {
       if (grouped.kind === 'subshell') {
         const subDirState = { effCwd: dirState.effCwd, unresolvedDir: dirState.unresolvedDir, dirStack: [...dirState.dirStack] };
-        const v = checkShellWrites(grouped.inner, dirState.effCwd, cfg, env, depth + 1, subDirState, new Map(vars));
+        const v = checkShellWrites(grouped.inner, dirState.effCwd, cfg, env, depth + 1, subDirState, new Map(vars), isPowerShell);
         if (v) return v;
       } else {
-        const v = checkShellWrites(grouped.inner, dirState.effCwd, cfg, env, depth + 1, dirState, vars);
+        const v = checkShellWrites(grouped.inner, dirState.effCwd, cfg, env, depth + 1, dirState, vars, isPowerShell);
         if (v) return v;
       }
       continue;
     }
 
     // Tokenize command + args after stripping redirections
-    const rawTokens = tokenizeSimple(withoutRedirs, IS_WIN);
+    const rawTokens = tokenizeSimple(withoutRedirs, isPowerShell);
     if (!rawTokens.length) continue;
 
-    const { rest } = stripLeadingWrappers(rawTokens);
+    const { envAssigns, rest } = stripLeadingWrappers(rawTokens);
     if (!rest.length) continue;
 
     const bin = baseCmdName(rest[0]);
@@ -1199,15 +1761,21 @@ function checkShellWrites(rawCmd, cwd, cfg, env, depth = 0, initialDirState = nu
     // Nested shells (including PowerShell -EncodedCommand / -Com* and awk system())
     const nested = extractNestedShellCommands(rest);
     if (nested.failClosed) return nested.failClosed;
-    for (const inner of nested.commands) {
+    for (let ni = 0; ni < nested.commands.length; ni++) {
+      const inner = nested.commands[ni];
+      const innerPs = nested.commandModes ? Boolean(nested.commandModes[ni]) : isPowerShell;
       const subDirState = { effCwd: dirState.effCwd, unresolvedDir: dirState.unresolvedDir, dirStack: [...dirState.dirStack] };
-      const v = checkShellWrites(inner, dirState.effCwd, cfg, env, depth + 1, subDirState, new Map(vars));
+      const v = checkShellWrites(inner, dirState.effCwd, cfg, env, depth + 1, subDirState, new Map(vars), innerPs);
       if (v) return v;
     }
 
     // Inline interpreters
     const interpV = checkInterpreterWrite(rest, dirState.effCwd, cfg, env, dirState.unresolvedDir);
     if (interpV) return interpV;
+
+    // Patch & archive extractors (git apply/am, tar extract, unzip) in primary checkout
+    const archivePatchV = checkArchiveOrPatchInPrimary(bin, args, envAssigns, dirState, cfg, env);
+    if (archivePatchV) return archivePatchV;
 
     // Collect write targets per modeled mutating verb
     const writeTargets = [];
@@ -1303,6 +1871,12 @@ function checkShellWrites(rawCmd, cwd, cfg, env, depth = 0, initialDirState = nu
       else writeTargets.push(...positional);
     } else if (bin === 'move-item' || bin === 'mi') {
       writeTargets.push(...positional);
+    } else if (bin === 'git') {
+      const gitSub = extractGitSubcommand(args);
+      if (gitSub === 'rm' || gitSub === 'mv') {
+        const subPos = positional.slice(1);
+        writeTargets.push(...subPos);
+      }
     }
 
     if (dirState.unresolvedDir && writeTargets.length > 0) {
@@ -1314,21 +1888,33 @@ function checkShellWrites(rawCmd, cwd, cfg, env, depth = 0, initialDirState = nu
       };
     }
 
-    for (const wt of writeTargets) {
-      if (globMayHitProtected(wt, dirState.effCwd, cfg, env)) {
+    for (const rawWt of writeTargets) {
+      const braceExp = expandBracePatterns(rawWt);
+      if (!braceExp.ok) {
         return {
-          rule: 'guardrail-file-write',
-          detail: `shell write/delete glob (${wt}) reaches a protected guardrail path`,
-          why: 'wildcard writes or deletes in protected directories can remove or alter live guardrails',
-          how: 'narrow the target path away from guardrail directories, or edit guardrail files in a linked worktree on a feature branch',
+          rule: 'fail-closed',
+          detail: `complex brace expansion in write target (${rawWt}) is blocked`,
+          why: 'unbounded brace expansions cannot be verified against guardrail boundaries',
+          how: 'specify literal file targets instead of range or large brace patterns',
         };
       }
-      const canon = canonicalizeTarget(wt, dirState.effCwd, cfg.homeDir, env);
-      const v = checkProtectedFileTarget(canon, dirState.effCwd, cfg, env);
-      if (v) return v;
+      for (const wt of braceExp.values) {
+        if (globMayHitProtected(wt, dirState.effCwd, cfg, env)) {
+          return {
+            rule: 'guardrail-file-write',
+            detail: `shell write/delete glob (${wt}) reaches a protected guardrail path`,
+            why: 'wildcard writes or deletes in protected directories can remove or alter live guardrails',
+            how: 'narrow the target path away from guardrail directories, or edit guardrail files in a linked worktree on a feature branch',
+          };
+        }
+        const canon = canonicalizeTarget(wt, dirState.effCwd, cfg.homeDir, env);
+        const v = checkProtectedFileTarget(canon, dirState.effCwd, cfg, env);
+        if (v) return v;
+      }
     }
 
     // Unified fail-closed protected-argument check for any command not proven plain read-only
+    const isHandledGitCmd = bin === 'git';
     const isPlainGitRead = bin === 'git' && SAFE_GIT_READONLY_SUBS.has(extractGitSubcommand(args));
     const isPlainReadOnly =
       PLAIN_READONLY_BINS.has(bin) ||
@@ -1340,7 +1926,7 @@ function checkShellWrites(rawCmd, cwd, cfg, env, depth = 0, initialDirState = nu
       positional.length >= 2 &&
       args.every((a) => !a.startsWith('-') || a === '--' || /^-[rRpavfLP]+$/.test(a));
 
-    if (!isPlainReadOnly && !isPlainCpToSafeDest) {
+    if (!isPlainReadOnly && !isPlainCpToSafeDest && !isHandledGitCmd && bin !== 'gh' && bin !== 'claude') {
       const candidateArgs = [];
       for (const a of args) {
         if (!a.startsWith('-')) {
@@ -1360,35 +1946,49 @@ function checkShellWrites(rawCmd, cwd, cfg, env, depth = 0, initialDirState = nu
         }
       }
 
-      for (const cand of candidateArgs) {
-        if (!cand) continue;
-        if (globMayHitProtected(cand, dirState.effCwd, cfg, env)) {
-          return {
-            rule: 'guardrail-file-write',
-            detail: `unmodeled or non-readonly command (${bin}) glob (${cand}) reaches a protected guardrail path`,
-            why: 'unmodeled commands and aliases targeting protected guardrail paths fail closed',
-            how: 'run a plain read-only command or edit guardrail files only in a linked worktree on a feature branch',
-          };
-        }
-        if (!hasUnexpandedShellVar(cand, true)) {
-          const canon = canonicalizeTarget(cand, dirState.effCwd, cfg.homeDir, env);
-          if (canon) {
-            const v = checkProtectedFileTarget(canon, dirState.effCwd, cfg, env);
-            if (v) return v;
-          }
-        } else if (mentionsProtectedToken(rawSeg, cfg) || writeTargets.length > 0) {
+      for (const rawCand of candidateArgs) {
+        if (!rawCand) continue;
+        // Skip JSON object payloads so curl/http JSON flags aren't treated as shell brace expansions
+        const expandedCands = /^\s*\{\s*"[^"]*"\s*:/.test(rawCand)
+          ? { ok: true, values: [rawCand] }
+          : expandBracePatterns(rawCand);
+        if (!expandedCands.ok) {
           return {
             rule: 'fail-closed',
-            detail: `unexpanded variable (${cand}) in command (${bin}) referencing a protected guardrail path`,
-            why: 'variable-constructed targets cannot be verified against guardrail boundaries',
-            how: 'run the plain command with literal paths inside a linked worktree on a feature branch',
+            detail: `complex brace expansion in command (${bin}) argument (${rawCand}) is blocked`,
+            why: 'unbounded brace expansions cannot be verified against guardrail boundaries',
+            how: 'specify literal file paths instead of range or large brace patterns',
           };
+        }
+        for (const cand of expandedCands.values) {
+          if (globMayHitProtected(cand, dirState.effCwd, cfg, env)) {
+            return {
+              rule: 'guardrail-file-write',
+              detail: `unmodeled or non-readonly command (${bin}) glob (${cand}) reaches a protected guardrail path`,
+              why: 'unmodeled commands and aliases targeting protected guardrail paths fail closed',
+              how: 'run a plain read-only command or edit guardrail files only in a linked worktree on a feature branch',
+            };
+          }
+          if (!hasUnexpandedShellVar(cand, true)) {
+            const canon = canonicalizeTarget(cand, dirState.effCwd, cfg.homeDir, env);
+            if (canon) {
+              const v = checkProtectedFileTarget(canon, dirState.effCwd, cfg, env);
+              if (v) return v;
+            }
+          } else if (mentionsProtectedToken(rawSeg, cfg, isPowerShell) || writeTargets.length > 0) {
+            return {
+              rule: 'fail-closed',
+              detail: `unexpanded variable (${cand}) in command (${bin}) referencing a protected guardrail path`,
+              why: 'variable-constructed targets cannot be verified against guardrail boundaries',
+              how: 'run the plain command with literal paths inside a linked worktree on a feature branch',
+            };
+          }
         }
       }
     }
 
     // Fail-closed mention check for unresolved variable or Join-Path with write verb
-    if (mentionsProtectedToken(rawSeg, cfg) && /(?:\$[A-Za-z_]|\bJoin-Path\b)/i.test(rawSeg) &&
+    if (mentionsProtectedToken(rawSeg, cfg, isPowerShell) && /(?:\$[A-Za-z_]|\bJoin-Path\b)/i.test(rawSeg) &&
         /\b(?:Set-Content|Add-Content|Out-File|Remove-Item|Copy-Item|Move-Item|rm|mv|cp|tee|sed)\b|[>]/i.test(rawSeg)) {
       if (hasUnexpandedShellVar(expandedSeg, true)) {
         return {
@@ -1410,7 +2010,24 @@ const SAFE_GIT_BUILTINS = new Set([
   'rev-parse', 'ls-files', 'ls-remote', 'worktree', 'stash', 'tag', 'config', 'remote', 'merge-base',
   'rev-list', 'symbolic-ref', 'init', 'clone', 'describe', 'shortlog', 'blame', 'grep', 'help',
   'version', 'clean', 'restore', 'rm', 'mv', 'merge', 'rebase', 'cherry-pick', 'revert', 'bisect',
+  'apply', 'am', 'update-ref', 'commit-tree',
 ]);
+
+const DEFAULT_BRANCH_CHECKED_SUBS = new Set([
+  'commit', 'push', 'merge', 'rebase', 'cherry-pick', 'revert', 'am',
+  'branch', 'checkout', 'switch', 'update-ref', 'commit-tree', 'fetch', 'pull',
+]);
+
+function normalizeGitRefDst(spec) {
+  const stripped = String(spec || '').replace(/^\+/, '');
+  const colon = stripped.indexOf(':');
+  const dstRaw = colon >= 0 ? stripped.slice(colon + 1) : stripped;
+  const dstNorm = dstRaw
+    .replace(/^refs\/heads\//, '')
+    .replace(/^heads\//, '')
+    .replace(/^refs\/remotes\/[^/]+\//, '');
+  return { dstRaw, dst: dstNorm === '@' ? 'HEAD' : dstNorm };
+}
 
 function resolveGitAlias(repoDir, sub, env) {
   const repo = getRepoInfo(repoDir, env);
@@ -1422,7 +2039,7 @@ function resolveGitAlias(repoDir, sub, env) {
   return r.ok && r.stdout.trim() ? r.stdout.trim() : null;
 }
 
-function checkDefaultBranch(rawCmd, cwd, cfg, env, depth = 0, initialDirState = null, inheritedVars = null) {
+function checkDefaultBranch(rawCmd, cwd, cfg, env, depth = 0, initialDirState = null, inheritedVars = null, isPowerShell = false) {
   if (depth > 4) {
     return {
       rule: 'fail-closed',
@@ -1432,66 +2049,85 @@ function checkDefaultBranch(rawCmd, cwd, cfg, env, depth = 0, initialDirState = 
     };
   }
 
-  const { segs } = splitSegments(rawCmd, IS_WIN);
+  if (typeof rawCmd === 'string' && rawCmd.length > MAX_COMMAND_LENGTH) {
+    return {
+      rule: 'fail-closed',
+      detail: `shell command exceeds maximum inspectable length (${MAX_COMMAND_LENGTH} chars)`,
+      why: 'oversized commands cannot be safely verified against default-branch protection',
+      how: 'split the command into shorter plain commands',
+    };
+  }
+
+  const { segs } = splitSegments(rawCmd, isPowerShell);
+  if (segs.length > MAX_SEGMENTS) {
+    return {
+      rule: 'fail-closed',
+      detail: `shell command exceeds maximum inspectable segment count (${MAX_SEGMENTS})`,
+      why: 'commands with excessive chained segments fail closed',
+      how: 'run smaller individual commands',
+    };
+  }
   const dirState = initialDirState || { effCwd: cwd, unresolvedDir: false, dirStack: [] };
   const vars = inheritedVars || new Map();
 
   for (const rawSeg of segs) {
     // Evaluate command & process substitutions per segment using current effCwd BEFORE PROSE_BINS skip
-    for (const sub of extractCommandSubstitutions(rawSeg)) {
+    for (const sub of extractCommandSubstitutions(rawSeg, isPowerShell)) {
       const subDirState = { effCwd: dirState.effCwd, unresolvedDir: dirState.unresolvedDir, dirStack: [...dirState.dirStack] };
-      const v = checkDefaultBranch(sub, dirState.effCwd, cfg, env, depth + 1, subDirState, new Map(vars));
+      const v = checkDefaultBranch(sub, dirState.effCwd, cfg, env, depth + 1, subDirState, new Map(vars), isPowerShell);
       if (v) return v;
     }
 
     // Track variable assignments (PowerShell & quote-aware POSIX)
     const psAssign = rawSeg.match(/^\$([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.+)$/);
     if (psAssign) {
-      const val = foldShellQuotesAndEscapes(expandVarsOutsideSingleQuotes(psAssign[2].trim(), vars), IS_WIN);
+      const val = foldShellQuotesAndEscapes(expandVarsOutsideSingleQuotes(psAssign[2].trim(), vars, isPowerShell), isPowerShell);
       vars.set(psAssign[1], val);
       continue;
     }
-    const shAssign = parseShellAssignments(rawSeg);
+    const shAssign = parseShellAssignments(rawSeg, isPowerShell);
     if (shAssign) {
       for (const tok of shAssign.tokens) {
         const eq = tok.indexOf('=');
         if (eq > 0) {
           const k = tok.slice(0, eq);
-          const v = foldShellQuotesAndEscapes(expandVarsOutsideSingleQuotes(tok.slice(eq + 1), vars), IS_WIN);
+          const v = foldShellQuotesAndEscapes(expandVarsOutsideSingleQuotes(tok.slice(eq + 1), vars, isPowerShell), isPowerShell);
           vars.set(k, v);
         }
       }
       continue;
     }
 
-    const expandedSeg = expandVarsOutsideSingleQuotes(rawSeg, vars);
-    const { withoutRedirs } = extractRedirections(expandedSeg);
+    const expandedSeg = expandVarsOutsideSingleQuotes(rawSeg, vars, isPowerShell);
+    const { withoutRedirs } = extractRedirections(expandedSeg, isPowerShell);
     if (!withoutRedirs) continue;
 
     // Unwrap balanced subshell (...) or brace group { ...; }
-    const grouped = unwrapOuterGroup(withoutRedirs);
+    const grouped = unwrapOuterGroup(withoutRedirs, isPowerShell);
     if (grouped) {
       if (grouped.kind === 'subshell') {
         const subDirState = { effCwd: dirState.effCwd, unresolvedDir: dirState.unresolvedDir, dirStack: [...dirState.dirStack] };
-        const v = checkDefaultBranch(grouped.inner, dirState.effCwd, cfg, env, depth + 1, subDirState, new Map(vars));
+        const v = checkDefaultBranch(grouped.inner, dirState.effCwd, cfg, env, depth + 1, subDirState, new Map(vars), isPowerShell);
         if (v) return v;
       } else {
-        const v = checkDefaultBranch(grouped.inner, dirState.effCwd, cfg, env, depth + 1, dirState, vars);
+        const v = checkDefaultBranch(grouped.inner, dirState.effCwd, cfg, env, depth + 1, dirState, vars, isPowerShell);
         if (v) return v;
       }
       continue;
     }
 
-    const tokens = tokenizeSimple(withoutRedirs, IS_WIN);
+    const tokens = tokenizeSimple(withoutRedirs, isPowerShell);
     if (!tokens.length) continue;
     const { envAssigns, rest } = stripLeadingWrappers(tokens);
     if (!rest.length) continue;
 
     const nested = extractNestedShellCommands(rest);
     if (nested.failClosed) return nested.failClosed;
-    for (const inner of nested.commands) {
+    for (let ni = 0; ni < nested.commands.length; ni++) {
+      const inner = nested.commands[ni];
+      const innerPs = nested.commandModes ? Boolean(nested.commandModes[ni]) : isPowerShell;
       const subDirState = { effCwd: dirState.effCwd, unresolvedDir: dirState.unresolvedDir, dirStack: [...dirState.dirStack] };
-      const v = checkDefaultBranch(inner, dirState.effCwd, cfg, env, depth + 1, subDirState, new Map(vars));
+      const v = checkDefaultBranch(inner, dirState.effCwd, cfg, env, depth + 1, subDirState, new Map(vars), innerPs);
       if (v) return v;
     }
 
@@ -1512,55 +2148,14 @@ function checkDefaultBranch(rawCmd, cwd, cfg, env, depth = 0, initialDirState = 
 
     if (bin !== 'git') continue;
 
-    let repoDir = dirState.effCwd;
-    let unresolvedRepoDir = dirState.unresolvedDir;
-
-    for (const e of envAssigns) {
-      const m = e.match(/^(?:GIT_DIR|GIT_WORK_TREE)=(.+)$/);
-      if (m) {
-        const nextR = canonicalizeTarget(m[1], repoDir, cfg.homeDir, env);
-        if (nextR) { repoDir = nextR; unresolvedRepoDir = false; }
-        else unresolvedRepoDir = true;
-      }
-    }
-
-    let subIdx = 0;
-    const globalOptsWithArg = new Set(['-c', '--namespace', '--super-prefix', '--config-env']);
-    while (subIdx < args.length) {
-      const a = args[subIdx];
-      if (a === '-C' && subIdx + 1 < args.length) {
-        const nextR = canonicalizeTarget(args[subIdx + 1], repoDir, cfg.homeDir, env);
-        if (nextR) { repoDir = nextR; unresolvedRepoDir = false; }
-        else unresolvedRepoDir = true;
-        subIdx += 2;
-        continue;
-      }
-      if (a.startsWith('-C') && a.length > 2) {
-        const nextR = canonicalizeTarget(a.slice(2), repoDir, cfg.homeDir, env);
-        if (nextR) { repoDir = nextR; unresolvedRepoDir = false; }
-        else unresolvedRepoDir = true;
-        subIdx++;
-        continue;
-      }
-      if ((a === '--work-tree' || a === '--git-dir') && subIdx + 1 < args.length) {
-        const nextR = canonicalizeTarget(args[subIdx + 1], repoDir, cfg.homeDir, env);
-        if (nextR) { repoDir = nextR; unresolvedRepoDir = false; }
-        else unresolvedRepoDir = true;
-        subIdx += 2;
-        continue;
-      }
-      if (a.startsWith('--work-tree=') || a.startsWith('--git-dir=')) {
-        const val = a.slice(a.indexOf('=') + 1);
-        const nextR = canonicalizeTarget(val, repoDir, cfg.homeDir, env);
-        if (nextR) { repoDir = nextR; unresolvedRepoDir = false; }
-        else unresolvedRepoDir = true;
-        subIdx++;
-        continue;
-      }
-      if (globalOptsWithArg.has(a)) { subIdx += 2; continue; }
-      if (a.startsWith('-')) { subIdx++; continue; }
-      break;
-    }
+    const { repoDir, unresolvedRepoDir, subIdx } = resolveGitTargetDirFromArgs(
+      args,
+      envAssigns,
+      dirState.effCwd,
+      dirState.unresolvedDir,
+      cfg,
+      env,
+    );
 
     const rawSub = args[subIdx] || '';
     if (rawSub && hasUnexpandedShellVar(rawSub)) {
@@ -1596,54 +2191,162 @@ function checkDefaultBranch(rawCmd, cwd, cfg, env, depth = 0, initialDirState = 
           };
         }
         const expandedCmd = `git ${aliasVal} ${subArgs.join(' ')}`.trim();
-        const bv = checkBypassFlags(expandedCmd, depth + 1, IS_WIN);
+        const bv = checkBypassFlags(expandedCmd, depth + 1, false);
         if (bv) return bv;
-        const dv = checkDefaultBranch(expandedCmd, repoDir, cfg, env, depth + 1);
+        const dv = checkDefaultBranch(expandedCmd, repoDir, cfg, env, depth + 1, null, null, false);
         if (dv) return dv;
       }
       continue;
     }
 
-    if (sub !== 'commit' && sub !== 'push') continue;
+    if (!DEFAULT_BRANCH_CHECKED_SUBS.has(sub)) continue;
+
+    // Quick pre-filters for subcommands that only need inspection when mutating flags/refspecs are present
+    const isBranchMutating = sub === 'branch' && subArgs.some((a) =>
+      a === '--force' || a === '--move' || a === '--delete' || a === '--copy' ||
+      (a.startsWith('-') && !a.startsWith('--') && /[fMmDdCc]/.test(a.slice(1))),
+    );
+    if (sub === 'branch' && !isBranchMutating) continue;
+
+    const isCheckoutReset =
+      (sub === 'checkout' && subArgs.some((a) => a === '-B' || (a.startsWith('-B') && a.length > 2))) ||
+      (sub === 'switch' && subArgs.some((a) => a === '-C' || a === '--force-create' || a.startsWith('--force-create=') || (a.startsWith('-C') && a.length > 2)));
+    if ((sub === 'checkout' || sub === 'switch') && !isCheckoutReset) continue;
+
+    if (sub === 'fetch' && !subArgs.some((a) => !a.startsWith('-') && a.includes(':'))) continue;
 
     if (unresolvedRepoDir) {
       return {
         rule: 'fail-closed',
         detail: `git ${sub} target directory could not be resolved`,
         why: 'default-branch protection fails closed when cd, pushd, or git -C uses an unresolvable path',
-        how: 'pass a literal existing directory path to git -C or cd before committing or pushing',
+        how: 'pass a literal existing directory path to git -C or cd before modifying branches',
       };
     }
 
     const repo = getRepoInfo(repoDir, env);
     if (!repo) {
-      return {
-        rule: 'fail-closed',
-        detail: `git ${sub} target directory (${repoDir}) is not an inspectable git repository`,
-        why: 'default-branch protection fails closed when repository state cannot be determined',
-        how: 'run git from a valid repository checkout or pass a valid literal path to git -C <path>',
-      };
+      if (sub === 'commit' || sub === 'push') {
+        return {
+          rule: 'fail-closed',
+          detail: `git ${sub} target directory (${repoDir}) is not an inspectable git repository`,
+          why: 'default-branch protection fails closed when repository state cannot be determined',
+          how: 'run git from a valid repository checkout or pass a valid literal path to git -C <path>',
+        };
+      }
+      continue;
     }
 
     const defBranch = detectDefaultBranch(repo.topLevel, env);
     if (!defBranch) {
-      return {
-        rule: 'fail-closed',
-        detail: `could not determine default branch for repository at ${repo.topLevel}`,
-        why: 'default-branch protection never guesses or hardcodes main when the repository default branch is unknown',
-        how: 'set origin/HEAD or init.defaultBranch and commit/push from a named feature branch',
-      };
+      if (sub === 'commit' || sub === 'push') {
+        return {
+          rule: 'fail-closed',
+          detail: `could not determine default branch for repository at ${repo.topLevel}`,
+          why: 'default-branch protection never guesses or hardcodes main when the repository default branch is unknown',
+          how: 'set origin/HEAD or init.defaultBranch and commit/push from a named feature branch',
+        };
+      }
+      continue;
     }
 
-    if (sub === 'commit') {
+    if (sub === 'commit' || sub === 'merge' || sub === 'rebase' || sub === 'cherry-pick' || sub === 'revert' || sub === 'am' || sub === 'commit-tree') {
       if (repo.branch === defBranch) {
         return {
           rule: 'default-branch-commit',
-          detail: `direct git commit on default branch '${defBranch}' is blocked`,
-          why: 'committing directly to the default branch bypasses pull-request review and isolates no rollback boundary',
-          how: `create a feature branch or linked worktree first (git worktree add ../repo-wt-task -b feat/task && git -C ../repo-wt-task commit -m "<message>")`,
+          detail: `direct git ${sub} on default branch '${defBranch}' is blocked`,
+          why: `modifying the default branch directly via git ${sub} bypasses pull-request review and isolates no rollback boundary`,
+          how: `create a feature branch or linked worktree first (git worktree add ../repo-wt-task -b feat/task && git -C ../repo-wt-task ${sub} ...)`,
         };
       }
+      continue;
+    }
+
+    if (sub === 'branch') {
+      const pos = subArgs.filter((a) => !a.startsWith('-'));
+      if (pos.some((a) => {
+        const norm = a.replace(/^refs\/heads\//, '').replace(/^heads\//, '');
+        return norm === defBranch;
+      })) {
+        return {
+          rule: 'default-branch-commit',
+          detail: `git branch modifying default branch '${defBranch}' is blocked`,
+          why: 'force-moving, renaming, or deleting the default branch bypasses pull-request review',
+          how: 'create or modify a feature branch instead (git switch -c feat/<name>)',
+        };
+      }
+      continue;
+    }
+
+    if (sub === 'checkout' || sub === 'switch') {
+      let targetBranch = '';
+      for (let i = 0; i < subArgs.length; i++) {
+        const a = subArgs[i];
+        if ((a === '-B' || a === '-C' || a === '--force-create') && i + 1 < subArgs.length) {
+          targetBranch = subArgs[i + 1];
+          break;
+        }
+        if ((a.startsWith('-B') || a.startsWith('-C')) && a.length > 2) {
+          targetBranch = a.slice(2);
+          break;
+        }
+        if (a.startsWith('--force-create=')) {
+          targetBranch = a.slice('--force-create='.length);
+          break;
+        }
+      }
+      const norm = targetBranch.replace(/^refs\/heads\//, '').replace(/^heads\//, '');
+      if (norm === defBranch) {
+        return {
+          rule: 'default-branch-commit',
+          detail: `git ${sub} force-resetting default branch '${defBranch}' is blocked`,
+          why: 'force-recreating the default branch bypasses pull-request review',
+          how: 'create a new feature branch instead (git switch -c feat/<name>)',
+        };
+      }
+      continue;
+    }
+
+    if (sub === 'update-ref') {
+      const hasStdin = subArgs.includes('--stdin');
+      const hitsDef = hasStdin || subArgs.some((a) => {
+        if (a.startsWith('-')) return false;
+        const { dstRaw, dst } = normalizeGitRefDst(a);
+        return dst === defBranch || dstRaw === `refs/${defBranch}` || (dst === 'HEAD' && repo.branch === defBranch);
+      });
+      if (hitsDef) {
+        return {
+          rule: 'default-branch-commit',
+          detail: `git update-ref targeting default branch '${defBranch}' is blocked`,
+          why: 'updating default-branch refs via plumbing bypasses commit hooks and pull-request review',
+          how: 'commit on a feature branch inside a linked worktree and open a pull request',
+        };
+      }
+      continue;
+    }
+
+    if (sub === 'fetch' || sub === 'pull') {
+      if (sub === 'pull' && repo.branch === defBranch) {
+        return {
+          rule: 'default-branch-commit',
+          detail: `git pull directly onto default branch '${defBranch}' is blocked`,
+          why: 'merging or rebasing directly onto the default branch mutates it outside pull-request review',
+          how: 'fetch updates and merge origin/' + defBranch + ' into a feature branch in a linked worktree',
+        };
+      }
+      for (const a of subArgs) {
+        if (a.startsWith('-') || !a.includes(':')) continue;
+        const { dstRaw, dst } = normalizeGitRefDst(a);
+        if (dst === defBranch || dstRaw === `refs/${defBranch}`) {
+          return {
+            rule: 'default-branch-commit',
+            detail: `git ${sub} refspec '${a}' updating default branch '${defBranch}' is blocked`,
+            why: 'updating the local default branch ref directly bypasses pull-request discipline',
+            how: 'fetch without rewriting the local default branch ref',
+          };
+        }
+      }
+      continue;
     }
 
     if (sub === 'push') {
@@ -1679,44 +2382,12 @@ function checkDefaultBranch(rawCmd, cwd, cfg, env, depth = 0, initialDirState = 
         };
       }
 
-      const refspecs = pos.slice(1);
-      if (refspecs.length === 0) {
-        // Explicit `git push origin --tags` with no branch refspec is allowed
-        if (hasTagsOnly) continue;
-        // Bare `git push` or `git push origin`: check current branch AND upstream branch.<cur>.merge
-        if (repo.branch === defBranch) {
+      const checkPushSpec = (spec, sourceLabel = '') => {
+        const { dstRaw, dst } = normalizeGitRefDst(spec);
+        if (dst === defBranch || dstRaw === `refs/${defBranch}` || dst === '*' || dst.includes('*')) {
           return {
             rule: 'default-branch-push',
-            detail: `git push while checked out on default branch '${defBranch}' is blocked`,
-            why: 'pushing directly to the default branch bypasses pull-request review and required checks',
-            how: 'switch to a feature branch and push that branch (git push -u origin feat/<name>)',
-          };
-        }
-        const up = runGit(repo.topLevel, ['config', '--get', `branch.${repo.branch}.merge`], env);
-        if (up.ok) {
-          const upstreamBranch = up.stdout.trim().replace(/^refs\/heads\//, '');
-          if (upstreamBranch === defBranch) {
-            return {
-              rule: 'default-branch-push',
-              detail: `git push from '${repo.branch}' tracks default branch '${defBranch}'`,
-              why: 'pushing a branch whose upstream merge ref is the default branch publishes directly to the default branch',
-              how: `push explicitly to a feature branch on the remote (git push -u origin ${repo.branch})`,
-            };
-          }
-        }
-        continue;
-      }
-
-      for (const spec of refspecs) {
-        const stripped = spec.replace(/^\+/, '');
-        const colon = stripped.indexOf(':');
-        const dstRaw = colon >= 0 ? stripped.slice(colon + 1) : stripped;
-        const dstNorm = dstRaw.replace(/^refs\/heads\//, '');
-        const dst = dstNorm === '@' ? 'HEAD' : dstNorm;
-        if (dst === defBranch) {
-          return {
-            rule: 'default-branch-push',
-            detail: `git push targeting default branch '${defBranch}' (refspec '${spec}') is blocked`,
+            detail: `git push targeting default branch '${defBranch}' (${sourceLabel || `refspec '${spec}'`}) is blocked`,
             why: 'direct pushes or deletes on the default branch bypass pull-request review and branch protection',
             how: 'push to a feature branch and open a pull request (git push -u origin feat/<name>)',
           };
@@ -1729,6 +2400,63 @@ function checkDefaultBranch(rawCmd, cwd, cfg, env, depth = 0, initialDirState = 
             how: 'checkout a feature branch and push that branch (git push -u origin feat/<name>)',
           };
         }
+        return null;
+      };
+
+      const refspecs = pos.slice(1);
+      if (refspecs.length === 0) {
+        // Explicit `git push origin --tags` with no branch refspec is allowed
+        if (hasTagsOnly) continue;
+        // Bare `git push` or `git push origin`: check current branch, push.default, remote.<r>.push, and branch.<cur>.merge
+        if (repo.branch === defBranch) {
+          return {
+            rule: 'default-branch-push',
+            detail: `git push while checked out on default branch '${defBranch}' is blocked`,
+            why: 'pushing directly to the default branch bypasses pull-request review and required checks',
+            how: 'switch to a feature branch and push that branch (git push -u origin feat/<name>)',
+          };
+        }
+        const configFile = repo.gitCommonDir ? path.join(repo.gitCommonDir, 'config') : '';
+        if (configFile) {
+          const pushDef = readGitConfigKeyFs(configFile, 'push', 'default');
+          if (pushDef && pushDef.toLowerCase() === 'matching') {
+            return {
+              rule: 'default-branch-push',
+              detail: `git push with push.default=matching is blocked because it can push default branch '${defBranch}'`,
+              why: 'push.default=matching publishes every matching local branch including the default branch',
+              how: `push explicitly to a feature branch (git push -u origin ${repo.branch})`,
+            };
+          }
+          const remoteName =
+            pos[0] ||
+            readGitConfigKeyFs(configFile, `branch.${repo.branch}`, 'pushRemote') ||
+            readGitConfigKeyFs(configFile, 'remote', 'pushDefault') ||
+            readGitConfigKeyFs(configFile, `branch.${repo.branch}`, 'remote') ||
+            'origin';
+          const savedPushSpecs = readGitConfigValuesFs(configFile, `remote.${remoteName}`, 'push');
+          for (const spec of savedPushSpecs) {
+            const pv = checkPushSpec(spec, `saved remote.${remoteName}.push '${spec}'`);
+            if (pv) return pv;
+          }
+          const fsMerge = readGitConfigKeyFs(configFile, `branch.${repo.branch}`, 'merge');
+          if (fsMerge) {
+            const upstreamBranch = fsMerge.trim().replace(/^refs\/heads\//, '').replace(/^heads\//, '');
+            if (upstreamBranch === defBranch) {
+              return {
+                rule: 'default-branch-push',
+                detail: `git push from '${repo.branch}' tracks default branch '${defBranch}'`,
+                why: 'pushing a branch whose upstream merge ref is the default branch publishes directly to the default branch',
+                how: `push explicitly to a feature branch on the remote (git push -u origin ${repo.branch})`,
+              };
+            }
+          }
+        }
+        continue;
+      }
+
+      for (const spec of refspecs) {
+        const pv = checkPushSpec(spec);
+        if (pv) return pv;
       }
     }
   }
@@ -1802,82 +2530,94 @@ export function evaluatePreToolUse(payload, opts = {}) {
     };
   }
 
-  let cwdExists = false;
-  try { cwdExists = fs.statSync(cwd).isDirectory(); } catch {}
-  if (!cwdExists) {
-    return {
-      decision: 'deny',
-      exitCode: 2,
-      rule: 'fail-closed',
-      reason: formatDenial(
-        'fail-closed',
-        `cwd does not exist or is not a directory (${cwd})`,
-        'repository and guardrail boundaries cannot be verified for a nonexistent directory',
-        'run the tool from an existing repository or worktree directory',
-      ),
-    };
-  }
-
-  let cfg;
+  const prevCache = activeEvalCache;
+  activeEvalCache = createEvalCache();
   try {
-    cfg = loadConfig(cwd, env);
-  } catch (err) {
-    return {
-      decision: 'deny',
-      exitCode: 2,
-      rule: 'fail-closed',
-      reason: formatDenial(
-        'fail-closed',
-        `configuration error (${err.message})`,
-        'an unreadable or invalid trust-boundary config cannot safely relax protection',
-        `fix ${CONFIG_FILENAME} so it is valid JSON with a string-array protectedPaths field`,
-      ),
-    };
-  }
-
-  let violation = null;
-  if (FILE_TOOLS.has(toolLower)) {
-    const rawTarget = toolLower === 'notebookedit' ? (input.notebook_path ?? input.file_path) : (input.file_path ?? input.path);
-    if (typeof rawTarget !== 'string' || !rawTarget.trim()) {
-      violation = {
+    let cwdExists = false;
+    try { cwdExists = fs.statSync(cwd).isDirectory(); } catch {}
+    if (!cwdExists) {
+      return {
+        decision: 'deny',
+        exitCode: 2,
         rule: 'fail-closed',
-        detail: `missing file path for ${rawTool}`,
-        why: 'file edits without a resolvable path cannot be checked against guardrail boundaries',
-        how: 'provide a literal file_path inside your target worktree',
+        reason: formatDenial(
+          'fail-closed',
+          `cwd does not exist or is not a directory (${cwd})`,
+          'repository and guardrail boundaries cannot be verified for a nonexistent directory',
+          'run the tool from an existing repository or worktree directory',
+        ),
       };
+    }
+    try {
+      const realCwd = cachedRealpathNative(cwd);
+      seedRealAncestors(realCwd, true);
+      activeEvalCache.existingDir.add(cwd);
+    } catch {}
+
+    let cfg;
+    try {
+      cfg = loadConfig(cwd, env);
+    } catch (err) {
+      return {
+        decision: 'deny',
+        exitCode: 2,
+        rule: 'fail-closed',
+        reason: formatDenial(
+          'fail-closed',
+          `configuration error (${err.message})`,
+          'an unreadable or invalid trust-boundary config cannot safely relax protection',
+          `fix ${CONFIG_FILENAME} so it is valid JSON with a string-array protectedPaths field`,
+        ),
+      };
+    }
+
+    let violation = null;
+    if (FILE_TOOLS.has(toolLower)) {
+      const rawTarget = toolLower === 'notebookedit' ? (input.notebook_path ?? input.file_path) : (input.file_path ?? input.path);
+      if (typeof rawTarget !== 'string' || !rawTarget.trim()) {
+        violation = {
+          rule: 'fail-closed',
+          detail: `missing file path for ${rawTool}`,
+          why: 'file edits without a resolvable path cannot be checked against guardrail boundaries',
+          how: 'provide a literal file_path inside your target worktree',
+        };
+      } else {
+        const canon = canonicalizeTarget(rawTarget, cwd, cfg.homeDir, env);
+        violation = checkProtectedFileTarget(canon, cwd, cfg, env);
+      }
     } else {
-      const canon = canonicalizeTarget(rawTarget, cwd, cfg.homeDir, env);
-      violation = checkProtectedFileTarget(canon, cwd, cfg, env);
-    }
-  } else {
-    if (typeof input.command !== 'string') {
-      violation = {
-        rule: 'fail-closed',
-        detail: `missing string command for ${rawTool}`,
-        why: 'shell tool calls without a string command cannot be verified',
-        how: 'send tool_input.command as a single literal command string',
-      };
-    } else if (input.command.trim()) {
-      violation =
-        checkBypassFlags(input.command, 0, IS_WIN) ||
-        checkShellWrites(input.command, cwd, cfg, env) ||
-        checkDefaultBranch(input.command, cwd, cfg, env);
-    }
-  }
-
-  if (violation) {
-    const reason = formatDenial(violation.rule, violation.detail, violation.why, violation.how);
-    if (opts.log !== false) {
-      try {
-        appendDenialLog(cfg.denialLog, { rule: violation.rule, tool: rawTool, reason });
-      } catch {
-        // Denial itself still stands; log write errors never weaken a denial
+      if (typeof input.command !== 'string') {
+        violation = {
+          rule: 'fail-closed',
+          detail: `missing string command for ${rawTool}`,
+          why: 'shell tool calls without a string command cannot be verified',
+          how: 'send tool_input.command as a single literal command string',
+        };
+      } else if (input.command.trim()) {
+        const isPowerShell = toolLower === 'powershell';
+        violation =
+          checkBypassFlags(input.command, 0, isPowerShell) ||
+          checkShellWrites(input.command, cwd, cfg, env, 0, null, null, isPowerShell) ||
+          checkDefaultBranch(input.command, cwd, cfg, env, 0, null, null, isPowerShell);
       }
     }
-    return { decision: 'deny', exitCode: 2, rule: violation.rule, reason, logPath: cfg.denialLog };
-  }
 
-  return { decision: 'allow', exitCode: 0, rule: null, reason: null, logPath: cfg.denialLog };
+    if (violation) {
+      const reason = formatDenial(violation.rule, violation.detail, violation.why, violation.how);
+      if (opts.log !== false) {
+        try {
+          appendDenialLog(cfg.denialLog, { rule: violation.rule, tool: rawTool, reason });
+        } catch {
+          // Denial itself still stands; log write errors never weaken a denial
+        }
+      }
+      return { decision: 'deny', exitCode: 2, rule: violation.rule, reason, logPath: cfg.denialLog };
+    }
+
+    return { decision: 'allow', exitCode: 0, rule: null, reason: null, logPath: cfg.denialLog };
+  } finally {
+    activeEvalCache = prevCache;
+  }
 }
 
 // ---- CLI entrypoint (PreToolUse stdin hook + `verify` subcommand) ----
@@ -1908,6 +2648,7 @@ function emitPreToolUseDeny(reason) {
       permissionDecisionReason: reason,
     },
   }) + '\n');
+  process.stderr.write(`${reason}\n`);
 }
 
 async function runCli() {

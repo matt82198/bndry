@@ -94,10 +94,29 @@ test("tool.check denies bypass flags and conflicting payloads, and allows clean 
     "HUSKY=0 bash -c \"git commit -m msg\"",
     "GIT_CONFIG_KEY_0=remote.origin.push git push",
     "git push --force-w=main",
+    "git -c include.path=/tmp/evil.cfg commit -m x",
+    "git config include.path ../evil.cfg",
+    "git config remote.origin.push HEAD:refs/heads/main",
+    "claude plugin disable trust-boundary@bndry",
+    "rm -rf .claude/hooks",
   ]) {
     const res = await checkFn!({}, { tool: "Bash", input: { command: cmd } }, allowNext);
     expect(res.decision).toBe("deny");
   }
+
+  const writeGuardrail = await checkFn!(
+    {},
+    { tool: "Write", input: { file_path: ".claude/settings.json" } },
+    allowNext,
+  );
+  expect(writeGuardrail.decision).toBe("deny");
+
+  const writeNormal = await checkFn!(
+    {},
+    { tool: "Write", input: { file_path: "src/app.js" } },
+    allowNext,
+  );
+  expect(writeNormal.decision).toBe("allow");
 
   const conflicting = await checkFn!(
     {},

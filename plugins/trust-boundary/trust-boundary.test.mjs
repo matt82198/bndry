@@ -3,12 +3,15 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { performance } from 'node:perf_hooks';
 import { after, describe, test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import {
   canonicalizeTarget,
   detectDefaultBranch,
+  evaluatePreToolUse,
+  getRepoInfo,
   isDirectMain,
   verifyDenialLog,
 } from './cli/trust-boundary.mjs';
@@ -23,7 +26,7 @@ fs.writeFileSync(emptyGitConfig, '');
 
 function git(cwd, args) {
   const env = { ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: emptyGitConfig };
-  for (const k of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_PREFIX']) delete env[k];
+  for (const k of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_PREFIX', 'GIT_INDEX_FILE', 'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES']) delete env[k];
   const r = spawnSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', '-c', 'commit.gpgsign=false', '-c', 'protocol.file.allow=always', ...args], {
     cwd,
     env,
@@ -78,7 +81,7 @@ after(() => {
 function runHook(payload, extraEnv = {}) {
   const input = typeof payload === 'string' ? payload : JSON.stringify(payload);
   const env = { ...process.env };
-  for (const k of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_PREFIX']) delete env[k];
+  for (const k of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_PREFIX', 'GIT_INDEX_FILE', 'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES']) delete env[k];
   Object.assign(env, {
     HOME: fakeHome,
     USERPROFILE: fakeHome,
@@ -984,6 +987,395 @@ describe('Round 3: unified fail-closed shell rule and all 23 round-2 findings', 
         runHook({ tool_name: 'Bash', tool_input: { command }, cwd: repoMain.wt }),
         `plain allow: ${command}`,
       );
+    }
+  });
+});
+
+describe('Round 4: blind Opus P0/P1/P2/P3 and ACR findings', () => {
+  const evalEnv = {
+    ...process.env,
+    HOME: fakeHome,
+    USERPROFILE: fakeHome,
+    BNDRY_TRUST_BOUNDARY_HOME: fakeHome,
+    BNDRY_TRUST_BOUNDARY_LOG: sharedLog,
+  };
+  for (const k of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_PREFIX', 'GIT_INDEX_FILE', 'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES']) {
+    delete evalEnv[k];
+  }
+
+  test('P0-1: blocks deleting or renaming parent directories containing guardrails (.claude, ~/.claude, .git, .bndry)', () => {
+    for (const [tool_name, command, cwd] of [
+      ['Bash', 'rm -rf .claude', repoMain.primary],
+      ['Bash', 'mv .claude .claude-old', repoMain.primary],
+      ['Bash', 'mv .git .git-old', repoMain.primary],
+      ['Bash', 'rm -rf .bndry', repoMain.primary],
+      ['Bash', 'rm -rf ~/.claude', repoMain.wt],
+      ['Bash', 'rm -rf .bndry', repoMain.wt],
+      ['PowerShell', 'Remove-Item -Recurse -Force ~/.claude', repoMain.wt],
+    ]) {
+      assertDeny(
+        runHook({ tool_name, tool_input: { command }, cwd }),
+        'guardrail-file-write',
+        `P0-1 ${tool_name}: ${command}`,
+      );
+    }
+  });
+
+  test('P0-2: PowerShell backslash paths are preserved and blocked, while plain normal backslash writes pass', () => {
+    for (const [command, cwd] of [
+      ["Set-Content -Path .claude\\settings.json -Value '{}'", repoMain.primary],
+      ['Copy-Item evil.json .claude\\settings.json', repoMain.primary],
+      ["Set-Content .claude\\hooks\\pre.txt 'x'", repoMain.primary],
+      ['Remove-Item -Recurse .claude\\hooks', repoMain.primary],
+      ["Set-Content $env:USERPROFILE\\.claude\\settings.json '{}'", repoMain.wt],
+      ["Set-Content ~\\.claude\\settings.json '{}'", repoMain.wt],
+    ]) {
+      assertDeny(
+        runHook({ tool_name: 'PowerShell', tool_input: { command }, cwd }),
+        'guardrail-file-write',
+        `P0-2 PowerShell: ${command}`,
+      );
+    }
+    assertAllow(
+      runHook({
+        tool_name: 'PowerShell',
+        tool_input: { command: "Set-Content src\\app.js 'export const v = 2;'" },
+        cwd: repoMain.primary,
+      }),
+      'P0-2 allow normal PowerShell backslash write',
+    );
+  });
+
+  test('P0-3: forged HEAD + commondir or .git inside primary .claude cannot spoof a linked worktree', () => {
+    const forgedHead = path.join(repoMain.primary, '.claude', 'HEAD');
+    const forgedCommon = path.join(repoMain.primary, '.claude', 'commondir');
+    fs.writeFileSync(forgedHead, 'ref: refs/heads/feat\n');
+    fs.writeFileSync(forgedCommon, '../.git\n');
+    try {
+      assertDeny(
+        runHook({
+          tool_name: 'Write',
+          tool_input: { file_path: path.join(repoMain.primary, '.claude', 'settings.json') },
+          cwd: repoMain.primary,
+        }),
+        'guardrail-file-write',
+        'P0-3 Write settings.json with forged HEAD+commondir',
+      );
+      assertDeny(
+        runHook({
+          tool_name: 'Bash',
+          tool_input: { command: 'echo {} > .claude/settings.json' },
+          cwd: repoMain.primary,
+        }),
+        'guardrail-file-write',
+        'P0-3 Bash redirect with forged HEAD+commondir',
+      );
+    } finally {
+      fs.rmSync(forgedHead, { force: true });
+      fs.rmSync(forgedCommon, { force: true });
+    }
+    assertDeny(
+      runHook({
+        tool_name: 'Write',
+        tool_input: { file_path: path.join(repoMain.primary, '.claude', '.git') },
+        cwd: repoMain.primary,
+      }),
+      'guardrail-file-write',
+      'P0-3 Write forged .claude/.git file',
+    );
+  });
+
+  test('P1-4: blocks include.path, includeIf.*.path, and direct writes to .git/config', () => {
+    for (const command of [
+      'git -c include.path=/tmp/evil.cfg commit -m x',
+      'git -c includeIf.gitdir:/tmp/.path=/tmp/evil.cfg commit -m x',
+      'git config include.path ../evil.cfg',
+    ]) {
+      assertDeny(
+        runHook({ tool_name: 'Bash', tool_input: { command }, cwd: repoMain.wt }),
+        'bypass-git-config-override',
+        `P1-4: ${command}`,
+      );
+    }
+    assertDeny(
+      runHook({
+        tool_name: 'Write',
+        tool_input: { file_path: path.join(repoMain.primary, '.git', 'config') },
+        cwd: repoMain.wt,
+      }),
+      'guardrail-file-write',
+      'P1-4 Write .git/config',
+    );
+    assertDeny(
+      runHook({
+        tool_name: 'Bash',
+        tool_input: { command: "printf '[core]\\n\\thooksPath = /dev/null\\n' >> .git/config" },
+        cwd: repoMain.primary,
+      }),
+      'guardrail-file-write',
+      'P1-4 append to .git/config',
+    );
+  });
+
+  test('P1-5: blocks HEAD:heads/main, saved push config mutations, git branch -f main, and bare push when remote.origin.push targets main', () => {
+    assertDeny(
+      runHook({ tool_name: 'Bash', tool_input: { command: 'git push origin HEAD:heads/main' }, cwd: repoMain.wt }),
+      'default-branch-push',
+      'P1-5 HEAD:heads/main',
+    );
+    assertDeny(
+      runHook({ tool_name: 'Bash', tool_input: { command: 'git push origin HEAD:heads/trunk' }, cwd: repoTrunk.wt }),
+      'default-branch-push',
+      'P1-5 HEAD:heads/trunk',
+    );
+    assertDeny(
+      runHook({ tool_name: 'Bash', tool_input: { command: 'git config remote.origin.push HEAD:refs/heads/main' }, cwd: repoMain.wt }),
+      'bypass-git-config-override',
+      'P1-5 git config remote.origin.push',
+    );
+    assertDeny(
+      runHook({ tool_name: 'Bash', tool_input: { command: 'git config push.default matching' }, cwd: repoMain.wt }),
+      'bypass-git-config-override',
+      'P1-5 git config push.default matching',
+    );
+    assertDeny(
+      runHook({ tool_name: 'Bash', tool_input: { command: 'git branch -f main HEAD' }, cwd: repoMain.wt }),
+      'default-branch-commit',
+      'P1-5 git branch -f main HEAD',
+    );
+    git(repoMain.primary, ['config', 'remote.origin.push', 'HEAD:refs/heads/main']);
+    try {
+      assertDeny(
+        runHook({ tool_name: 'Bash', tool_input: { command: 'git push origin' }, cwd: repoMain.wt }),
+        'default-branch-push',
+        'P1-5 bare git push origin with saved remote.origin.push',
+      );
+    } finally {
+      git(repoMain.primary, ['config', '--unset', 'remote.origin.push']);
+    }
+  });
+
+  test('P1-6: protects ~/.claude/plugins install path and blocks claude plugin disable/uninstall', () => {
+    const installedPluginFile = path.join(
+      fakeHome, '.claude', 'plugins', 'cache', 'bndry', 'trust-boundary', '0.1.0', 'cli', 'trust-boundary.mjs',
+    );
+    assertDeny(
+      runHook({ tool_name: 'Write', tool_input: { file_path: installedPluginFile }, cwd: repoMain.wt }),
+      'guardrail-file-write',
+      'P1-6 Write to installed plugin file in ~/.claude/plugins',
+    );
+    for (const command of [
+      'claude plugin disable trust-boundary@bndry',
+      'claude plugin uninstall trust-boundary@bndry',
+    ]) {
+      assertDeny(
+        runHook({ tool_name: 'Bash', tool_input: { command }, cwd: repoMain.wt }),
+        'guardrail-file-write',
+        `P1-6: ${command}`,
+      );
+    }
+    assertAllow(
+      runHook({ tool_name: 'Bash', tool_input: { command: 'claude plugin list' }, cwd: repoMain.wt }),
+      'P1-6 allow claude plugin list',
+    );
+  });
+
+  test('P1-7 & P2-12: 3,000 redirects fail closed fast (<100 ms) and warm plain evaluations stay under 5 ms', () => {
+    const t0 = performance.now();
+    const bigRes = evaluatePreToolUse(
+      { tool_name: 'Bash', tool_input: { command: 'echo x' + ' > a'.repeat(3000) }, cwd: repoMain.wt },
+      { log: false, env: evalEnv },
+    );
+    const bigMs = performance.now() - t0;
+    assert.equal(bigRes.decision, 'deny');
+    assert.equal(bigRes.rule, 'fail-closed');
+    assert.ok(bigMs < 100, `expected 3000-redirect fail-closed < 100 ms, got ${bigMs.toFixed(2)} ms`);
+
+    const writePayload = { tool_name: 'Write', tool_input: { file_path: path.join(repoMain.primary, 'src', 'app.js') }, cwd: repoMain.primary };
+    const bashPayload = { tool_name: 'Bash', tool_input: { command: 'git status' }, cwd: repoMain.wt };
+    evaluatePreToolUse(writePayload, { log: false, env: evalEnv });
+    evaluatePreToolUse(bashPayload, { log: false, env: evalEnv });
+
+    const measureMedian = (payload) => {
+      const samples = [];
+      for (let i = 0; i < 9; i++) {
+        const s0 = performance.now();
+        const r = evaluatePreToolUse(payload, { log: false, env: evalEnv });
+        samples.push(performance.now() - s0);
+        assert.equal(r.decision, 'allow');
+      }
+      samples.sort((a, b) => a - b);
+      return samples[4];
+    };
+    const writeMed = measureMedian(writePayload);
+    const bashMed = measureMedian(bashPayload);
+    assert.ok(writeMed < 5, `expected warm Write median < 5 ms, got ${writeMed.toFixed(2)} ms`);
+    assert.ok(bashMed < 5, `expected warm Bash median < 5 ms, got ${bashMed.toFixed(2)} ms`);
+  });
+
+  test('P2-8, P2-9, ACR :556/:563: CLI exit 2 writes denial reason to stderr, protects .lock, and recovers wedged .lock folder without blocking', () => {
+    const cliDeny = runHook({ tool_name: 'Bash', tool_input: { command: 'git commit --no-verify -m x' }, cwd: repoMain.wt });
+    assertDeny(cliDeny, 'bypass-no-verify', 'P2-8 CLI exit 2');
+    assert.ok(
+      cliDeny.stderr.includes('[trust-boundary:bypass-no-verify]'),
+      `P2-8 expected denial reason on stderr, got: ${JSON.stringify(cliDeny.stderr)}`,
+    );
+
+    assertDeny(
+      runHook({ tool_name: 'Bash', tool_input: { command: 'mkdir -p .bndry/trust-boundary-denials.jsonl.lock' }, cwd: repoMain.primary }),
+      'guardrail-file-write',
+      'P2-9 mkdir .lock blocked',
+    );
+
+    const wedgedLog = path.join(tmpRoot, 'wedged-lock-test.jsonl');
+    fs.mkdirSync(`${wedgedLog}.lock`, { recursive: true });
+    const t0 = performance.now();
+    const res = evaluatePreToolUse(
+      { tool_name: 'Bash', tool_input: { command: 'git push --force origin feat/work' }, cwd: repoMain.wt },
+      { env: { ...evalEnv, BNDRY_TRUST_BOUNDARY_LOG: wedgedLog } },
+    );
+    const elapsed = performance.now() - t0;
+    assert.equal(res.decision, 'deny');
+    assert.ok(elapsed < 100, `P2-9 expected wedged .lock deny < 100 ms, got ${elapsed.toFixed(2)} ms`);
+    assert.ok(fs.existsSync(wedgedLog), 'P2-9 wedged .lock directory should be recovered and log written');
+  });
+
+  test('P2-10 & ACR :469: brace expansions and >| clobber redirections targeting guardrails are blocked', () => {
+    for (const command of [
+      "echo '{}' | tee .claude/settings.{json,bak}",
+      "sed -i 's/a/b/' .claude/settings.{json,json}",
+      'rm -rf .claude/{hooks,x}',
+      "echo '{}' >| .claude/settings.json",
+    ]) {
+      assertDeny(
+        runHook({ tool_name: 'Bash', tool_input: { command }, cwd: repoMain.primary }),
+        'guardrail-file-write',
+        `P2-10/ACR469: ${command}`,
+      );
+    }
+  });
+
+  test('P2-11 & ACR register.js:9: register.js has zero external imports and guards Edit/Write, shell writes, PowerShell backslashes, and $.fs default branch', async () => {
+    const regSrc = fs.readFileSync(path.join(HERE, 'hooks', 'register.js'), 'utf8');
+    assert.equal(/^\s*import\b/m.test(regSrc), false, 'ACR R-DEPENDENCIES: register.js must have no static import statements');
+
+    const handlers = [];
+    register((name, ...rest) => handlers.push({ name, fn: rest.at(-1) }));
+    const checkFn = handlers.find((h) => h.name === 'tool.check')?.fn;
+    assert.equal(typeof checkFn, 'function');
+    const allowNext = async () => ({ decision: 'allow' });
+
+    const makeFsDollar = (cwdDir) => ({
+      session: { cwd: async () => cwdDir },
+      env: { get: async (k) => (k === 'HOME' || k === 'USERPROFILE' || k === 'BNDRY_TRUST_BOUNDARY_HOME' ? fakeHome : undefined) },
+      fs: {
+        stat: async (p) => {
+          try {
+            const st = fs.statSync(p);
+            return { ok: true, value: { isFile: st.isFile(), isDirectory: st.isDirectory() } };
+          } catch (err) {
+            return { ok: false, error: err.code || String(err) };
+          }
+        },
+        read: async (p) => {
+          try {
+            return { ok: true, value: fs.readFileSync(p, 'utf8') };
+          } catch (err) {
+            return { ok: false, error: err.code || String(err) };
+          }
+        },
+      },
+    });
+
+    const dWritePrimary = await checkFn(
+      makeFsDollar(repoMain.primary),
+      { tool: 'Write', cwd: repoMain.primary, input: { file_path: path.join(repoMain.primary, '.claude', 'settings.json') } },
+      allowNext,
+    );
+    assert.equal(dWritePrimary.decision, 'deny', 'register.js denies Write .claude/settings.json in primary');
+
+    const aWriteNormal = await checkFn(
+      makeFsDollar(repoMain.primary),
+      { tool: 'Write', cwd: repoMain.primary, input: { file_path: path.join(repoMain.primary, 'src', 'app.js') } },
+      allowNext,
+    );
+    assert.equal(aWriteNormal.decision, 'allow', 'register.js allows Write src/app.js in primary');
+
+    const aWriteWt = await checkFn(
+      makeFsDollar(repoMain.wt),
+      { tool: 'Write', cwd: repoMain.wt, input: { file_path: path.join(repoMain.wt, '.claude', 'settings.json') } },
+      allowNext,
+    );
+    assert.equal(aWriteWt.decision, 'allow', 'register.js allows Write .claude/settings.json in linked worktree on feature branch');
+
+    const dShellRm = await checkFn(
+      makeFsDollar(repoMain.primary),
+      { tool: 'Bash', cwd: repoMain.primary, input: { command: 'rm -rf .claude/hooks' } },
+      allowNext,
+    );
+    assert.equal(dShellRm.decision, 'deny', 'register.js denies Bash rm -rf .claude/hooks');
+
+    const dPsBackslash = await checkFn(
+      makeFsDollar(repoMain.primary),
+      { tool: 'PowerShell', cwd: repoMain.primary, input: { command: "Set-Content .claude\\settings.json '{}'" } },
+      allowNext,
+    );
+    assert.equal(dPsBackslash.decision, 'deny', 'register.js denies PowerShell backslash write');
+
+    const dMainCommit = await checkFn(
+      makeFsDollar(repoMain.primary),
+      { tool: 'Bash', cwd: repoMain.primary, input: { command: 'git commit -m x' } },
+      allowNext,
+    );
+    assert.equal(dMainCommit.decision, 'deny', 'register.js denies git commit on default branch via $.fs');
+  });
+
+  test('P2-13, P3-14 & ACR :230: blocks git apply / tar xf in primary, blocks git merge on default branch, and resolves symlink/.. in getRepoInfo', () => {
+    assertDeny(
+      runHook({ tool_name: 'Bash', tool_input: { command: 'git apply evil.diff' }, cwd: repoMain.primary }),
+      'guardrail-file-write',
+      'P2-13 git apply in primary',
+    );
+    assertDeny(
+      runHook({ tool_name: 'Bash', tool_input: { command: 'tar xf evil.tar' }, cwd: repoMain.primary }),
+      'guardrail-file-write',
+      'P2-13 tar xf in primary',
+    );
+    assertAllow(
+      runHook({ tool_name: 'Bash', tool_input: { command: 'git apply clean.diff' }, cwd: repoMain.wt }),
+      'P2-13 git apply allowed in linked worktree',
+    );
+    assertDeny(
+      runHook({ tool_name: 'Bash', tool_input: { command: 'git merge feat/work' }, cwd: repoMain.primary }),
+      'default-branch-commit',
+      'P3-14 git merge on default branch',
+    );
+    assertAllow(
+      runHook({ tool_name: 'Bash', tool_input: { command: 'git merge main' }, cwd: repoMain.wt }),
+      'P3-14 git merge allowed on feature branch',
+    );
+
+    // ACR :230: getRepoInfo resolves symlinks before collapsing ..
+    const outside = path.join(tmpRoot, 'outside-repoinfo');
+    fs.mkdirSync(outside, { recursive: true });
+    const linkSub = path.join(outside, 'link-src');
+    const linkType = process.platform === 'win32' ? 'junction' : 'dir';
+    let created = false;
+    try {
+      fs.symlinkSync(path.join(repoMain.primary, 'src'), linkSub, linkType);
+      created = true;
+    } catch {}
+    if (created) {
+      try {
+        const info = getRepoInfo(`${linkSub}${path.sep}..`, evalEnv);
+        assert.ok(info, 'ACR :230 getRepoInfo must find repo through symlink/..');
+        assert.equal(
+          fs.realpathSync.native(info.topLevel).toLowerCase(),
+          fs.realpathSync.native(repoMain.primary).toLowerCase(),
+        );
+      } finally {
+        fs.rmSync(linkSub, { recursive: true, force: true });
+      }
     }
   });
 });
