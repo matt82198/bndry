@@ -33,6 +33,11 @@
       "name": "secret-scanner",
       "source": "./plugins/secret-scanner",
       "description": "Fail-closed secret and credential scanner for Claude Code and git hooks: scans staged and committed git objects with masked-only output and blocks hook bypasses."
+    },
+    {
+      "name": "trust-boundary",
+      "source": "./plugins/trust-boundary",
+      "description": "Fail-closed PreToolUse trust boundary for Claude Code: worktree-only guardrail edits, git/gh bypass-flag blocking, dynamic default-branch protection, and a hash-chained denial log."
     }
   ],
   "metadata": {
