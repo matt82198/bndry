@@ -38,6 +38,11 @@
       "name": "output-cap",
       "source": "./plugins/output-cap",
       "description": "Lossless PostToolUse shell output capping with SHA-256 verified disk archives, PreToolUse Read size guard, and deterministic session A/B bucketing."
+    },
+    {
+      "name": "model-ladder",
+      "source": "./plugins/model-ladder",
+      "description": "Explicit subagent model enforcement for Claude Code: haiku default, TTL-bounded cost lever, failure-earned haiku-to-sonnet-to-opus task ladder, and opt-in headless CLI worker routing."
     }
   ],
   "metadata": {
