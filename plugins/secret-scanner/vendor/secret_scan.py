@@ -250,8 +250,8 @@ def is_binary_file(filepath):
     try:
         with open(filepath, "rb") as f:
             return b"\x00" in f.read(8192)
-    except Exception:
-        return True
+    except OSError as e:
+        raise ScanError(f"Cannot scan file {filepath}: {e}") from e
 
 
 def should_skip_file(filepath):

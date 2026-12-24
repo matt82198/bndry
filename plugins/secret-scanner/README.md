@@ -9,9 +9,9 @@ Fail-closed secret and credential scanner for Claude Code and git hooks. Zero ru
 - **Commit SHA:** `ab5526afb23f94c89d92d0ef740eb76d75c68954` (`origin/main`)
 - **Source path:** `tools/secret_scan.py`
 - **Upstream SHA-256:** `541f65bf4162a5b3f7774ae39e8978ebe6afe51eb540504ebafce88c483589ea`
-- **Patched SHA-256:** `128ea21b3ca043c27f48f12503e47629a13a4137f358367e47b84e5bd471da19`
+- **Patched SHA-256:** `408ee521dc1083ab9d949898ae09caafb98585f3c2a5992bfd9c4ec68d94c4de`
 
-The local patches read history by blob ID, count allowed findings, preserve filesystem names and limit placeholder checks to credential values. The Python runner (`bin/scan-runner.py`) clears the upstream redaction exemption, applies consumer configuration and enforces file counts.
+The local patches read history by blob ID, count allowed findings, preserve filesystem names, limit placeholder checks to credential values and raise `ScanError` when the binary check cannot read a file. The Python runner (`bin/scan-runner.py`) clears the upstream redaction exemption, applies consumer configuration and enforces file counts.
 
 ## Prerequisites
 

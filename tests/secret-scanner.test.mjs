@@ -13,7 +13,7 @@ const PLUGIN_DIR = join(ROOT, "plugins", "secret-scanner");
 const LAUNCHER = join(PLUGIN_DIR, "bin", "bndry-secret-scanner.mjs");
 const VENDOR_PY = join(PLUGIN_DIR, "vendor", "secret_scan.py");
 const README_MD = join(PLUGIN_DIR, "README.md");
-const EXPECTED_VENDOR_SHA256 = "128ea21b3ca043c27f48f12503e47629a13a4137f358367e47b84e5bd471da19";
+const EXPECTED_VENDOR_SHA256 = "408ee521dc1083ab9d949898ae09caafb98585f3c2a5992bfd9c4ec68d94c4de";
 const EXPECTED_AESOP_COMMIT = "ab5526afb23f94c89d92d0ef740eb76d75c68954";
 const ZERO_SHA = "0000000000000000000000000000000000000000";
 
@@ -221,6 +221,11 @@ for (const [item, tool, commands] of [
   [6, "Bash", ["eval 'git commit --no-verify -m x'", 'cmd /c "git commit --no-verify"', "wrapper git push"]],
   [6, "PowerShell", ['Invoke-Expression "git commit -n -m x"', 'iex "git push --no-verify"',
     "pwsh -EncodedCommand " + Buffer.from("git push --no-verify", "utf16le").toString("base64")]],
+  ["39.2", "Bash", ["g=git; $g commit -m x", "$(which git) commit -m x", 'LANG=C "$g" push origin main']],
+  ["39.2", "PowerShell", ["& (Get-Command git) commit -m x", "& $g push origin main"]],
+  ["39.3", "Bash", ["k=core.hooksPath; git config $k /dev/null", "wrapper git config user.name Test",
+    "$g config core.hooksPath /dev/null"]],
+  ["39.3", "PowerShell", ["git config $key value"]],
 ]) {
   test(`round 2 item ${item}: ${tool} requires a plain invocation`, async () => {
     const handlers = {};
@@ -236,7 +241,7 @@ for (const [item, tool, commands] of [
 
 test("round 2 item 4: preserve literal message text and unrelated shell commands", () => {
   for (const cmd of ["git commit -m 'fix (a) $f and `x`'", 'git commit -m "document git push (origin)"',
-    "git commit -m \\$f", "echo $(date)", "git status", "ls .git"]) {
+    "git commit -m \\$f", "echo $(date)", "echo $g commit", "git status", "ls .git"]) {
     assert.equal(detectGitHookBypass(cmd), null, cmd);
   }
 });
@@ -281,12 +286,15 @@ test("round 3 item 1: redirections keep bypass flags in the same command", () =>
   for (const command of [
     "git commit 2>&1 --no-verify", "git commit >&2 -n", "git push &>file --no-verify",
     "git push 2>&1 --no-verify", "git commit 2>&1 -n", 'git commit &>> "two words" -n',
+    "git commit --no-verify>/dev/null", "git push --no-verify>>log", "git commit --no-verify<input",
   ]) {
     assert.match(detectGitHookBypass(command) ?? "", /--no-verify/, command);
     assert.match(JSON.parse(preflight(command)).hookSpecificOutput.permissionDecisionReason, /--no-verify/);
   }
   assert.equal(detectGitHookBypass("git commit -m ok & echo --no-verify"), null);
   assert.equal(detectGitHookBypass("git push 2>&1 && echo --no-verify"), null);
+  assert.equal(detectGitHookBypass('git commit -m "safe>text" >--no-verify'), null);
+  assert.equal(detectGitHookBypass("git push --no-verify\\>log"), null);
 });
 
 test("round 3 item 2: PowerShell encoded command prefixes require a plain invocation", () => {
