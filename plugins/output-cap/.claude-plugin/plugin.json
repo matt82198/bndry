@@ -1,0 +1,12 @@
+{
+  "name": "output-cap",
+  "version": "0.1.0",
+  "license": "MIT",
+  "description": "Lossless PostToolUse shell output capping with SHA-256 verified disk archives, PreToolUse Read size guard, and deterministic session A/B bucketing.",
+  "network": {
+    "hosts": []
+  },
+  "author": {
+    "name": "Matt Culliton"
+  }
+}
