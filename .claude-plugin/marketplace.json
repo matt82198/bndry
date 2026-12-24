@@ -38,6 +38,12 @@
       "name": "output-cap",
       "source": "./plugins/output-cap",
       "description": "Lossless PostToolUse shell output capping with SHA-256 verified disk archives, PreToolUse Read size guard, and deterministic session A/B bucketing."
+    },
+    {
+      "name": "lane-contract",
+      "version": "0.1.0",
+      "source": "./plugins/lane-contract",
+      "description": "Refusal-first Agent and Task dispatch guard for Claude Code: pointer-brief byte caps, progress handoff paths, minimal contract citations, build PURPOSE pins, and read-only write protection."
     }
   ],
   "metadata": {
