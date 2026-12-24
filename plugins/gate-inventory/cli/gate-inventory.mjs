@@ -980,7 +980,8 @@ function readJsonStrict(absPath, label) {
     throw new ConfigError(`Failed to read ${label}: ${err.message}`);
   }
   try {
-    return JSON.parse(raw);
+    // Windows editors and shells often save JSON with a UTF-8 BOM, which JSON.parse rejects.
+    return JSON.parse(raw.replace(/^\uFEFF/, ""));
   } catch (err) {
     throw new ConfigError(`Invalid JSON in ${label}: ${err.message}`);
   }
@@ -1530,10 +1531,14 @@ export function checkGateInventory({ root = process.cwd(), configPath, allowlist
   }
 
   const deadDocumentedGates = [];
+  const missingDocumentedGates = []; // subset of deadDocumentedGates whose path does not exist
   for (const docGate of config.documentedGates) {
     const wired = liveSet.has(docGate) || validAllowlist.has(docGate);
     if (!wired) {
       deadDocumentedGates.push(docGate);
+      if (!fs.statSync(path.join(absRoot, docGate), { throwIfNoEntry: false })) {
+        missingDocumentedGates.push(docGate);
+      }
     }
   }
 
@@ -1546,6 +1551,7 @@ export function checkGateInventory({ root = process.cwd(), configPath, allowlist
     allowlistedGates,
     deadGates,
     deadDocumentedGates,
+    missingDocumentedGates,
     allowlistErrors,
     gates: results,
   };
@@ -1590,7 +1596,8 @@ export function runCli(argv = process.argv.slice(2)) {
         }
       }
       for (const d of report.deadDocumentedGates) {
-        process.stderr.write(`ERROR: documented gate is not wired: ${d}\n`);
+        const problem = report.missingDocumentedGates.includes(d) ? "does not exist" : "is not wired";
+        process.stderr.write(`ERROR: documented gate ${problem}: ${d}\n`);
       }
       for (const err of report.allowlistErrors) {
         process.stderr.write(`ERROR: ${err.message}\n`);

@@ -19,6 +19,10 @@ As a standalone CLI / npm package (pre-release — `@bndry.dev/gate-inventory` i
 node ./plugins/gate-inventory/cli/gate-inventory.mjs
 ```
 
+### What the plugin adds to Claude Code
+
+The plugin appends one fixed reminder to the descriptions of the built-in `Bash`, `PowerShell`, `Edit` and `Write` tools: wire every gate to a live invoker, and run `bndry-gate-inventory` after adding, renaming or removing one. It is on whenever the plugin is enabled, and there is no separate setting; disable the plugin to remove it. The text never varies, but enabling or disabling the plugin changes those tool descriptions, which can invalidate the prompt cache. The plugin does not run the checker for you. The standalone CLI changes no tool descriptions.
+
 ## Configuration
 
 Create `.bndry-gate-inventory.json` in your repository root (or pass `--config <path>`):
@@ -32,14 +36,13 @@ Create `.bndry-gate-inventory.json` in your repository root (or pass `--config <
   ],
   "documentedGates": [
     "scripts/gates/secret-check.py"
-  ],
-  "allowlist": ".bndry-gate-allowlist.json"
+  ]
 }
 ```
 
 - `gateGlobs` (required, non-empty array of strings): repo-relative glob patterns selecting the gate scripts to verify. If no files match `gateGlobs`, the checker fails closed with exit code `2`.
 - `documentedGates` (optional array of repo-relative paths): gates documented as active guardrails; each must resolve to a `LIVE` or validly `ALLOWLISTED` gate.
-- `allowlist` (optional): either a path to a JSON allowlist file or an inline object `{ "entries": { "<relPath>": { "reason": "<non-empty>" } } }`.
+- `allowlist` (optional): either a path to a JSON allowlist file, such as `".bndry-gate-allowlist.json"`, or an inline object `{ "entries": { "<relPath>": { "reason": "<non-empty>" } } }`. If you give a path, create the file first: a missing file fails closed with exit code `2`.
 
 ### Allowlist Schema
 
@@ -82,7 +85,7 @@ bndry-gate-inventory [--root <dir>] [--config <path>] [--allowlist <path>] [--js
 | Exit code | Meaning |
 | --- | --- |
 | `0` | All configured gates and `documentedGates` are `LIVE` or validly `ALLOWLISTED`, with no allowlist errors. |
-| `1` | One or more `DEAD` gates, unwired `documentedGates`, or invalid/stale allowlist entries (offending paths are printed). |
+| `1` | One or more `DEAD` gates, unwired or missing `documentedGates`, or invalid/stale allowlist entries (offending paths are printed). |
 | `2` | Fail-closed configuration, JSON parse, I/O, or CLI argument error (including empty `gateGlobs` or zero matched gate files). |
 
 ## What It Cannot See

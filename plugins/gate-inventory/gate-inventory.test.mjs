@@ -288,19 +288,100 @@ describe("@bndry.dev/gate-inventory", () => {
     }
   });
 
-  it("enforces documentedGates and fails when a documented gate is dead or missing", () => {
+  it("enforces documentedGates and tells a missing documented gate apart from an unwired one", () => {
     const dir = makeTempRepo({
       ".bndry-gate-inventory.json": JSON.stringify({
         gateGlobs: ["gates/*.mjs"],
-        documentedGates: ["gates/live.mjs", "gates/ghost.mjs"],
+        documentedGates: ["gates/live.mjs", "gates/dead.mjs", "gates/ghost.mjs"],
       }),
       "gates/live.mjs": "console.log('live');\n",
+      "gates/dead.mjs": "console.log('dead');\n",
       "package.json": JSON.stringify({ scripts: { check: "node gates/live.mjs" } }),
     });
     try {
       const res = runCliProc(["--root", dir], dir);
       assert.equal(res.status, 1);
-      assert.match(res.stderr, /documented gate is not wired.*gates\/ghost\.mjs/i);
+      assert.deepEqual(res.stderr.trim().split(/\r?\n/), [
+        "ERROR: documented gate is not wired: gates/dead.mjs",
+        "ERROR: documented gate does not exist: gates/ghost.mjs",
+      ]);
+      const json = runCliProc(["--root", dir, "--json"], dir);
+      assert.equal(json.status, 1);
+      const report = JSON.parse(json.stdout);
+      assert.deepEqual(report.deadDocumentedGates, ["gates/dead.mjs", "gates/ghost.mjs"]);
+      assert.deepEqual(report.missingDocumentedGates, ["gates/ghost.mjs"]);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+
+    // A missing documented gate must fail on its own, with every other gate LIVE.
+    const dirOnlyMissing = makeTempRepo({
+      ".bndry-gate-inventory.json": JSON.stringify({
+        gateGlobs: ["gates/*.mjs"],
+        documentedGates: ["gates/ghost.mjs"],
+      }),
+      "gates/live.mjs": "console.log('live');\n",
+      "package.json": JSON.stringify({ scripts: { check: "node gates/live.mjs" } }),
+    });
+    try {
+      assert.equal(runCliProc(["--root", dirOnlyMissing], dirOnlyMissing).status, 1);
+    } finally {
+      fs.rmSync(dirOnlyMissing, { recursive: true, force: true });
+    }
+  });
+
+  it("runs the README configuration example as written, and refuses an allowlist path that does not exist", () => {
+    const readme = fs.readFileSync(path.join(__dirname, "README.md"), "utf8");
+    const example = readme.match(/## Configuration[\s\S]*?```json\r?\n([\s\S]*?)```/)?.[1];
+    assert.ok(example, "README Configuration section has a json example");
+    const files = {
+      "scripts/gates/lint.mjs": "console.log('ok');\n",
+      "scripts/gates/secret-check.py": "print('ok')\n",
+      "hooks/guard.js": "export function register() {}\n",
+      "package.json": JSON.stringify({
+        scripts: { check: "node scripts/gates/lint.mjs && python scripts/gates/secret-check.py && node hooks/guard.js" },
+      }),
+    };
+    const dir = makeTempRepo({ ...files, ".bndry-gate-inventory.json": example });
+    try {
+      const res = runCliProc(["--root", dir], dir);
+      assert.equal(res.status, 0, res.stderr + res.stdout);
+      assert.match(res.stdout, /Summary: 3 live, 0 allowlisted, 0 dead/);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+
+    const dirNoAllowlist = makeTempRepo({
+      ...files,
+      ".bndry-gate-inventory.json": JSON.stringify({ gateGlobs: ["hooks/*.js"], allowlist: "absent.json" }),
+    });
+    try {
+      const res = runCliProc(["--root", dirNoAllowlist], dirNoAllowlist);
+      assert.equal(res.status, 2);
+      assert.match(res.stderr, /FATAL: Allowlist file not found: absent\.json/);
+    } finally {
+      fs.rmSync(dirNoAllowlist, { recursive: true, force: true });
+    }
+  });
+
+  it("accepts a UTF-8 BOM in JSON inputs and still fails closed on malformed JSON after a BOM", () => {
+    const bom = "\uFEFF";
+    const dir = makeTempRepo({
+      ".bndry-gate-inventory.json": bom + JSON.stringify({ gateGlobs: ["gates/*.mjs"], allowlist: "allow.json" }),
+      "allow.json": bom + JSON.stringify({ entries: { "gates/manual.mjs": { reason: "Run manually." } } }),
+      "gates/live.mjs": "console.log('live');\n",
+      "gates/manual.mjs": "console.log('manual');\n",
+      "package.json": bom + JSON.stringify({ scripts: { check: "node gates/live.mjs" } }),
+    });
+    try {
+      const res = runCliProc(["--root", dir], dir);
+      assert.equal(res.status, 0, res.stderr + res.stdout);
+      assert.match(res.stdout, /Summary: 1 live, 1 allowlisted, 0 dead/);
+
+      fs.writeFileSync(path.join(dir, ".bndry-gate-inventory.json"), `${bom}{ not valid json`, "utf8");
+      const bad = runCliProc(["--root", dir], dir);
+      assert.equal(bad.status, 2);
+      assert.match(bad.stderr, /FATAL: Invalid JSON/);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
