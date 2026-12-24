@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.7.2] - 2026-12-24
+
+- `hook-guidance` 0.7.2 keeps recording candidates when a stored timestamp is malformed.
+- Four plugins join the marketplace at 0.1.0. `file-leases` coordinates edits, `secret-scanner` checks staged and committed files, `output-cap` archives long shell output, and `gate-inventory` finds checks that never run.
+- `permissions`, `maps` and `review-workflow` remain at 0.1.0.
+
 ## [0.7.1] - 2026-12-15
 
 Packaging and naming. No behavior change in any `register.js`.
