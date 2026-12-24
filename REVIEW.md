@@ -1,16 +1,13 @@
 # REVIEW.md
 
-Rules for reviewing changes to bndry.
+Run commands from the repository root. The examples use `output-cap`. Substitute the plugin under review and replace `BIN` with its documented executable.
 
-## [R-FINDINGS] Reporting findings
+## [R-FINDINGS] Merge bar
 - **Scope:** `**/*`
 - **Severity:** P1
-- **Invariant:** Report a finding only when you can name the file and line and show how it breaks.
-- **Risk:** Unsupported findings distract from defects.
-- **Safe Path:** Exclude the following from findings.
-  - Style, naming and formatting that tests and the validator accept.
-  - Wording preferences in docs, unless a claim is false.
-  - Suggestions to add a dependency.
+- **Invariant:** Block only a reproducible defect in supported use. Cite the file and line, command or input, expected result and actual result.
+- **Risk:** Speculative blockers delay fixes for users.
+- **Safe Path:** Replay the reported command at the PR head with the same input. Expect the same failure or mark it unverified. Keep style, dependency suggestions and attacks requiring local admin or a hostile filesystem as follow-ups. A false README claim that breaks a documented workflow counts as a defect.
 
 ## [R-FAIL-CLOSED] Fail closed.
 - **Scope:** `**/*`
@@ -33,19 +30,23 @@ Rules for reviewing changes to bndry.
 - **Risk:** Equivalent spellings can produce conflicting decisions.
 - **Safe Path:** Compare decisions for equivalent paths and commands.
 
-## [R-PUBLICATION] A plugin that is documented must be published.
+## [R-PUBLICATION] Users can run the advertised commands.
 - **Scope:** `**/*`
 - **Severity:** P1
-- **Invariant:** Every directory under `plugins/` is in `.claude-plugin/marketplace.json`, and every install command in a README names a listed plugin under the `bndry` marketplace.
-- **Risk:** Users can follow an install command for an unlisted plugin.
-- **Safe Path:** Check plugin directories and README commands against the marketplace.
+- **Invariant:** Each plugin directory appears in the `bndry` marketplace. Install commands name listed plugins. Each README example works after the stated install steps. Clearly label routes that require a future merge or release.
+- **Risk:** A marketplace install does not put an npm binary on PATH.
+- **Safe Path:** For an npm route, run `npm view @bndry.dev/output-cap version bin --registry=https://registry.npmjs.org`. Expect the advertised release and executable if claimed. A 404 rules out that route today.
+  In a clean environment, follow only the documented setup, then run the first example verbatim.
+  For a bare command, `command -v BIN` or `Get-Command BIN` must resolve the installed tool. For an unpublished CLI, verify a working checkout example instead.
 
-## [R-MANIFESTS] Manifests agree.
+## [R-MANIFESTS] Manifests resolve to the same plugin.
 - **Scope:** `**/*`
 - **Severity:** P1
-- **Invariant:** `plugin.json`, `package.json` and the marketplace entry match on name and version, and the license is MIT with a `LICENSE` file inside the plugin directory.
-- **Risk:** Users can receive a different version or license than advertised.
-- **Safe Path:** Compare all three entries and check the plugin's license file.
+- **Invariant:** The marketplace entry and plugin use the directory name. The npm package adds the `@bndry.dev` scope. Package and plugin versions agree, as does any explicit marketplace version. Keep the MIT license and a plugin-local `LICENSE`.
+- **Risk:** A wrong source or version can install a different plugin.
+- **Safe Path:** Run `node -p "require('./.claude-plugin/marketplace.json').plugins.filter(p=>p.name==='output-cap')"`. Expect exactly one entry pointing to `./plugins/output-cap`.
+  Compare `node -p "require('./plugins/output-cap/.claude-plugin/plugin.json')"` with `npm --prefix plugins/output-cap pkg get name version license`.
+  When the entry omits version, record it as absent and verify the two local versions. Never claim a three-way match.
 
 ## [R-CLAIMS] Claims need a source.
 - **Scope:** `**/*`
@@ -61,19 +62,25 @@ Rules for reviewing changes to bndry.
 - **Risk:** Hook work can delay tool calls.
 - **Safe Path:** Check hook timings and measurements for added I/O.
 
-## [R-PROMPT-CACHE] Prompt cache.
+## [R-PROMPT-CACHE] Disclose tool description changes.
 - **Scope:** `**/*`
 - **Severity:** P1
-- **Invariant:** A change that alters a tool description mid-session must say so and be opt-in or off by default.
-- **Risk:** Changing a description can invalidate cached prompts.
-- **Safe Path:** Check the documented behavior and the default setting.
+- **Invariant:** Document default-on `tool.describe` hints, affected tools and any opt-out. Changes during a session must be documented and opt-in or off by default.
+- **Risk:** Changing descriptions mid-session can invalidate cached prompts.
+- **Safe Path:** Run `git grep -n -E 'tool\.describe|describeTools' -- plugins/output-cap` and `claude plugin test plugins/output-cap`.
+  With defaults, `node --test --test-name-pattern="wires tool.describe" plugins/output-cap/output-cap.test.mjs` must report 1 pass and 0 failures for hints on core Bash and Read.
+  With the opt-out, `node --test --test-name-pattern="tool.describe hints disclose" plugins/output-cap/output-cap.test.mjs` must report 1 pass and 0 failures for no description handler with `describeTools: false`.
+  For other plugins, select the corresponding tests by name. Zero matches do not verify a setting.
+  A static load-time hint alone does not show a mid-session change. If tests omit a case, verify it directly or mark it unverified.
 
-## [R-TESTS] Tests prove behavior.
+## [R-TESTS] Tests run and prove behavior.
 - **Scope:** `**/*`
 - **Severity:** P1
-- **Invariant:** A test drives the code and checks the result. It must fail when the fix is removed. Do not assert that source text contains a string.
-- **Risk:** A test can pass while the bug remains.
-- **Safe Path:** Run the test with and without the fix.
+- **Invariant:** Each suite runs through a documented test command. A behavior test exercises the code and fails without the fix. Source text matches cannot prove behavior.
+- **Risk:** A passing package script can omit an entire suite.
+- **Safe Path:** Compare `git ls-files 'plugins/output-cap/*.test.*' 'tests/output-cap.test.*'` with the executed suites in root `npm test` and, if defined, `npm --prefix plugins/output-cap test`.
+  For `.test.ts`, check the root runner and run `claude plugin test plugins/output-cap`. Require actual case counts and passing results.
+  If `git grep -n claude-code/testing -- plugins/output-cap/output-cap.test.ts` shows the import and the Claude run passes that file, the import resolves there. Run the regression case with and without the fix.
 
 ## [R-SECRETS] No personal paths, no secrets.
 - **Scope:** `**/*`
