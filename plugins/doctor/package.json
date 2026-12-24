@@ -1,0 +1,22 @@
+{
+  "name": "@bndry.dev/doctor",
+  "version": "0.1.0",
+  "description": "Read-only setup and health diagnostics for bndry Claude Code plugins: plugin cache directories, secret-scanner git hooks, Node and Python prerequisites, and stale hook-guidance writer claims.",
+  "license": "MIT",
+  "type": "module",
+  "exports": { ".": "./cli/bndry-doctor.mjs", "./hooks/register.js": "./hooks/register.js" },
+  "bin": { "bndry-doctor": "./cli/bndry-doctor.mjs" },
+  "scripts": { "test": "node --test doctor.test.mjs" },
+  "author": "Matt Culliton",
+  "homepage": "https://bndry.dev/registry",
+  "bugs": { "url": "https://github.com/matt82198/bndry/issues" },
+  "keywords": ["bndry", "claude-code", "claude-code-plugin", "guardrails", "doctor", "diagnostics"],
+  "repository": { "type": "git", "url": "git+https://github.com/matt82198/bndry.git", "directory": "plugins/doctor" },
+  "files": [
+    ".claude-plugin/plugin.json",
+    "hooks/hooks.json",
+    "hooks/register.js",
+    "cli/bndry-doctor.mjs"
+  ],
+  "publishConfig": { "access": "public", "registry": "https://registry.npmjs.org/" }
+}
