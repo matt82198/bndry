@@ -40,6 +40,11 @@
       "description": "Lossless PostToolUse shell output capping with SHA-256 verified disk archives, PreToolUse Read size guard, and deterministic session A/B bucketing."
     },
     {
+      "name": "gate-inventory",
+      "source": "./plugins/gate-inventory",
+      "description": "Fail-closed dead-gate detector: verifies every configured gate script is wired to a live invoker (CI workflows, git hooks, package scripts, or Claude Code hooks) and catches transitive dead gates and stale allowlists."
+    },
+    {
       "name": "model-ladder",
       "source": "./plugins/model-ladder",
       "description": "Explicit subagent model enforcement for Claude Code: haiku default, TTL-bounded cost lever, failure-earned haiku-to-sonnet-to-opus task ladder, and opt-in headless CLI worker routing."

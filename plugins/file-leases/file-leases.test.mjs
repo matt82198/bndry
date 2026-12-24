@@ -288,6 +288,34 @@ test('multi-path claim rolls back partial acquisitions on conflict', () => {
   });
 });
 
+test('claim rollback cannot unlink a successor after reading an expired lease', (t) => {
+  withTempDir((dir) => {
+    let now = 0;
+    const store = new FsClaimStore(dir, { clock: () => now });
+    const other = new FsClaimStore(dir, { clock: () => now });
+    store.claim(['b'], 'blocker');
+    const read = fs.readFileSync;
+    let contention;
+    t.mock.method(Atomics, 'wait', () => 'timed-out');
+    t.mock.method(fs, 'readFileSync', (file, ...args) => {
+      const data = read(file, ...args);
+      // Expire a after rollback reads it but before it can unlink it.
+      if (file === store._leasePath('a') && now === 0) {
+        now = 1000;
+        try { other.claim(['a'], 'successor'); } catch (err) { contention = err; }
+      }
+      return data;
+    });
+    assert.throws(() => store.claim(['a', 'b'], 'original', 1), ClaimConflict);
+    assert.equal(now, 1000);
+    if (contention) {
+      assert.match(contention.message, /contention/);
+      other.claim(['a'], 'successor');
+    }
+    assert.equal(store.holder(['a']), 'successor');
+  });
+});
+
 test('CLI claim, renew, release, list with --owner, --ttl, --json and conflict details', () => {
   withTempDir((dir) => {
     let now = 1_700_000_000_000;
@@ -613,6 +641,19 @@ test('shared guard defers to normal permissions without approving', () => {
   });
 });
 
+test('UNC targets stay absolute in the standalone cwd fallback', (t) => {
+  withTempDir((storeDir) => {
+    // Keep UNC resolution local even on Windows.
+    t.mock.method(fs.realpathSync, 'native', (p) => p);
+    new FsClaimStore(storeDir).claim(['file.txt'], 'owner');
+    const event = { tool: 'Edit', cwd: '\\\\server\\share', session_id: 'other' };
+    for (const file_path of ['//server/share/file.txt', '\\\\server\\share\\file.txt']) {
+      const result = evaluatePreToolUse({ ...event, args: { file_path } }, { storeDir, env: {} });
+      assert.equal(result.holder, 'owner');
+    }
+  });
+});
+
 test('corrupt lease reads deny without retry sleeps', (t) => {
   withTempDir((storeDir) => {
     const store = new FsClaimStore(storeDir, { cwd: storeDir });
@@ -900,6 +941,24 @@ test('R-PATHS: sandbox resolves new files at ordinary and extended Windows roots
       assert.equal(await check(api, { ...event, session_id: 'owner' }), undefined);
     }
   }
+});
+
+test('cwd-relative sandbox leases resolve both file and cwd aliases', async () => {
+  await withTempDirAsync(async (storeDir) => {
+    new FsClaimStore(storeDir).claim(['target.txt'], 'owner');
+    const api = { fs: { ...pluginFs, stat(p, options) {
+      if (!options?.resolve) return pluginFs.stat(p);
+      return { realPath: p.replace('/link', '/real').replace('/alias.txt', '/target.txt') };
+    } } };
+    const check = pluginCheck({ storeDir, env: {} });
+    for (const [tool, file_path] of [['Edit', 'alias.txt'], ['Write', '/real/target.txt']]) {
+      const event = { tool, cwd: '/link', args: { file_path }, session_id: 'other' };
+      const result = await check(api, event);
+      assert.equal(result?.decision, 'deny');
+      assert.match(result.reason, /leased by owner/);
+      assert.equal(await check(api, { ...event, session_id: 'owner' }), undefined);
+    }
+  });
 });
 
 test('R11: sandbox uses resolved paths for existing files and new files under aliases', async () => {
