@@ -55,6 +55,8 @@ test('T4: expired TTL and factoryHaikuOnly pin dispatches to haiku', async () =>
   clock = T0 + 1000; h.store.set('/repo/.bndry/model-lever.json', JSON.stringify({ ...lever, factoryHaikuOnly: true }));
   assert.equal((await h.check({ input: { model: 'sonnet', prompt: 'factory mode' } })).decision, 'deny');
   assert.equal((await h.check({ input: { model: 'haiku', prompt: 'factory mode' } })).decision, 'allow');
+  h.store.set('/repo/.bndry/model-lever.json', '\uFEFF' + JSON.stringify(lever));
+  assert.equal((await h.check({ input: { model: 'sonnet', prompt: 'bom lever' } })).decision, 'allow');
 });
 test('T5 + R-PATHS + R-FAIL-CLOSED + R-LATENCY: headless routing, symlinks, malformed policy, and <5ms', async () => {
   const cfg = JSON.stringify({ requireHeadlessForBuild: true }), activeSonnet = JSON.stringify({ defaultModel: 'haiku', maxModel: 'sonnet', setAt: new Date(T0).toISOString(), ttlSeconds: 60, reason: 'sym' });
