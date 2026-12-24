@@ -1,0 +1,8 @@
+{
+  "name": "doctor",
+  "version": "0.1.0",
+  "license": "MIT",
+  "description": "Read-only setup and health diagnostics for bndry Claude Code plugins: plugin cache directories, secret-scanner git hooks, Node and Python prerequisites, and stale hook-guidance writer claims.",
+  "network": { "hosts": [] },
+  "author": { "name": "Matt Culliton" }
+}
