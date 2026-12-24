@@ -10,7 +10,7 @@ export const GUARDED_TOOLS = Object.freeze(['Edit', 'Write']);
 export const NO_DECISION = Object.freeze({});
 
 function isAbsoluteAnyPlatform(p) {
-  return p.startsWith('/') || /^[A-Za-z]:[\\/]/.test(p);
+  return p.startsWith('/') || p.startsWith('\\') || /^[A-Za-z]:[\\/]/.test(p);
 }
 
 function joinWithCwd(cwd, rawPath) {
