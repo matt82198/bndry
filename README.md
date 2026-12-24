@@ -1,4 +1,4 @@
-# bndry
+# ![bndry](./assets/bndry-hero.svg)
 
 **Claude Code plugins for safer edits, smaller tool results, and parallel work.**
 
