@@ -16,6 +16,7 @@ const fwd = p => p.replace(/\\/g, '/');
 const readText = (...parts) => readFileSync(join(ROOT, ...parts), 'utf8').replace(/\r\n/g, '\n');
 const marketplace = JSON.parse(readText('.claude-plugin', 'marketplace.json'));
 const LISTED = marketplace.plugins.map(entry => entry.name);
+const releaseTag = 'v' + JSON.parse(readText('plugins', 'hook-guidance', 'package.json')).version;
 
 function resolveBash() {
   const candidates = process.platform === 'win32'
@@ -251,12 +252,12 @@ test('a valid single-plugin tag still reaches the stubbed publish, and a valid v
     assert.match(calls[0], /^publish \S*pkg-maps\.tgz --provenance --access public --ignore-scripts --registry=https:\/\/registry\.npmjs\.org\/$/);
   });
   withFixture({}, fx => {
-    const res = runPublish(fx, 'v0.7.1');
+    const res = runPublish(fx, releaseTag);
     assert.equal(res.status, 0, `valid v tag, ${detail(res)}`);
     assert.equal(publishCalls(fx).length, LISTED.length, 'every plugin is published');
   });
   withFixture({}, fx => {
-    const res = runPublish(fx, 'v0.7.1', { view: 'exists' });
+    const res = runPublish(fx, releaseTag, { view: 'exists' });
     assert.equal(res.status, 0, `valid v tag, all versions already on npm, ${detail(res)}`);
     assert.deepEqual(publishCalls(fx), [], 'versions already on npm are skipped');
   });

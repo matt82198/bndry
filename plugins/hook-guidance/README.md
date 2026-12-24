@@ -1,4 +1,4 @@
-# hook-guidance 0.7.1
+# hook-guidance 0.7.2
 
 This Claude Code plugin adds mechanical guidance to built-in tool descriptions, selected tool results and the prompt context. It leaves enforcement to your permission settings and validators, and leaves subjective PR review, worker routing, and grant policies to dedicated workflow plugins.
 
