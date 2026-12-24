@@ -70,9 +70,12 @@ function bypassFlag(verb, args) {
   return null;
 }
 
+const isAssignment = arg => /^[A-Za-z_]\w*=/.test(arg);
+
 // Split only at unquoted separators and preserve empty arguments. Never evaluate input.
 function shellCommands(command, powershell) {
   const commands = [];
+  const dynamicCommands = new Set();
   let unresolved = false;
   let argv = [];
   let word = null;
@@ -87,8 +90,8 @@ function shellCommands(command, powershell) {
   const escape = powershell ? "\x60" : "\\";
   for (let i = 0; i < command.length; i++) {
     const ch = command[i];
-    // Keep descriptor duplication and combined output redirects out of Git's argv.
-    const redirect = !quote && /[<>&]/.test(ch) && /^(?:[<>]&|&>>?)/.exec(command.slice(i));
+    // Unquoted redirects end the current word even without intervening whitespace.
+    const redirect = !quote && /[<>&]/.test(ch) && /^(?:[<>]&|&>>?|>\||>>?|<)/.exec(command.slice(i));
     if (redirect) {
       if (ch !== "&" && /^\d+$/.test(word)) word = null;
       finishWord();
@@ -116,13 +119,14 @@ function shellCommands(command, powershell) {
       if ((quote !== "'" && (ch === "$" || ch === "`")) ||
           (!quote && (/[(){}*?\[]/.test(ch) || (powershell && ch === "@" && !word)))) {
         unresolved = true;
+        if (!redirectTarget && !isAssignment(word) && argv.every(isAssignment)) dynamicCommands.add(argv);
       }
       word += ch;
     }
   }
   finishWord();
   if (argv.length) commands.push(argv);
-  return { commands, unresolved: unresolved || Boolean(quote) };
+  return { commands, dynamicCommands, unresolved: unresolved || Boolean(quote) };
 }
 
 // Unknown subcommands can be aliases. No config reads or subprocesses in tool.check.
@@ -137,7 +141,8 @@ const knownVerbs = new Set((
 ).split(" "));
 const changesIndex = /^(add|am|apply|checkout|checkout-index|cherry-pick|merge|mv|pull|read-tree|rebase|reset|restore|revert|rm|sparse-checkout|stage|stash|switch|update-index)$/;
 const hooksPathReason = "Blocked by @bndry.dev/secret-scanner: overriding core.hooksPath disables git secret-scanning hooks.";
-const plainCommandReason = "Cannot resolve shell syntax safely. Run the plain git commit or git push command.";
+const requiresPlainCommand = verb => /^(commit|push|config)$/i.test(verb);
+const plainCommandReason = "Cannot resolve shell syntax safely. Run the plain git commit, git push or git config command.";
 
 function gitInvocation(argv, git) {
   const dirs = [];
@@ -175,8 +180,12 @@ export function inspectGitCommand(command, powershell = false) {
   if (typeof command !== "string" || !command.trim()) return { invocations, reason: null };
   let staged = false;
   let skipHooks = false;
-  const { commands, unresolved } = shellCommands(command, powershell);
+  const { commands, dynamicCommands, unresolved } = shellCommands(command, powershell);
   for (const argv of commands) {
+    // An expansion in executable position can hide Git even without a literal git word.
+    if (dynamicCommands.has(argv) && argv.some(requiresPlainCommand)) {
+      return { reason: plainCommandReason };
+    }
     const git = argv.findIndex(arg => /(?:^|[/\\])git(?:\.exe)?$/i.test(arg));
     // Check environment assignments before the executable, never message text.
     const env = argv.slice(0, git < 0 ? argv.length : git).join(" ");
@@ -205,8 +214,8 @@ export function inspectGitCommand(command, powershell = false) {
     if (skipHooks) {
       return { reason: "Blocked by @bndry.dev/secret-scanner: disabling git hook environment variables is not permitted." };
     }
-    const wrapped = argv.slice(0, git).some(arg => !/^[A-Za-z_]\w*=/.test(arg));
-    if ((unresolved || wrapped) && (verb === "commit" || verb === "push" || !knownVerbs.has(verb))) {
+    const wrapped = argv.slice(0, git).some(arg => !isAssignment(arg));
+    if ((unresolved || wrapped) && (requiresPlainCommand(verb) || !knownVerbs.has(verb))) {
       return { reason: plainCommandReason };
     }
     if (!knownVerbs.has(verb)) return { reason: "Unknown git subcommand or alias (fail-closed)." };

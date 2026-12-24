@@ -15,6 +15,16 @@ scanner = runner["_load_vendored_scanner"]()
 
 
 class ScannerTests(unittest.TestCase):
+    def test_binary_probe_fails_closed_on_unreadable_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "sample.bin"
+            with self.assertRaisesRegex(scanner.ScanError, r"sample\.bin"):
+                scanner.is_binary_file(path)
+            path.write_bytes(b"text")
+            self.assertFalse(scanner.is_binary_file(path))
+            path.write_bytes(b"text\x00")
+            self.assertTrue(scanner.is_binary_file(path))
+
     def test_review_09_equivalent_ignore_paths(self):
         normalize = runner["_norm_path_for_ignore"]
         with tempfile.TemporaryDirectory() as tmp:
