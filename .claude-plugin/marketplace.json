@@ -38,6 +38,11 @@
       "name": "output-cap",
       "source": "./plugins/output-cap",
       "description": "Lossless PostToolUse shell output capping with SHA-256 verified disk archives, PreToolUse Read size guard, and deterministic session A/B bucketing."
+    },
+    {
+      "name": "gate-inventory",
+      "source": "./plugins/gate-inventory",
+      "description": "Fail-closed dead-gate detector: verifies every configured gate script is wired to a live invoker (CI workflows, git hooks, package scripts, or Claude Code hooks) and catches transitive dead gates and stale allowlists."
     }
   ],
   "metadata": {
