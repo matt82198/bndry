@@ -53,8 +53,9 @@ function parentDir(p) {
 }
 
 export function parseConfig(rawText) {
-  if (typeof rawText !== 'string' || !rawText.trim()) return { ok: false, message: 'config is empty' };
-  let obj; try { obj = JSON.parse(rawText); } catch (e) { return { ok: false, message: `invalid JSON (${String(e?.message ?? e).replace(/[\r\n]+/g, ' ')})` }; }
+  const clean = typeof rawText === 'string' ? rawText.replace(/^\uFEFF/, '') : '';
+  if (!clean.trim()) return { ok: false, message: 'config is empty' };
+  let obj; try { obj = JSON.parse(clean); } catch (e) { return { ok: false, message: `invalid JSON (${String(e?.message ?? e).replace(/[\r\n]+/g, ' ')})` }; }
   if (!isObj(obj)) return { ok: false, message: 'config root must be a JSON object' };
   for (const k of Object.keys(obj)) if (!CFG_KEYS.has(k)) return { ok: false, message: `unknown config key ${JSON.stringify(k)}` };
   if (obj.enabled !== undefined && typeof obj.enabled !== 'boolean') return { ok: false, message: 'enabled must be a boolean' };
@@ -64,7 +65,7 @@ export function parseConfig(rawText) {
   return { ok: true, config: { ...DEFAULT_CONFIG, ...obj } };
 }
 export function parseAgentReadOnly(markdownText) {
-  const head = String(markdownText ?? '').slice(0, 600), m = /^tools:[ \t]*(.*)$/m.exec(head);
+  const head = String(markdownText ?? '').replace(/^\uFEFF/, '').slice(0, 600), m = /^tools:[ \t]*(.*)$/m.exec(head);
   if (!m) return false;
   const raw = m[1].trim(); let items = [];
   if (raw) {

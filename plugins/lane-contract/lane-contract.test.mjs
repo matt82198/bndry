@@ -69,7 +69,7 @@ test('T5: symlink link/../policy.json resolution before .., fail-closed errors, 
   const check = wirePlugin({ configPath: 'link/../policy.json' }).check(), defCheck = wirePlugin().check();
   assert.equal((await check(host, { tool: 'Agent', cwd: '/repo', args: { prompt: `Read ${MIN}` } }, okNext)).decision, 'deny');
   assert.equal((await check(host, { tool: 'Agent', cwd: '/repo', args: { prompt: 'Read .bndry/CUSTOM.md' } }, okNext)).decision, 'allow');
-  assert.equal(parseConfig('{bad').ok, false);
+  assert.equal(parseConfig('{bad').ok, false); assert.equal(parseConfig('\uFEFF{"maxInlineBytes":900}').ok, true);
   for (const [h, ev, nx] of [[host, null, okNext], [host, { tool: 'Agent', cwd: '/repo', args: { prompt: '   ' } }, okNext], [makeHost({ cwd: '' }), { tool: 'Agent', args: { prompt: `Read ${MIN}` } }, okNext], [makeHost({ files: { '/repo/.bndry/lane-contract.json': '{bad' } }), { tool: 'Agent', cwd: '/repo', args: { prompt: `Read ${MIN}` } }, okNext], [makeHost({ env: { BNDRY_LANE_CONTRACT_CONFIG: 'missing.json' } }), { tool: 'Agent', cwd: '/repo', args: { prompt: `Read ${MIN}` } }, okNext], [host, { tool: 'Agent', cwd: '/repo', args: { subagent_type: 'bad', prompt: 'Review' } }, okNext], [host, { tool: 'Agent', cwd: '/repo', args: { prompt: `Read ${MIN}` } }, async () => { throw new Error('boom'); }]]) assert.equal((await defCheck(h, ev, nx)).decision, 'deny');
   const cleanHost = makeHost(), warmEv = { tool: 'Agent', cwd: '/repo', args: { model: 'haiku', prompt: `Read ${MIN}\nBrief: .bndry/briefs/w.md\nProgress: .bndry/progress/w.md` } };
   for (let i = 0; i < 20; i += 1) await defCheck(cleanHost, warmEv, okNext);
