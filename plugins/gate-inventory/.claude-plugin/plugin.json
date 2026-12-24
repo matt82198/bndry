@@ -1,0 +1,12 @@
+{
+  "name": "gate-inventory",
+  "version": "0.1.0",
+  "license": "MIT",
+  "description": "Fail-closed dead-gate detector for CI workflows, git hooks, package scripts, and Claude Code hooks. Zero dependencies, no network.",
+  "network": {
+    "hosts": []
+  },
+  "author": {
+    "name": "Matt Culliton"
+  }
+}
