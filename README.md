@@ -55,7 +55,7 @@ For enforcement, keep your existing permission rules and hooks. The [permissions
 
 ## Development
 
-Run these checks from the repository root with Node.js, npm, Git, Python 3, and Claude Code on your path. The [build workflow](./.github/workflows/publish.yml) pins the Node.js and Claude Code versions used in CI.
+Run these checks from the repository root with Node.js, npm, Git, Python 3, and Claude Code on your path. The [workflow tests](./tests/publish-workflow.test.mjs) also use Bash, `jq`, and `sha256sum`. See the [build workflow](./.github/workflows/publish.yml) for the versions of Node.js and Claude Code used in CI.
 
 ```sh
 npm run validate
