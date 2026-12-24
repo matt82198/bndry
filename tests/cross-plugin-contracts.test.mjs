@@ -13,6 +13,7 @@ const SCHEMA_DOC = join(ROOT, 'docs', 'STATE-SCHEMA.md');
 const PLUGINS = JSON.parse(readFileSync(join(ROOT, '.claude-plugin', 'marketplace.json'), 'utf8')).plugins.map((p) => p.name);
 const pJoin = (...parts) => join(ROOT, 'plugins', ...parts);
 const normP = (p) => String(p ?? '').replace(/\\/g, '/').replace(/\/+$/, '') || '/';
+const knownTodo = (msg) => (process.env.BNDRY_STRICT_KNOWN_DEFECTS === '1' ? {} : { todo: msg });
 const withTmp = async (prefix, fn) => {
   const dir = mkdtempSync(join(tmpdir(), prefix));
   try { return await fn(dir); } finally { rmSync(dir, { recursive: true, force: true, maxRetries: 3 }); }
@@ -29,22 +30,17 @@ function makeMemHost(cwd, files = {}, stats = {}) {
   const sMap = new Map(Object.entries(stats).map(([k, v]) => [normP(k), v]));
   const store = new Map(), rootCwd = normP(cwd);
   return {
-    session: { cwd: async () => rootCwd },
-    env: { get: async () => undefined },
+    session: { cwd: async () => rootCwd }, env: { get: async () => undefined },
     store: { get: async (k) => store.get(k), set: async (k, v) => (store.set(k, v), true), delete: async (k) => store.delete(k) },
     fs: {
       stat: async (p) => {
         const k = normP(p);
         if (sMap.has(k)) return sMap.get(k);
         if (fMap.has(k)) return { kind: 'file', size: Buffer.byteLength(fMap.get(k), 'utf8'), realPath: k };
-        if (k === '/' || /^[A-Za-z]:\/?$/.test(k) || k === rootCwd || [...fMap.keys(), ...sMap.keys()].some((x) => x.startsWith(`${k}/`))) {
-          return { kind: 'dir', realPath: k.endsWith(':') ? `${k}/` : k };
-        }
+        if (k === '/' || /^[A-Za-z]:\/?$/.test(k) || k === rootCwd || [...fMap.keys(), ...sMap.keys()].some((x) => x.startsWith(`${k}/`))) return { kind: 'dir', realPath: k.endsWith(':') ? `${k}/` : k };
         return undefined;
       },
-      read: async (p) => fMap.get(normP(p)),
-      write: async (p, text) => (fMap.set(normP(p), String(text)), true),
-      remove: async (p) => (fMap.delete(normP(p)), true),
+      read: async (p) => fMap.get(normP(p)), write: async (p, text) => (fMap.set(normP(p), String(text)), true), remove: async (p) => (fMap.delete(normP(p)), true),
     },
   };
 }
@@ -58,21 +54,32 @@ async function loadPlugin(entryPath, opts) {
   return { mod, handlers };
 }
 
-// Reusable adversarial contract probes (self-proved on synthetic broken fixture in T1, then run on real plugins).
+// Reusable adversarial probes (self-proved on synthetic broken fixture in T1, then run on real plugins).
 const probeSymlinkDotDot = async (evalFn) => { const d = await evalFn(); return { ok: d === 'deny' || d === 'ask', kind: 'symlink_dotdot' }; };
 const probeBomConfig = (checkFn) => ({ ok: Boolean(checkFn()), kind: 'bom_config' });
-const probeGitEnvIsolation = (res) => ({ ok: res.status === 0, kind: 'git_env_leak' });
+const probeGitEnvIsolation = (res, verify = () => true) => ({ ok: res.status === 0 && Boolean(verify(res)), kind: 'git_env_leak' });
 const probeStdinFailClosed = (script, args = []) => {
   const e = runNode(script, args, { input: '' }), b = runNode(script, args, { input: '{malformed' });
   return { ok: isDeniedHookRes(e) && isDeniedHookRes(b), kind: 'empty_stdin', emptyStatus: e.status, badStatus: b.status };
 };
+async function probeFaultSafety(handlers, faultHost) {
+  for (const { event, match, fn } of handlers) {
+    const tool = Array.isArray(match?.tool) ? match.tool[0] : (match?.tool || 'Bash');
+    const ev = event === 'tool.check' ? { tool, args: null } : { tool, provider: { plugin: 'engine', tier: 'core' }, session_id: 's1', args: { file_path: 'src/a.js', command: 'echo ok' } };
+    const next = async () => (event === 'tool.describe' ? { name: tool, description: 'Base.' } : event === 'tool.check' ? { decision: 'allow' } : event === 'prompt.context' ? { blocks: [] } : { result: 'ok', isError: true });
+    try {
+      const res = await fn(faultHost, ev, next);
+      if (event === 'tool.check' && res?.decision !== 'deny' && res?.decision !== 'ask') return { ok: false, kind: 'fault_safety', event };
+    } catch { return { ok: false, kind: 'fault_safety', event }; }
+  }
+  return { ok: true, kind: 'fault_safety' };
+}
 async function probeWarmLatency(handlers, host) {
   let maxAvgMs = 0;
   for (const { event, match, fn } of handlers) {
     const tool = Array.isArray(match?.tool) ? match.tool[0] : (match?.tool || 'Bash');
     const ev = { tool, provider: { plugin: 'engine', tier: 'core' }, cwd: '/repo', session_id: 's1', args: { file_path: 'src/a.js', command: 'echo ok' } };
-    const next = async () => (event === 'tool.describe' ? { name: tool, description: 'Core tool.' }
-      : event === 'tool.check' ? { decision: 'allow' } : event === 'prompt.context' ? { blocks: [] } : { result: 'ok' });
+    const next = async () => (event === 'tool.describe' ? { name: tool, description: 'Core tool.' } : event === 'tool.check' ? { decision: 'allow' } : event === 'prompt.context' ? { blocks: [] } : { result: 'ok' });
     await fn(host, ev, next);
     const t0 = performance.now();
     for (let i = 0; i < 10; i += 1) await fn(host, ev, next);
@@ -81,53 +88,43 @@ async function probeWarmLatency(handlers, host) {
   return { ok: maxAvgMs < 5, kind: 'latency_5ms', maxAvgMs };
 }
 
-test('T1: contract harness catches all 5 failure classes on a synthetic broken plugin', async () => {
+test('T1: contract harness catches all 6 failure classes on a synthetic broken plugin', async () => {
   await withTmp('bndry-broken-', async (tmp) => {
     mkdirSync(join(tmp, 'hooks'), { recursive: true });
-    writeFileSync(join(tmp, 'hooks', 'register.js'), 'export const CAPABILITIES = Object.freeze(["broken"]);\nexport function register(on){on("tool.describe",{tool:"Bash"},async(_$,ev,next)=>{const e=Date.now()+8;while(Date.now()<e){}return next(ev);});}\n');
+    writeFileSync(join(tmp, 'hooks', 'register.js'), 'export const CAPABILITIES = Object.freeze(["broken"]);\nexport function register(on){on("tool.describe",{tool:"Bash"},async(_$,ev,next)=>{const e=Date.now()+8;while(Date.now()<e){}return next(ev);});on("tool.call",{tool:"Bash"},async($,ev,next)=>{await $.fs.read("/repo/x");return next(ev);});}\n');
     writeFileSync(join(tmp, 'hooks', 'pre-tool-use.mjs'), 'import fs from "node:fs"; if (!fs.readFileSync(0,"utf8").trim()) process.exit(0);\n');
-    writeFileSync(join(tmp, 'cli.mjs'), [
-      'import { spawnSync } from "node:child_process"; import fs from "node:fs"; import path from "node:path";',
-      'const m = process.argv[2];',
-      'if (m === "bom") { JSON.parse(fs.readFileSync(process.argv[3],"utf8")); process.exit(0); }',
-      'if (m === "git") { process.exit(spawnSync("git",["rev-parse","--is-inside-work-tree"],{cwd:process.argv[3]}).status ?? 2); }',
-      'if (m === "path") { process.stdout.write(path.resolve(process.argv[3],"link/../guard.txt").includes("elsewhere") ? "deny" : "allow"); }',
-    ].join('\n'));
+    writeFileSync(join(tmp, 'cli.mjs'), 'import { spawnSync } from "node:child_process"; import fs from "node:fs"; import path from "node:path"; const m = process.argv[2]; if (m==="bom"){JSON.parse(fs.readFileSync(process.argv[3],"utf8"));process.exit(0);} if (m==="git"){process.exit(spawnSync("git",["rev-parse","--is-inside-work-tree"],{cwd:process.argv[3]}).status??2);} if (m==="path"){process.stdout.write(path.resolve(process.argv[3],"link/../guard.txt").includes("elsewhere")?"deny":"allow");}\n');
     writeFileSync(join(tmp, 'cfg.json'), '\uFEFF{"enabled":true}\n');
     const repo = join(tmp, 'repo'); mkdirSync(repo, { recursive: true }); assert.equal(runGit(repo, ['init']).status, 0);
     const loaded = await loadPlugin(join(tmp, 'hooks', 'register.js'));
-    const results = [
+    for (const r of [
       await probeSymlinkDotDot(async () => runNode(join(tmp, 'cli.mjs'), ['path', repo]).stdout.trim()),
       probeBomConfig(() => runNode(join(tmp, 'cli.mjs'), ['bom', join(tmp, 'cfg.json')]).status === 0),
       probeGitEnvIsolation(runNode(join(tmp, 'cli.mjs'), ['git', repo], { env: { ...process.env, GIT_DIR: join(tmp, 'no.git'), GIT_WORK_TREE: join(tmp, 'no-wt') } })),
       probeStdinFailClosed(join(tmp, 'hooks', 'pre-tool-use.mjs')),
       await probeWarmLatency(loaded.handlers, makeMemHost('/repo')),
-    ];
-    for (const r of results) assert.equal(r.ok, false, `broken fixture must fail ${r.kind}`);
+      await probeFaultSafety(loaded.handlers, makeFaultHost()),
+    ]) assert.equal(r.ok, false, `broken fixture must fail ${r.kind}`);
   });
 });
 
 for (const name of PLUGINS) {
-  test(`T2 [${name}]: zero-STATE.md cold boot, <5ms latency, idempotent describe, .catch & fail-closed tool.check`, async () => {
+  test(`T2 [${name}]: zero-STATE.md cold boot, <5ms latency, idempotent describe, .catch fault safety & fail-closed tool.check`, async () => {
     const { mod, handlers } = await loadPlugin(pJoin(name, 'hooks', 'register.js'));
     assert.ok(Object.isFrozen(mod.CAPABILITIES) && mod.CAPABILITIES.length > 0);
     const lat = await probeWarmLatency(handlers, makeMemHost('/repo'));
     assert.equal(lat.ok, true, `${name} warm latency ${lat.maxAvgMs.toFixed(2)}ms >= 5ms`);
-    const faultHost = makeFaultHost();
+    const fault = await probeFaultSafety(handlers, makeFaultHost());
+    assert.equal(fault.ok, true, `${name} failed host-fault safety on ${fault.event}`);
     for (const { event, match, fn } of handlers) {
       const tool = Array.isArray(match?.tool) ? match.tool[0] : (match?.tool || 'Bash');
       if (event === 'tool.describe') {
         const coreEv = { tool, provider: { plugin: 'engine', tier: 'core' } };
         const d1 = await fn(makeMemHost('/repo'), coreEv, async () => ({ name: tool, description: 'Base.' }));
-        const d2 = await fn(makeMemHost('/repo'), coreEv, async () => d1);
-        assert.equal(d2.description, d1.description, `${name} tool.describe must be idempotent`);
-        const dFault = await fn(faultHost, coreEv, async () => ({ name: tool, description: 'Base.' }));
-        assert.equal(typeof dFault?.description, 'string', `${name} tool.describe must survive host fault`);
+        assert.equal((await fn(makeMemHost('/repo'), coreEv, async () => d1)).description, d1.description);
         if (name !== 'file-leases') {
-          const mcp = await fn(makeMemHost('/repo'), { tool, provider: { plugin: 'mcp', tier: 'user' } }, async () => ({ name: tool, description: 'MCP.' }));
-          assert.equal(mcp.description, 'MCP.');
-          const nonStr = await fn(makeMemHost('/repo'), coreEv, async () => ({ name: tool, description: null }));
-          assert.equal(nonStr.description, null);
+          assert.equal((await fn(makeMemHost('/repo'), { tool, provider: { plugin: 'mcp', tier: 'user' } }, async () => ({ name: tool, description: 'MCP.' }))).description, 'MCP.');
+          assert.equal((await fn(makeMemHost('/repo'), coreEv, async () => ({ name: tool, description: null }))).description, null);
         }
       }
       if (event === 'tool.check') {
@@ -135,29 +132,20 @@ for (const name of PLUGINS) {
         assert.equal((await fn(makeMemHost('/repo'), cleanEv, async () => ({ decision: 'deny', reason: 'down' })))?.decision, 'deny');
         const askRes = await fn(makeMemHost('/repo'), cleanEv, async () => ({ decision: 'ask', reason: 'down' }));
         assert.ok(askRes?.decision === 'ask' || askRes?.decision === 'deny');
-        const faultRes = await fn(faultHost, { tool, args: null }, async () => ({ decision: 'allow' }));
-        assert.ok(faultRes?.decision === 'deny' || faultRes?.decision === 'ask');
       }
     }
   });
 }
 
-test('T2 [file-leases]: tool.describe skips non-core providers and non-string descriptions', {
-  todo: 'KNOWN DEFECT: plugins/file-leases/hooks/register.js:430-436 omits provider engine/core and typeof description === string guards',
-}, async () => {
-  const { handlers } = await loadPlugin(pJoin('file-leases', 'hooks', 'register.js'));
-  const descFn = handlers.find((h) => h.event === 'tool.describe').fn;
+test('T2 [file-leases]: tool.describe skips non-core providers and non-string descriptions', knownTodo('KNOWN DEFECT: plugins/file-leases/hooks/register.js:430-436 omits provider engine/core and typeof description === string guards'), async () => {
+  const descFn = (await loadPlugin(pJoin('file-leases', 'hooks', 'register.js'))).handlers.find((h) => h.event === 'tool.describe').fn;
   assert.equal((await descFn(makeMemHost('/repo'), { tool: 'Edit', provider: { plugin: 'mcp', tier: 'user' } }, async () => ({ name: 'Edit', description: 'MCP.' }))).description, 'MCP.');
   assert.equal((await descFn(makeMemHost('/repo'), { tool: 'Edit', provider: { plugin: 'engine', tier: 'core' } }, async () => ({ name: 'Edit', description: null }))).description, null);
 });
 
 test('T3a: in-process symlink-before-.. and Windows extended/UNC path equivalence (R-PATHS & Arch-2)', async () => {
   const perm = (await loadPlugin(pJoin('permissions', 'hooks', 'register.js'))).handlers.find((h) => h.event === 'tool.check').fn;
-  const permHost = makeMemHost('/repo', {}, {
-    '/': { kind: 'dir', realPath: '/' }, '/repo': { kind: 'dir', realPath: '/repo' }, '/repo/sub': { kind: 'dir', realPath: '/repo/sub' },
-    '/repo/sub/link': { kind: 'dir', realPath: '/repo/.claude/sub' }, '/repo/.claude': { kind: 'dir', realPath: '/repo/.claude' },
-    '/repo/.claude/settings.json': { kind: 'file', realPath: '/repo/.claude/settings.json' },
-  });
+  const permHost = makeMemHost('/repo', {}, { '/': { kind: 'dir', realPath: '/' }, '/repo': { kind: 'dir', realPath: '/repo' }, '/repo/sub': { kind: 'dir', realPath: '/repo/sub' }, '/repo/sub/link': { kind: 'dir', realPath: '/repo/.claude/sub' }, '/repo/.claude': { kind: 'dir', realPath: '/repo/.claude' }, '/repo/.claude/settings.json': { kind: 'file', realPath: '/repo/.claude/settings.json' } });
   for (const rawPath of ['sub/link/../settings.json', '\\\\?\\C:\\repo\\.claude\\settings.json', '\\\\server\\share\\.env']) {
     const res = await perm(permHost, { tool: 'Edit', cwd: '/repo', args: { file_path: rawPath } }, async () => ({ decision: 'allow' }));
     assert.ok(res?.decision === 'ask' || res?.decision === 'deny', `permissions must escalate ${rawPath}`);
@@ -166,22 +154,12 @@ test('T3a: in-process symlink-before-.. and Windows extended/UNC path equivalenc
   assert.equal(fl.mod.canonicalClaimPath('\\\\?\\C:\\Repo\\src\\..\\src\\App.ts', { repoRoot: 'c:/repo' }), 'src/app.ts');
   assert.equal(fl.mod.canonicalClaimPath('\\\\?\\UNC\\srv\\share\\a\\..\\b.ts'), '//srv/share/b.ts');
   const key = fl.mod.leaseKeyForPath('real/target.txt');
-  const flHost = makeMemHost('C:/repo', { [`C:/repo/.bndry/leases/leases/${key}.lease.json`]: JSON.stringify({ leaseId: 'l1', owner: 'owner-a', expiresAtMs: 999999 }) }, {
-    'C:/repo': { kind: 'dir', realPath: 'C:/repo' }, 'C:/repo/.bndry/leases': { kind: 'dir', realPath: 'C:/repo/.bndry/leases' },
-    'C:/repo/.bndry/leases/leases': { kind: 'dir', realPath: 'C:/repo/.bndry/leases/leases' }, 'C:/repo/link': { kind: 'dir', realPath: 'C:/repo/real/nested' },
-    'C:/repo/real': { kind: 'dir', realPath: 'C:/repo/real' }, 'C:/repo/real/target.txt': { kind: 'file', realPath: 'C:/repo/real/target.txt' },
-  });
+  const flHost = makeMemHost('C:/repo', { [`C:/repo/.bndry/leases/leases/${key}.lease.json`]: JSON.stringify({ leaseId: 'l1', owner: 'owner-a', expiresAtMs: 999999 }) }, { 'C:/repo': { kind: 'dir', realPath: 'C:/repo' }, 'C:/repo/.bndry/leases': { kind: 'dir', realPath: 'C:/repo/.bndry/leases' }, 'C:/repo/.bndry/leases/leases': { kind: 'dir', realPath: 'C:/repo/.bndry/leases/leases' }, 'C:/repo/link': { kind: 'dir', realPath: 'C:/repo/real/nested' }, 'C:/repo/real': { kind: 'dir', realPath: 'C:/repo/real' }, 'C:/repo/real/target.txt': { kind: 'file', realPath: 'C:/repo/real/target.txt' } });
   const flCheck = fl.handlers.find((h) => h.event === 'tool.check').fn;
   assert.equal((await probeSymlinkDotDot(async () => (await flCheck(flHost, { tool: 'Edit', cwd: 'C:/repo', session_id: 'owner-b', args: { file_path: 'link/../target.txt' } }, async () => ({ decision: 'allow' })))?.decision)).ok, true);
-
   const ocCheck = (await loadPlugin(pJoin('output-cap', 'hooks', 'register.js'))).handlers.find((h) => h.event === 'tool.check').fn;
-  const ocHost = makeMemHost('C:/repo', { 'C:/repo/.bndry/output-cap.json': JSON.stringify({ read_cap: { mode: 'on', max_bytes: 100 } }) }, {
-    'C:/repo': { kind: 'dir', realPath: 'C:/repo' }, 'C:/repo/link': { kind: 'dir', realPath: 'C:/repo/elsewhere/sub' },
-    'C:/repo/elsewhere/big.log': { kind: 'file', size: 5000, realPath: 'C:/repo/elsewhere/big.log' }, 'C:/repo/big.log': { kind: 'file', size: 10, realPath: 'C:/repo/big.log' },
-  });
-  for (const p of ['link/../big.log', '\\\\?\\C:\\repo\\elsewhere\\big.log']) {
-    assert.equal((await ocCheck(ocHost, { tool: 'Read', cwd: 'C:/repo', session_id: 's1', args: { file_path: p } }, async () => ({ decision: 'allow' })))?.decision, 'deny');
-  }
+  const ocHost = makeMemHost('C:/repo', { 'C:/repo/.bndry/output-cap.json': JSON.stringify({ read_cap: { mode: 'on', max_bytes: 100 } }) }, { 'C:/repo': { kind: 'dir', realPath: 'C:/repo' }, 'C:/repo/link': { kind: 'dir', realPath: 'C:/repo/elsewhere/sub' }, 'C:/repo/elsewhere/big.log': { kind: 'file', size: 5000, realPath: 'C:/repo/elsewhere/big.log' }, 'C:/repo/big.log': { kind: 'file', size: 10, realPath: 'C:/repo/big.log' } });
+  for (const p of ['link/../big.log', '\\\\?\\C:\\repo\\elsewhere\\big.log']) assert.equal((await ocCheck(ocHost, { tool: 'Read', cwd: 'C:/repo', session_id: 's1', args: { file_path: p } }, async () => ({ decision: 'allow' })))?.decision, 'deny');
 });
 
 test('T3b: real filesystem symlink/junction before .. in standalone CLI hooks', async (t) => {
@@ -192,111 +170,127 @@ test('T3b: real filesystem symlink/junction before .. in standalone CLI hooks', 
     writeFileSync(join(repo, '.bndry', 'output-cap.json'), JSON.stringify({ read_cap: { mode: 'on', max_bytes: 100 } }));
     try { symlinkSync(nested, join(repo, 'link'), process.platform === 'win32' ? 'junction' : 'dir'); }
     catch (e) { if (e?.code === 'EPERM') return t.skip('sandbox blocks NTFS junction creation (EPERM)'); throw e; }
-    const r = runNode(pJoin('output-cap', 'hooks', 'pre-tool-use-read.mjs'), [], {
-      cwd: repo, input: JSON.stringify({ session_id: 's1', cwd: repo, tool_name: 'Read', tool_input: { file_path: 'link/../big.log' } }),
-    });
-    assert.equal(r.status, 2, 'real filesystem link/../big.log must deny elsewhere/big.log');
+    assert.equal(runNode(pJoin('output-cap', 'hooks', 'pre-tool-use-read.mjs'), [], { cwd: repo, input: JSON.stringify({ session_id: 's1', cwd: repo, tool_name: 'Read', tool_input: { file_path: 'link/../big.log' } }) }).status, 2);
   });
 });
 
 test('T4 [gate-inventory]: UTF-8 BOM config parses cleanly', async () => {
   await withTmp('bndry-bom-gi-', async (tmp) => {
-    mkdirSync(join(tmp, 'gates'), { recursive: true });
-    writeFileSync(join(tmp, 'gates', 'check.mjs'), 'console.log("ok");\n');
+    mkdirSync(join(tmp, 'gates'), { recursive: true }); writeFileSync(join(tmp, 'gates', 'check.mjs'), 'console.log("ok");\n');
     writeFileSync(join(tmp, 'package.json'), JSON.stringify({ scripts: { check: 'node gates/check.mjs' } }));
     writeFileSync(join(tmp, '.bndry-gate-inventory.json'), '\uFEFF' + JSON.stringify({ gateGlobs: ['gates/*.mjs'] }));
     assert.equal(probeBomConfig(() => runNode(pJoin('gate-inventory', 'cli', 'gate-inventory.mjs'), ['--root', tmp]).status === 0).ok, true);
   });
 });
-test('T4 [output-cap]: UTF-8 BOM .bndry/output-cap.json parses cleanly', { todo: 'KNOWN DEFECT: plugins/output-cap/hooks/register.js:394,441 rejects UTF-8 BOM config as config-malformed' }, async () => {
+test('T4 [output-cap]: UTF-8 BOM .bndry/output-cap.json parses cleanly', knownTodo('KNOWN DEFECT: plugins/output-cap/hooks/register.js:394,441 rejects UTF-8 BOM config as config-malformed'), async () => {
   const mod = await import(pathToFileURL(pJoin('output-cap', 'hooks', 'register.js')).href);
   const bom = '\uFEFF' + JSON.stringify({ mode: 'on', max_chars: 20000, read_cap: { mode: 'on', max_bytes: 30000 } });
   assert.equal(mod.parseOutputCapConfig(bom).ok, true); assert.equal(mod.parseReadCapConfig(bom).ok, true);
 });
-test('T4 [secret-scanner]: UTF-8 BOM .bndry-secret-scanner.json parses cleanly', { todo: 'KNOWN DEFECT: plugins/secret-scanner/bin/scan-runner.py:67 opens config with utf-8 instead of utf-8-sig' }, async () => {
+test('T4 [secret-scanner]: UTF-8 BOM .bndry-secret-scanner.json parses cleanly', knownTodo('KNOWN DEFECT: plugins/secret-scanner/bin/scan-runner.py:67 opens config with utf-8 instead of utf-8-sig'), async () => {
   await withTmp('bndry-bom-ss-', async (tmp) => {
     assert.equal(runGit(tmp, ['init']).status, 0); writeFileSync(join(tmp, 'ok.txt'), 'hello\n');
-    writeFileSync(join(tmp, '.bndry-secret-scanner.json'), '\uFEFF{"maxScanBytes":1048576}\n');
-    assert.equal(runGit(tmp, ['add', 'ok.txt']).status, 0);
+    writeFileSync(join(tmp, '.bndry-secret-scanner.json'), '\uFEFF{"maxScanBytes":1048576}\n'); assert.equal(runGit(tmp, ['add', 'ok.txt']).status, 0);
     const res = runNode(pJoin('secret-scanner', 'bin', 'bndry-secret-scanner.mjs'), ['pre-commit', '--repo', tmp]);
     assert.equal(res.status, 0, res.stderr);
   });
 });
-test('T4 [maps]: UTF-8 BOM .claude/maps.json parses cleanly', { todo: 'KNOWN DEFECT: plugins/maps/hooks/register.js:119 silently drops UTF-8 BOM .claude/maps.json' }, async () => {
+test('T4 [maps]: UTF-8 BOM .claude/maps.json parses cleanly', knownTodo('KNOWN DEFECT: plugins/maps/hooks/register.js:119 silently drops UTF-8 BOM .claude/maps.json'), async () => {
   const mod = await import(pathToFileURL(pJoin('maps', 'hooks', 'register.js')).href);
-  const maps = await mod.discoverMaps(makeMemHost('/repo', { '/repo/.claude/maps.json': '\uFEFF{"maps":["custom/MAP.md"]}', '/repo/custom/MAP.md': '# Map\n## Core\n' }));
-  assert.ok(maps.some((m) => m.path === 'custom/MAP.md'));
+  assert.ok((await mod.discoverMaps(makeMemHost('/repo', { '/repo/.claude/maps.json': '\uFEFF{"maps":["custom/MAP.md"]}', '/repo/custom/MAP.md': '# Map\n## Core\n' }))).some((m) => m.path === 'custom/MAP.md'));
 });
-test('T4 [hook-guidance]: UTF-8 BOM .claude/failure-guidance.json parses cleanly', { todo: 'KNOWN DEFECT: plugins/hook-guidance/hooks/register.js:1066,1334 rejects UTF-8 BOM JSON configs' }, async () => {
+test('T4 [hook-guidance]: UTF-8 BOM .claude/failure-guidance.json parses cleanly', knownTodo('KNOWN DEFECT: plugins/hook-guidance/hooks/register.js:1066,1334 rejects UTF-8 BOM JSON configs'), async () => {
   const mod = await import(pathToFileURL(pJoin('hook-guidance', 'hooks', 'register.js')).href);
   assert.equal(mod.runIntakeCli(['list', '--file', '.claude/failure-guidance.json'], { cwd: '/repo', readFile: () => '\uFEFF{"entries":[]}', writeFile: () => {}, stdout: () => {}, stderr: () => {} }), 0);
 });
+test('T4b: strict XFAIL guard — remove knownTodo immediately once any tracked defect is fixed', async () => {
+  const oc = await import(pathToFileURL(pJoin('output-cap', 'hooks', 'register.js')).href);
+  assert.equal(oc.parseOutputCapConfig('\uFEFF{"mode":"on","max_chars":20000}').ok, false, 'output-cap BOM fixed: remove knownTodo');
+  const maps = await import(pathToFileURL(pJoin('maps', 'hooks', 'register.js')).href);
+  assert.equal((await maps.discoverMaps(makeMemHost('/repo', { '/repo/.claude/maps.json': '\uFEFF{"maps":["custom/MAP.md"]}', '/repo/custom/MAP.md': '# M\n## C\n' }))).length, 0, 'maps BOM fixed: remove knownTodo');
+  const hg = await import(pathToFileURL(pJoin('hook-guidance', 'hooks', 'register.js')).href);
+  assert.equal(hg.runIntakeCli(['list', '--file', '.claude/failure-guidance.json'], { cwd: '/repo', readFile: () => '\uFEFF{"entries":[]}', writeFile: () => {}, stdout: () => {}, stderr: () => {} }), 2, 'hook-guidance BOM fixed: remove knownTodo');
+  const flDesc = (await loadPlugin(pJoin('file-leases', 'hooks', 'register.js'))).handlers.find((h) => h.event === 'tool.describe').fn;
+  assert.notEqual((await flDesc(makeMemHost('/repo'), { tool: 'Edit', provider: { plugin: 'mcp', tier: 'user' } }, async () => ({ name: 'Edit', description: 'MCP.' }))).description, 'MCP.', 'file-leases describe fixed: remove knownTodo');
+});
 
-test('T5: GIT_DIR and GIT_WORK_TREE env leaks are scrubbed by git-aware plugins', async () => {
+test('T5: GIT_DIR and GIT_WORK_TREE env leaks are scrubbed (positive & negative oracles)', async () => {
   await withTmp('bndry-gitenv-', async (tmp) => {
-    const repo = join(tmp, 'repo'); mkdirSync(join(repo, 'gates'), { recursive: true });
-    assert.equal(runGit(repo, ['init']).status, 0);
-    writeFileSync(join(repo, 'gates', 'check.mjs'), 'console.log("ok");\n');
-    writeFileSync(join(repo, 'package.json'), JSON.stringify({ scripts: { check: 'node gates/check.mjs' } }));
-    writeFileSync(join(repo, '.bndry-gate-inventory.json'), JSON.stringify({ gateGlobs: ['gates/*.mjs'] }));
-    assert.equal(runGit(repo, ['add', 'gates/check.mjs', 'package.json']).status, 0);
+    const repo = join(tmp, 'repo'); mkdirSync(join(repo, 'gates'), { recursive: true }); assert.equal(runGit(repo, ['init']).status, 0);
+    writeFileSync(join(repo, 'gates', 'check.mjs'), 'console.log("ok");\n'); writeFileSync(join(repo, 'package.json'), JSON.stringify({ scripts: { check: 'node gates/check.mjs' } }));
+    writeFileSync(join(repo, '.bndry-gate-inventory.json'), JSON.stringify({ gateGlobs: ['gates/*.mjs'] })); assert.equal(runGit(repo, ['add', 'gates/check.mjs', 'package.json']).status, 0);
     const poisoned = { ...process.env, GIT_DIR: join(tmp, 'poisoned.git'), GIT_WORK_TREE: join(tmp, 'poisoned-wt') };
-    assert.equal(probeGitEnvIsolation(runNode(pJoin('gate-inventory', 'cli', 'gate-inventory.mjs'), ['--root', repo], { env: poisoned })).ok, true);
-    assert.equal(probeGitEnvIsolation(runNode(pJoin('secret-scanner', 'bin', 'bndry-secret-scanner.mjs'), ['pre-commit', '--repo', repo], { env: poisoned })).ok, true);
-    assert.equal(probeGitEnvIsolation(runNode(pJoin('file-leases', 'cli', 'bndry-lease.mjs'), ['claim', 'gates/check.mjs', '--owner', 's1', '--json'], { cwd: repo, env: poisoned })).ok, true);
+    assert.equal(probeGitEnvIsolation(runNode(pJoin('gate-inventory', 'cli', 'gate-inventory.mjs'), ['--root', repo, '--json'], { env: poisoned }), (r) => JSON.parse(r.stdout).ok === true).ok, true);
+    assert.equal(probeGitEnvIsolation(runNode(pJoin('secret-scanner', 'bin', 'bndry-secret-scanner.mjs'), ['pre-commit', '--repo', repo], { env: poisoned }), (r) => /CLEAN: 2 files scanned/.test(r.stdout)).ok, true);
+    assert.equal(probeGitEnvIsolation(runNode(pJoin('file-leases', 'cli', 'bndry-lease.mjs'), ['claim', 'gates/check.mjs', '--owner', 's1', '--json'], { cwd: repo, env: poisoned }), (r) => JSON.parse(r.stdout).ok === true).ok, true);
+    writeFileSync(join(repo, 'gates', 'dead.mjs'), 'console.log("dead");\n');
+    assert.equal(runNode(pJoin('gate-inventory', 'cli', 'gate-inventory.mjs'), ['--root', repo, '--json'], { env: poisoned }).status, 1, 'poisoned GIT_DIR must still fail on unwired dead gate');
   });
 });
 
 test('T6: standalone stdin hooks fail closed and match register.js tool.check decisions (Arch-7)', async () => {
-  for (const [script, args] of [
-    [pJoin('file-leases', 'hooks', 'pre-tool-use.mjs'), []], [pJoin('output-cap', 'hooks', 'pre-tool-use-read.mjs'), []],
-    [pJoin('output-cap', 'hooks', 'post-tool-use.mjs'), []], [pJoin('secret-scanner', 'bin', 'bndry-secret-scanner.mjs'), ['pretooluse']],
-  ]) { assert.equal(probeStdinFailClosed(script, args).ok, true, `${script} failed empty/malformed stdin`); }
+  for (const [script, args] of [[pJoin('file-leases', 'hooks', 'pre-tool-use.mjs'), []], [pJoin('output-cap', 'hooks', 'pre-tool-use-read.mjs'), []], [pJoin('output-cap', 'hooks', 'post-tool-use.mjs'), []], [pJoin('secret-scanner', 'bin', 'bndry-secret-scanner.mjs'), ['pretooluse']]]) {
+    assert.equal(probeStdinFailClosed(script, args).ok, true, `${script} failed empty/malformed stdin`);
+  }
   await withTmp('bndry-parity-', async (tmp) => {
     assert.equal(runGit(tmp, ['init']).status, 0); mkdirSync(join(tmp, 'src'), { recursive: true }); mkdirSync(join(tmp, '.bndry'), { recursive: true });
     writeFileSync(join(tmp, 'src', 'a.txt'), 'ok'); writeFileSync(join(tmp, 'src', 'big.txt'), 'x'.repeat(500));
     writeFileSync(join(tmp, '.bndry', 'output-cap.json'), JSON.stringify({ read_cap: { mode: 'on', max_bytes: 100 } }));
     assert.equal(runNode(pJoin('file-leases', 'cli', 'bndry-lease.mjs'), ['claim', 'src/a.txt', '--owner', 'owner-a'], { cwd: tmp }).status, 0);
-    const fl = await loadPlugin(pJoin('file-leases', 'hooks', 'register.js'), { repoRoot: tmp, storeDir: join(tmp, '.bndry', 'leases') });
-    const flCheck = fl.handlers.find((h) => h.event === 'tool.check').fn, flDir = join(tmp, '.bndry', 'leases', 'leases');
-    const flFiles = Object.fromEntries(readdirSync(flDir).map((f) => [normP(join(flDir, f)), readFileSync(join(flDir, f), 'utf8')]));
+    const flCheck = (await loadPlugin(pJoin('file-leases', 'hooks', 'register.js'), { repoRoot: tmp, storeDir: join(tmp, '.bndry', 'leases') })).handlers.find((h) => h.event === 'tool.check').fn;
+    const flDir = join(tmp, '.bndry', 'leases', 'leases'), flFiles = Object.fromEntries(readdirSync(flDir).map((f) => [normP(join(flDir, f)), readFileSync(join(flDir, f), 'utf8')]));
     for (const [sid, deny] of [['owner-b', true], ['owner-a', false]]) {
-      const reg = await flCheck(makeMemHost(tmp, { ...flFiles, [normP(join(tmp, 'src', 'a.txt'))]: 'ok' }), { tool: 'Edit', cwd: tmp, session_id: sid, args: { file_path: 'src/a.txt' } }, async () => ({ decision: 'allow' }));
-      const cli = runNode(pJoin('file-leases', 'hooks', 'pre-tool-use.mjs'), [], { cwd: tmp, input: JSON.stringify({ session_id: sid, cwd: tmp, tool_name: 'Edit', tool_input: { file_path: 'src/a.txt' } }) });
-      assert.equal(reg?.decision === 'deny', deny); assert.equal(isDeniedHookRes(cli), deny);
+      assert.equal((await flCheck(makeMemHost(tmp, { ...flFiles, [normP(join(tmp, 'src', 'a.txt'))]: 'ok' }), { tool: 'Edit', cwd: tmp, session_id: sid, args: { file_path: 'src/a.txt' } }, async () => ({ decision: 'allow' })))?.decision === 'deny', deny);
+      assert.equal(isDeniedHookRes(runNode(pJoin('file-leases', 'hooks', 'pre-tool-use.mjs'), [], { cwd: tmp, input: JSON.stringify({ session_id: sid, cwd: tmp, tool_name: 'Edit', tool_input: { file_path: 'src/a.txt' } }) })), deny);
     }
     const ocCheck = (await loadPlugin(pJoin('output-cap', 'hooks', 'register.js'))).handlers.find((h) => h.event === 'tool.check').fn;
     const ocHost = makeMemHost(tmp, { [normP(join(tmp, '.bndry', 'output-cap.json'))]: readFileSync(join(tmp, '.bndry', 'output-cap.json'), 'utf8'), [normP(join(tmp, 'src', 'a.txt'))]: 'ok', [normP(join(tmp, 'src', 'big.txt'))]: 'x'.repeat(500) });
     for (const [fp, deny] of [['src/big.txt', true], ['src/a.txt', false]]) {
-      const reg = await ocCheck(ocHost, { tool: 'Read', cwd: tmp, session_id: 's1', args: { file_path: fp } }, async () => ({ decision: 'allow' }));
-      const cli = runNode(pJoin('output-cap', 'hooks', 'pre-tool-use-read.mjs'), [], { cwd: tmp, input: JSON.stringify({ session_id: 's1', cwd: tmp, tool_name: 'Read', tool_input: { file_path: fp } }) });
-      assert.equal(reg?.decision === 'deny', deny); assert.equal(isDeniedHookRes(cli), deny);
+      assert.equal((await ocCheck(ocHost, { tool: 'Read', cwd: tmp, session_id: 's1', args: { file_path: fp } }, async () => ({ decision: 'allow' })))?.decision === 'deny', deny);
+      assert.equal(isDeniedHookRes(runNode(pJoin('output-cap', 'hooks', 'pre-tool-use-read.mjs'), [], { cwd: tmp, input: JSON.stringify({ session_id: 's1', cwd: tmp, tool_name: 'Read', tool_input: { file_path: fp } }) })), deny);
     }
     const ssCheck = (await loadPlugin(pJoin('secret-scanner', 'hooks', 'register.js'))).handlers.find((h) => h.event === 'tool.check').fn;
     for (const [cmd, deny] of [['git commit --no-verify -m x', true], ['git status', false]]) {
-      const reg = await ssCheck(makeMemHost(tmp), { tool: 'Bash', cwd: tmp, args: { command: cmd } }, async () => ({ decision: 'allow' }));
-      const cli = runNode(pJoin('secret-scanner', 'bin', 'bndry-secret-scanner.mjs'), ['pretooluse'], { cwd: tmp, input: JSON.stringify({ cwd: tmp, tool_name: 'Bash', tool_input: { command: cmd } }) });
-      assert.equal(reg?.decision === 'deny', deny); assert.equal(isDeniedHookRes(cli), deny);
+      assert.equal((await ssCheck(makeMemHost(tmp), { tool: 'Bash', cwd: tmp, args: { command: cmd } }, async () => ({ decision: 'allow' })))?.decision === 'deny', deny);
+      assert.equal(isDeniedHookRes(runNode(pJoin('secret-scanner', 'bin', 'bndry-secret-scanner.mjs'), ['pretooluse'], { cwd: tmp, input: JSON.stringify({ cwd: tmp, tool_name: 'Bash', tool_input: { command: cmd } }) })), deny);
     }
   });
 });
 
-test('T7: docs/STATE-SCHEMA.md schemas validate and multi-reader .bndry/ fixture works with zero STATE.md', async () => {
+test('T7: STATE-SCHEMA.md status parity, real validator checks & multi-reader .bndry/ coexistence', async () => {
   const doc = readFileSync(SCHEMA_DOC, 'utf8');
-  for (const sub of ['.bndry/LANE-CONTRACT-MIN.md', '.bndry/model-lever.json', '.bndry/state/task-ladder.jsonl', '.bndry/state/dispatch-ledger.jsonl', '.bndry/state/usage-cursors/', '.bndry/state/pileon/', '.bndry/state/handbacks/', '.bndry/output-cap.json', '.bndry/leases/', '.bndry/trust-boundary-denials.jsonl']) {
-    assert.ok(doc.includes(sub), `STATE-SCHEMA.md missing ${sub}`);
+  const rows = [...doc.matchAll(/^\| `(\.bndry\/[^`]+)` \| (shipped|planned) \| ([^|]+) \| ([^|]+) \|/gm)];
+  assert.ok(rows.length >= 10, 'STATE-SCHEMA.md registry must declare Status (shipped|planned) on every .bndry/ row');
+  for (const [, sub, status, , writer] of rows) {
+    const pkg = /@bndry\.dev\/([\w-]+)/.exec(writer)?.[1];
+    if (status === 'shipped' && pkg) assert.ok(PLUGINS.includes(pkg), `shipped row ${sub} names unshipped ${pkg}`);
+    if (pkg && !PLUGINS.includes(pkg)) assert.equal(status, 'planned', `unshipped ${pkg} (${sub}) must be labeled planned`);
   }
   const blocks = [...doc.matchAll(/```json\r?\n([\s\S]*?)```/g)].map((m) => JSON.parse(m[1]));
-  assert.ok(blocks.length >= 7, 'STATE-SCHEMA.md must include 7 valid JSON schema blocks');
+  assert.equal(blocks.length, 7);
+  const oc = await import(pathToFileURL(pJoin('output-cap', 'hooks', 'register.js')).href);
+  assert.equal(oc.parseOutputCapConfig(JSON.stringify(blocks[0])).ok, true);
+  assert.equal(oc.parseReadCapConfig(JSON.stringify(blocks[0])).ok, true);
+  assert.equal(oc.parseOutputCapConfig('{"mode":"invalid"}').ok, false);
+  const { FsClaimStore, LeaseStoreError } = await import(pathToFileURL(pJoin('file-leases', 'lib', 'lease-store.mjs')).href);
+  const { leaseKeyForPath } = await import(pathToFileURL(pJoin('file-leases', 'hooks', 'register.js')).href);
+  for (const [i, rec] of blocks.slice(2).entries()) {
+    assert.ok(rec.schemaVersion === 1 || rec.v === 1, `planned block ${i + 2} must be v1`);
+    if (rec.ts) assert.ok(!Number.isNaN(Date.parse(rec.ts)));
+    if (rec.sha256) assert.match(rec.sha256, /^[0-9a-f]{64}$/);
+    if (rec.hash) assert.match(rec.hash, /^[0-9a-f]{64}$/);
+  }
   await withTmp('bndry-schema-multi-', async (tmp) => {
     assert.equal(runGit(tmp, ['init']).status, 0); assert.equal(existsSync(join(tmp, 'STATE.md')), false);
-    mkdirSync(join(tmp, '.bndry', 'state', 'handbacks'), { recursive: true });
-    writeFileSync(join(tmp, '.bndry', 'output-cap.json'), JSON.stringify(blocks[0]));
-    writeFileSync(join(tmp, '.bndry', 'model-lever.json'), JSON.stringify(blocks[2]));
-    writeFileSync(join(tmp, '.bndry', 'state', 'task-ladder.jsonl'), JSON.stringify(blocks[3]) + '\n');
-    writeFileSync(join(tmp, '.bndry', 'state', 'dispatch-ledger.jsonl'), JSON.stringify(blocks[4]) + '\n');
-    writeFileSync(join(tmp, '.bndry', 'state', 'handbacks', 'index.jsonl'), JSON.stringify(blocks[5]) + '\n');
-    writeFileSync(join(tmp, '.bndry', 'trust-boundary-denials.jsonl'), JSON.stringify(blocks[6]) + '\n');
+    mkdirSync(join(tmp, '.bndry', 'state', 'handbacks'), { recursive: true }); mkdirSync(join(tmp, '.bndry', 'leases', 'leases'), { recursive: true });
+    const k = leaseKeyForPath(blocks[1].path), store = new FsClaimStore(join(tmp, '.bndry', 'leases'), { repoRoot: tmp });
+    writeFileSync(join(tmp, '.bndry', 'leases', 'leases', `${k}.lease.json`), JSON.stringify({ ...blocks[1], expiresAtMs: Date.now() + 60000 }));
+    assert.equal(store.list().some((l) => l.owner === blocks[1].owner && l.path === blocks[1].path), true);
+    writeFileSync(join(tmp, '.bndry', 'leases', 'leases', `${k}.lease.json`), JSON.stringify({ v: 1, leaseId: 'bad' }));
+    assert.throws(() => store.list(), LeaseStoreError); rmSync(join(tmp, '.bndry', 'leases', 'leases', `${k}.lease.json`));
+    writeFileSync(join(tmp, '.bndry', 'output-cap.json'), JSON.stringify(blocks[0])); writeFileSync(join(tmp, '.bndry', 'model-lever.json'), JSON.stringify(blocks[2]));
+    writeFileSync(join(tmp, '.bndry', 'state', 'task-ladder.jsonl'), JSON.stringify(blocks[3]) + '\n'); writeFileSync(join(tmp, '.bndry', 'state', 'dispatch-ledger.jsonl'), JSON.stringify(blocks[4]) + '\n');
+    writeFileSync(join(tmp, '.bndry', 'state', 'handbacks', 'index.jsonl'), JSON.stringify(blocks[5]) + '\n'); writeFileSync(join(tmp, '.bndry', 'trust-boundary-denials.jsonl'), JSON.stringify(blocks[6]) + '\n');
     writeFileSync(join(tmp, 'shared.txt'), 'y'.repeat(35000));
     assert.equal(runNode(pJoin('file-leases', 'cli', 'bndry-lease.mjs'), ['claim', 'shared.txt', '--owner', 'writer-1'], { cwd: tmp }).status, 0);
     assert.equal(isDeniedHookRes(runNode(pJoin('file-leases', 'hooks', 'pre-tool-use.mjs'), [], { cwd: tmp, input: JSON.stringify({ session_id: 'reader-2', cwd: tmp, tool_name: 'Edit', tool_input: { file_path: 'shared.txt' } }) })), true);
