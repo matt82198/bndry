@@ -24,8 +24,9 @@ export function isSubagentPayload(p) {
   return tp != null && (typeof tp !== 'string' || !tp.trim() || /(?:^|[\\/])(?:subagents[\\/])?agent-[^\\/]+\.jsonl$/i.test(tp));
 }
 export function parseLifecycleConfig(rawText) {
-  if (typeof rawText !== 'string' || !rawText.trim()) return { ok: false, message: 'config is empty' };
-  let parsed; try { parsed = JSON.parse(rawText); } catch (e) { return { ok: false, message: `invalid JSON (${String(e?.message ?? e).replace(/[\r\n]+/g, ' ')})` }; }
+  const clean = typeof rawText === 'string' ? rawText.replace(/^\uFEFF/, '') : '';
+  if (!clean.trim()) return { ok: false, message: 'config is empty' };
+  let parsed; try { parsed = JSON.parse(clean); } catch (e) { return { ok: false, message: `invalid JSON (${String(e?.message ?? e).replace(/[\r\n]+/g, ' ')})` }; }
   if (!isObj(parsed)) return { ok: false, message: 'config root must be a JSON object' };
   const out = { ...DEFAULT_CONFIG };
   for (const [k, v] of Object.entries(parsed)) {
@@ -155,7 +156,7 @@ async function checkSendMessage($, cwd, event, args, subagent, nowMs, sendCache)
   const decPath = joinP(cwd, '.bndry/state/pileon/decisions.jsonl'), decRd = await readVia($, decPath);
   if (decRd.status === 'error') return `BLOCKED (lane-lifecycle): pile-on decision log unreadable.${laneNote}`;
   let prior = sendCache.get(id) ?? null;
-  if (decRd.status === 'ok') for (const l of decRd.text.split(/\r?\n/)) { if (!l.trim()) continue; try { const r = JSON.parse(l); if (r?.target === id && Number.isFinite(r.sendMs)) prior = r; } catch { return `BLOCKED (lane-lifecycle): pile-on decision log corrupt.${laneNote}`; } }
+  if (decRd.status === 'ok') for (const l of decRd.text.replace(/^\uFEFF/, '').split(/\r?\n/)) { if (!l.trim()) continue; try { const r = JSON.parse(l); if (r?.target === id && Number.isFinite(r.sendMs)) prior = r; } catch { return `BLOCKED (lane-lifecycle): pile-on decision log corrupt.${laneNote}`; } }
   const bytes = Number(tSt.stat.size ?? UTF8_ENC.encode(tRd.text).length), drainedMs = Math.max(cls.lastMs, Number(tSt.stat.mtimeMs ?? 0));
   if (prior && bytes <= prior.bytes && prior.sendMs >= drainedMs) return `BLOCKED (lane-lifecycle): target ${id} has an undrained prior SendMessage; wait for SubagentHandback or a transcript write.${laneNote}`;
   if (cls.state !== 'finished') { const rec = { ts: new Date(nowMs).toISOString(), target: id, sendMs: nowMs, bytes }, wr = await $.fs.write(decPath, appendLine(decRd, rec)); if (isBadEnv(wr)) return `BLOCKED (lane-lifecycle): failed to record SendMessage state.${laneNote}`; sendCache.set(id, rec); }

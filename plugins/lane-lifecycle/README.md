@@ -24,7 +24,7 @@ claude plugin marketplace add matt82198/bndry
 claude plugin install lane-lifecycle@bndry --scope user
 ```
 
-Restart Claude Code after installing. `@bndry.dev/lane-lifecycle` is not published on npm yet; install from the `bndry` marketplace above or load a checkout directly with `claude --plugin-dir ./plugins/lane-lifecycle`.
+Restart Claude Code after installing. Marketplace install above requires this PR to merge to `main` first; before merge (or before the first npm release of `@bndry.dev/lane-lifecycle`), load a local checkout directly with `claude --plugin-dir ./plugins/lane-lifecycle`.
 
 ## Validate and test
 
