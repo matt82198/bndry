@@ -8,14 +8,23 @@ Fail-closed test-runner isolation for Claude Code and local/CI test suites. Node
 - **Home tripwire.** Hashes a configurable list of real-home paths before and after the run (defaults: `~/.claude/settings.json`, `~/.claude/settings.local.json`, `~/.claude/CLAUDE.md`, `~/.gitconfig`, `~/.config/git`). Volatile live-session state under `~/.claude` (such as `projects/` transcripts and `todos/`) is not watched by default so tests run cleanly inside an active Claude Code session. Any difference between the before and after snapshots (created, modified, deleted, or re-typed watched entries remaining after the command exits) fails the run and names the changed path; transient writes reverted before exit are not observable by before/after hashing.
 - **Remote tripwire.** Resolves all configured fetch and push URLs (`git remote get-url --all` and `--push --all`) for `<remote>` (default: `origin`), scrubs inherited `GIT_DIR`/`GIT_WORK_TREE`/`GIT_INDEX_FILE` overrides, and runs `git ls-remote --refs` against those retained baseline destinations before and after the run. Any ref difference (`refs/heads/*`, `refs/tags/*`) between the two snapshots or any change to the remote's configured URLs fails the run; transient ref changes created and deleted before exit leave identical snapshots and are not detected. When no remote is configured, this check explicitly prints `SKIPPED` rather than silently passing.
 - **Fail closed.** If a tripwire cannot read its own baseline (for example, an unreadable watched file or an unreachable configured remote), the wrapper fails the run before executing the test command.
-- **Prompt guidance (`tool.describe`).** Steers shell and delegation tools to wrap test commands with `bndry-test-isolation -- <command>`.
+- **Prompt guidance (`tool.describe`).** Steers shell and delegation tools to wrap test commands with this CLI (`node <path to the CLI> -- <command>`, or `bndry-test-isolation -- <command>` when it is on `PATH`).
 
 ## Usage
 
+The npm package is not published yet, and the marketplace install does not put a `bndry-test-isolation` command on `PATH`, so run the CLI with `node`.
+
+After the marketplace install, from your project directory (use `$CLAUDE_CONFIG_DIR` instead of `$HOME/.claude` if you set it):
+
 ```bash
-bndry-test-isolation -- npm test
-bndry-test-isolation -- node --test
-bndry-test-isolation --watch .npmrc,.gitconfig -- pytest
+node "$HOME/.claude/plugins/marketplaces/bndry/plugins/test-isolation/cli/bndry-test-isolation.mjs" -- npm test
+node "$HOME/.claude/plugins/marketplaces/bndry/plugins/test-isolation/cli/bndry-test-isolation.mjs" --watch .npmrc,.gitconfig -- pytest
+```
+
+From the root of a checkout of this repository:
+
+```bash
+node plugins/test-isolation/cli/bndry-test-isolation.mjs -- node --test
 ```
 
 Options before `--`:

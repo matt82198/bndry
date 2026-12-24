@@ -1211,3 +1211,97 @@ test("T19: Windows shim lookup resolves extensionless path-qualified commands li
     rmDir(tmp);
   }
 });
+
+test("T20: every README Usage command launches the CLI without a bin on PATH (checkout and marketplace layouts)", () => {
+  const readme = fs.readFileSync(path.join(PKG_DIR, "README.md"), "utf8");
+  const usage = /^## Usage\r?\n([\s\S]*?)^## /m.exec(readme)?.[1] ?? "";
+  const commands = [...usage.matchAll(/^```bash\r?\n([\s\S]*?)^```/gm)]
+    .flatMap((block) => block[1].split(/\r?\n/))
+    .filter((line) => line.trim() !== "");
+  assert.ok(commands.length > 0, "Usage must document at least one command");
+
+  const tmp = makeTempDir("bndry-iso-t20-");
+  const fakeHome = path.join(tmp, "home");
+  const checkout = path.join(tmp, "checkout");
+  const nonGitDir = path.join(tmp, "not-a-repo");
+  for (const root of [checkout, path.join(fakeHome, ".claude", "plugins", "marketplaces", "bndry")]) {
+    fs.cpSync(path.join(PKG_DIR, "cli"), path.join(root, "plugins", "test-isolation", "cli"), { recursive: true });
+  }
+  fs.mkdirSync(nonGitDir, { recursive: true });
+
+  try {
+    for (const line of commands) {
+      const [program, ...tokens] = (line.match(/"[^"]*"|\S+/g) ?? []).map((t) =>
+        t.replace(/^"|"$/g, "").replace("$HOME", fakeHome),
+      );
+      const sep = tokens.indexOf("--");
+      assert.notEqual(sep, -1, `documented command needs "--": ${line}`);
+      const probe = [
+        ...tokens.slice(0, sep),
+        "--profile-dir", fakeHome,
+        "--repo", nonGitDir,
+        "--",
+        process.execPath, "-e", "process.exit(7)",
+      ];
+      const env = cleanTestEnv();
+      const pathKey = Object.keys(env).find((k) => k.toUpperCase() === "PATH") ?? "PATH";
+      // Drop any directory that already holds the bin (a global or linked install); keep git reachable.
+      env[pathKey] = (env[pathKey] ?? "")
+        .split(path.delimiter)
+        .filter((dir) => !["", ".cmd"].some((ext) => fs.existsSync(path.join(dir, `bndry-test-isolation${ext}`))))
+        .join(path.delimiter);
+      const res = spawnSync(program === "node" ? process.execPath : program, probe, {
+        cwd: checkout,
+        env,
+        encoding: "utf8",
+        timeout: 30_000,
+      });
+      assert.equal(res.status, 7, `documented command must run: ${line}\n${res.error?.message ?? res.stderr}`);
+    }
+  } finally {
+    rmDir(tmp);
+  }
+});
+
+test("T21: fails closed when the home tripwire cannot re-read its snapshot after the run", () => {
+  const tmp = makeTempDir("bndry-iso-t21-");
+  const fakeHome = path.join(tmp, "real-home");
+  const nonGitDir = path.join(tmp, "not-a-repo");
+  fs.mkdirSync(fakeHome, { recursive: true });
+  fs.mkdirSync(nonGitDir, { recursive: true });
+
+  try {
+    const res = runCli([
+      "--profile-dir", fakeHome,
+      "--repo", nonGitDir,
+      "--",
+      process.execPath, "-e", `require('node:fs').rmSync(${JSON.stringify(fakeHome)}, { recursive: true })`,
+    ]);
+    assertFailedClosedExit(res, "post-run home snapshot");
+    assert.match(res.stderr, /FAIL-CLOSED: home-tripwire baseline error: --profile-dir is not accessible/);
+  } finally {
+    rmDir(tmp);
+  }
+});
+
+test("T22: fails closed when the remote tripwire cannot re-read refs after the run", () => {
+  const tmp = makeTempDir("bndry-iso-t22-");
+  const fakeHome = path.join(tmp, "real-home");
+  fs.mkdirSync(fakeHome, { recursive: true });
+
+  try {
+    const { bareDir, workDir } = setupBareAndClone(tmp);
+    const res = runCli([
+      "--profile-dir", fakeHome,
+      "--repo", workDir,
+      "--",
+      process.execPath, "-e",
+      `require('node:fs').renameSync(${JSON.stringify(bareDir)}, ${JSON.stringify(`${bareDir}.gone`)})`,
+    ]);
+    assert.equal(fs.existsSync(`${bareDir}.gone`), true, "child must have moved the remote away");
+    assertFailedClosedExit(res, "post-run remote probe");
+    assert.match(res.stderr, /FAIL-CLOSED: remote-tripwire: cannot read refs from 'origin'/);
+  } finally {
+    rmDir(tmp);
+  }
+});
