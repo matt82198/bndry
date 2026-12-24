@@ -1,0 +1,12 @@
+{
+  "name": "test-isolation",
+  "version": "0.1.0",
+  "license": "MIT",
+  "description": "Fail-closed test-runner isolation for Claude Code: throwaway HOME/git config, real-home hash tripwire, and git remote-refs tripwire. Zero runtime dependencies; plugin hooks make no network calls.",
+  "network": {
+    "hosts": []
+  },
+  "author": {
+    "name": "Matt Culliton"
+  }
+}
