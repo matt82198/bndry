@@ -7,7 +7,7 @@ Run commands from the repository root. The examples use `output-cap`. Substitute
 - **Severity:** P1
 - **Invariant:** Block only a reproducible defect in supported use. Cite the file and line, command or input, expected result and actual result.
 - **Risk:** Speculative blockers delay fixes for users.
-- **Safe Path:** Report missing evidence as unverified. Keep style, dependency suggestions and attacks requiring local admin or a hostile filesystem as follow-ups. A false README claim that breaks a documented workflow counts as a defect.
+- **Safe Path:** Replay the reported command at the PR head with the same input. Expect the same failure or mark it unverified. Keep style, dependency suggestions and attacks requiring local admin or a hostile filesystem as follow-ups. A false README claim that breaks a documented workflow counts as a defect.
 
 ## [R-FAIL-CLOSED] Fail closed.
 - **Scope:** `**/*`
@@ -68,7 +68,9 @@ Run commands from the repository root. The examples use `output-cap`. Substitute
 - **Invariant:** Document default-on `tool.describe` hints, affected tools and any opt-out. Changes during a session must be documented and opt-in or off by default.
 - **Risk:** Changing descriptions mid-session can invalidate cached prompts.
 - **Safe Path:** Run `git grep -n -E 'tool\.describe|describeTools' -- plugins/output-cap` and `claude plugin test plugins/output-cap`.
-  Check a core tool with default settings and again with the documented opt-out. Expect the documented default behavior and the original description when hints are disabled.
+  With defaults, `node --test --test-name-pattern="wires tool.describe" plugins/output-cap/output-cap.test.mjs` must report 1 pass and 0 failures for hints on core Bash and Read.
+  With the opt-out, `node --test --test-name-pattern="tool.describe hints disclose" plugins/output-cap/output-cap.test.mjs` must report 1 pass and 0 failures for no description handler with `describeTools: false`.
+  For other plugins, select the corresponding tests by name. Zero matches do not verify a setting.
   A static load-time hint alone does not show a mid-session change. If tests omit a case, verify it directly or mark it unverified.
 
 ## [R-TESTS] Tests run and prove behavior.
@@ -78,7 +80,7 @@ Run commands from the repository root. The examples use `output-cap`. Substitute
 - **Risk:** A passing package script can omit an entire suite.
 - **Safe Path:** Compare `git ls-files 'plugins/output-cap/*.test.*' 'tests/output-cap.test.*'` with the executed suites in root `npm test` and, if defined, `npm --prefix plugins/output-cap test`.
   For `.test.ts`, check the root runner and run `claude plugin test plugins/output-cap`. Require actual case counts and passing results.
-  The Claude runner supplies `claude-code/testing`. Check that runner before reporting a missing dependency. Run the regression case with and without the fix.
+  If `git grep -n claude-code/testing -- plugins/output-cap/output-cap.test.ts` shows the import and the Claude run passes that file, the import resolves there. Run the regression case with and without the fix.
 
 ## [R-SECRETS] No personal paths, no secrets.
 - **Scope:** `**/*`
