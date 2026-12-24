@@ -38,6 +38,11 @@
       "name": "output-cap",
       "source": "./plugins/output-cap",
       "description": "Lossless PostToolUse shell output capping with SHA-256 verified disk archives, PreToolUse Read size guard, and deterministic session A/B bucketing."
+    },
+    {
+      "name": "lane-lifecycle",
+      "source": "./plugins/lane-lifecycle",
+      "description": "Caps subagent context and turn burn (100k Haiku watchdog), blocks subagent Monitor stalls, and prevents undrained SendMessage pile-ons."
     }
   ],
   "metadata": {
