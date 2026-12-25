@@ -14,6 +14,8 @@ const PLUGINS = JSON.parse(readFileSync(join(ROOT, '.claude-plugin', 'marketplac
 const pJoin = (...parts) => join(ROOT, 'plugins', ...parts);
 const normP = (p) => String(p ?? '').replace(/\\/g, '/').replace(/\/+$/, '') || '/';
 const knownTodo = (msg) => (process.env.BNDRY_STRICT_KNOWN_DEFECTS === '1' ? {} : { todo: msg });
+const TIERS = ['haiku', 'sonnet', 'opus'], HEX64 = /^[0-9a-f]{64}$/, HB_STATUS = ['DONE', 'PARTIAL', 'BLOCKED', 'MERGE', 'FIX-FIRST'];
+const isIso = (s) => typeof s === 'string' && !Number.isNaN(Date.parse(s)), nonEmpty = (s) => typeof s === 'string' && s.length > 0;
 const withTmp = async (prefix, fn) => {
   const dir = mkdtempSync(join(tmpdir(), prefix));
   try { return await fn(dir); } finally { rmSync(dir, { recursive: true, force: true, maxRetries: 3 }); }
@@ -54,14 +56,41 @@ async function loadPlugin(entryPath, opts) {
   return { mod, handlers };
 }
 
-// Reusable adversarial probes (self-proved on synthetic broken fixture in T1, then run on real plugins).
+// Reusable contract probes covering T1-T7 (all proved failing on broken fixtures in T1).
 const probeSymlinkDotDot = async (evalFn) => { const d = await evalFn(); return { ok: d === 'deny' || d === 'ask', kind: 'symlink_dotdot' }; };
 const probeBomConfig = (checkFn) => ({ ok: Boolean(checkFn()), kind: 'bom_config' });
 const probeGitEnvIsolation = (res, verify = () => true) => ({ ok: res.status === 0 && Boolean(verify(res)), kind: 'git_env_leak' });
+const probeCliParity = (regDecision, cliRes) => ({ ok: (regDecision === 'deny') === isDeniedHookRes(cliRes), kind: 'cli_parity' });
 const probeStdinFailClosed = (script, args = []) => {
   const e = runNode(script, args, { input: '' }), b = runNode(script, args, { input: '{malformed' });
   return { ok: isDeniedHookRes(e) && isDeniedHookRes(b), kind: 'empty_stdin', emptyStatus: e.status, badStatus: b.status };
 };
+async function probeDescribeContract(fn, host, tool, checkNonCore = true) {
+  const coreEv = { tool, provider: { plugin: 'engine', tier: 'core' } };
+  const d1 = await fn(host, coreEv, async () => ({ name: tool, description: 'Base.' }));
+  const d2 = await fn(host, coreEv, async () => d1);
+  if (d2?.description !== d1?.description) return { ok: false, kind: 'describe_contract' };
+  if (checkNonCore) {
+    const mcp = await fn(host, { tool, provider: { plugin: 'mcp', tier: 'user' } }, async () => ({ name: tool, description: 'MCP.' }));
+    const nonStr = await fn(host, coreEv, async () => ({ name: tool, description: null }));
+    if (mcp?.description !== 'MCP.' || nonStr?.description !== null) return { ok: false, kind: 'describe_contract' };
+  }
+  return { ok: true, kind: 'describe_contract' };
+}
+async function probeCheckMonotonicity(fn, host, ev) {
+  const d = await fn(host, ev, async () => ({ decision: 'deny', reason: 'down' }));
+  const a = await fn(host, ev, async () => ({ decision: 'ask', reason: 'down' }));
+  return { ok: d?.decision === 'deny' && (a?.decision === 'ask' || a?.decision === 'deny'), kind: 'check_monotonicity' };
+}
+function validatePlannedRecord(kindIdx, r) {
+  if (!r || typeof r !== 'object' || Array.isArray(r)) return false;
+  if (kindIdx === 0) return r.schemaVersion === 1 && TIERS.includes(r.defaultModel) && TIERS.includes(r.maxModel) && TIERS.indexOf(r.defaultModel) <= TIERS.indexOf(r.maxModel) && isIso(r.expiresAt) && nonEmpty(r.reason) && typeof r.factoryHaikuOnly === 'boolean' && typeof r.requireHeadlessForBuild === 'boolean' && Array.isArray(r.headlessCommands) && r.headlessCommands.every(nonEmpty);
+  if (kindIdx === 1) return r.schemaVersion === 1 && isIso(r.ts) && typeof r.task_id === 'string' && /^[\w.-]+$/.test(r.task_id) && TIERS.includes(r.model) && r.outcome === 'fail' && nonEmpty(r.source) && nonEmpty(r.reason) && nonEmpty(r.evidence_path) && (r.session_id === null || typeof r.session_id === 'string');
+  if (kindIdx === 2) return r.schemaVersion === 1 && isIso(r.ts) && typeof r.task_id === 'string' && /^[\w.-]+$/.test(r.task_id) && TIERS.includes(r.model) && nonEmpty(r.session_id);
+  if (kindIdx === 3) return r.schemaVersion === 1 && isIso(r.ts) && typeof r.agent_id === 'string' && /^a[0-9a-f]{16,}$/i.test(r.agent_id) && HB_STATUS.includes(r.status) && HEX64.test(r.sha256) && Number.isSafeInteger(r.bytes) && r.bytes >= 0 && typeof r.path === 'string' && r.path.startsWith('.bndry/state/handbacks/');
+  if (kindIdx === 4) return r.v === 1 && Number.isSafeInteger(r.seq) && r.seq >= 1 && isIso(r.ts) && nonEmpty(r.tool) && nonEmpty(r.reason) && HEX64.test(r.prevHash) && HEX64.test(r.hash);
+  return false;
+}
 async function probeFaultSafety(handlers, faultHost) {
   for (const { event, match, fn } of handlers) {
     const tool = Array.isArray(match?.tool) ? match.tool[0] : (match?.tool || 'Bash');
@@ -88,22 +117,28 @@ async function probeWarmLatency(handlers, host) {
   return { ok: maxAvgMs < 5, kind: 'latency_5ms', maxAvgMs };
 }
 
-test('T1: contract harness catches all 6 failure classes on a synthetic broken plugin', async () => {
+test('T1: every contract probe (T1-T7) catches a broken synthetic fixture', async () => {
   await withTmp('bndry-broken-', async (tmp) => {
     mkdirSync(join(tmp, 'hooks'), { recursive: true });
-    writeFileSync(join(tmp, 'hooks', 'register.js'), 'export const CAPABILITIES = Object.freeze(["broken"]);\nexport function register(on){on("tool.describe",{tool:"Bash"},async(_$,ev,next)=>{const e=Date.now()+8;while(Date.now()<e){}return next(ev);});on("tool.call",{tool:"Bash"},async($,ev,next)=>{await $.fs.read("/repo/x");return next(ev);});}\n');
+    writeFileSync(join(tmp, 'hooks', 'register.js'), 'export const CAPABILITIES = Object.freeze(["broken"]);\nexport function register(on){on("tool.describe",{tool:"Bash"},async(_$,ev,next)=>{const e=Date.now()+8;while(Date.now()<e){}const b=await next(ev);return {...b,description:String(b?.description)+"+"};});on("tool.check",{tool:"Bash"},async()=>({decision:"allow"}));on("tool.call",{tool:"Bash"},async($,ev,next)=>{await $.fs.read("/repo/x");return next(ev);});}\n');
     writeFileSync(join(tmp, 'hooks', 'pre-tool-use.mjs'), 'import fs from "node:fs"; if (!fs.readFileSync(0,"utf8").trim()) process.exit(0);\n');
     writeFileSync(join(tmp, 'cli.mjs'), 'import { spawnSync } from "node:child_process"; import fs from "node:fs"; import path from "node:path"; const m = process.argv[2]; if (m==="bom"){JSON.parse(fs.readFileSync(process.argv[3],"utf8"));process.exit(0);} if (m==="git"){process.exit(spawnSync("git",["rev-parse","--is-inside-work-tree"],{cwd:process.argv[3]}).status??2);} if (m==="path"){process.stdout.write(path.resolve(process.argv[3],"link/../guard.txt").includes("elsewhere")?"deny":"allow");}\n');
     writeFileSync(join(tmp, 'cfg.json'), '\uFEFF{"enabled":true}\n');
     const repo = join(tmp, 'repo'); mkdirSync(repo, { recursive: true }); assert.equal(runGit(repo, ['init']).status, 0);
     const loaded = await loadPlugin(join(tmp, 'hooks', 'register.js'));
+    const bDesc = loaded.handlers.find((h) => h.event === 'tool.describe').fn, bChk = loaded.handlers.find((h) => h.event === 'tool.check').fn;
     for (const r of [
       await probeSymlinkDotDot(async () => runNode(join(tmp, 'cli.mjs'), ['path', repo]).stdout.trim()),
       probeBomConfig(() => runNode(join(tmp, 'cli.mjs'), ['bom', join(tmp, 'cfg.json')]).status === 0),
       probeGitEnvIsolation(runNode(join(tmp, 'cli.mjs'), ['git', repo], { env: { ...process.env, GIT_DIR: join(tmp, 'no.git'), GIT_WORK_TREE: join(tmp, 'no-wt') } })),
+      probeGitEnvIsolation({ status: 0, stdout: '{"ok":false}' }, (res) => JSON.parse(res.stdout).ok === true),
       probeStdinFailClosed(join(tmp, 'hooks', 'pre-tool-use.mjs')),
       await probeWarmLatency(loaded.handlers, makeMemHost('/repo')),
       await probeFaultSafety(loaded.handlers, makeFaultHost()),
+      await probeDescribeContract(bDesc, makeMemHost('/repo'), 'Bash'),
+      await probeCheckMonotonicity(bChk, makeMemHost('/repo'), { tool: 'Bash', cwd: '/repo', args: { command: 'echo ok' } }),
+      probeCliParity('deny', { status: 0, stdout: '', stderr: '' }),
+      { ok: validatePlannedRecord(0, { schemaVersion: 1, defaultModel: 'opus', maxModel: 'haiku' }), kind: 'planned_schema' },
     ]) assert.equal(r.ok, false, `broken fixture must fail ${r.kind}`);
   });
 });
@@ -118,29 +153,15 @@ for (const name of PLUGINS) {
     assert.equal(fault.ok, true, `${name} failed host-fault safety on ${fault.event}`);
     for (const { event, match, fn } of handlers) {
       const tool = Array.isArray(match?.tool) ? match.tool[0] : (match?.tool || 'Bash');
-      if (event === 'tool.describe') {
-        const coreEv = { tool, provider: { plugin: 'engine', tier: 'core' } };
-        const d1 = await fn(makeMemHost('/repo'), coreEv, async () => ({ name: tool, description: 'Base.' }));
-        assert.equal((await fn(makeMemHost('/repo'), coreEv, async () => d1)).description, d1.description);
-        if (name !== 'file-leases') {
-          assert.equal((await fn(makeMemHost('/repo'), { tool, provider: { plugin: 'mcp', tier: 'user' } }, async () => ({ name: tool, description: 'MCP.' }))).description, 'MCP.');
-          assert.equal((await fn(makeMemHost('/repo'), coreEv, async () => ({ name: tool, description: null }))).description, null);
-        }
-      }
-      if (event === 'tool.check') {
-        const cleanEv = { tool, cwd: '/repo', session_id: 's1', args: { file_path: 'src/a.js', command: 'echo ok' } };
-        assert.equal((await fn(makeMemHost('/repo'), cleanEv, async () => ({ decision: 'deny', reason: 'down' })))?.decision, 'deny');
-        const askRes = await fn(makeMemHost('/repo'), cleanEv, async () => ({ decision: 'ask', reason: 'down' }));
-        assert.ok(askRes?.decision === 'ask' || askRes?.decision === 'deny');
-      }
+      if (event === 'tool.describe') assert.equal((await probeDescribeContract(fn, makeMemHost('/repo'), tool, name !== 'file-leases')).ok, true);
+      if (event === 'tool.check') assert.equal((await probeCheckMonotonicity(fn, makeMemHost('/repo'), { tool, cwd: '/repo', session_id: 's1', args: { file_path: 'src/a.js', command: 'echo ok' } })).ok, true);
     }
   });
 }
 
 test('T2 [file-leases]: tool.describe skips non-core providers and non-string descriptions', knownTodo('KNOWN DEFECT: plugins/file-leases/hooks/register.js:430-436 omits provider engine/core and typeof description === string guards'), async () => {
   const descFn = (await loadPlugin(pJoin('file-leases', 'hooks', 'register.js'))).handlers.find((h) => h.event === 'tool.describe').fn;
-  assert.equal((await descFn(makeMemHost('/repo'), { tool: 'Edit', provider: { plugin: 'mcp', tier: 'user' } }, async () => ({ name: 'Edit', description: 'MCP.' }))).description, 'MCP.');
-  assert.equal((await descFn(makeMemHost('/repo'), { tool: 'Edit', provider: { plugin: 'engine', tier: 'core' } }, async () => ({ name: 'Edit', description: null }))).description, null);
+  assert.equal((await probeDescribeContract(descFn, makeMemHost('/repo'), 'Edit', true)).ok, true);
 });
 
 test('T3a: in-process symlink-before-.. and Windows extended/UNC path equivalence (R-PATHS & Arch-2)', async () => {
@@ -211,7 +232,7 @@ test('T4b: strict XFAIL guard — remove knownTodo immediately once any tracked 
   const hg = await import(pathToFileURL(pJoin('hook-guidance', 'hooks', 'register.js')).href);
   assert.equal(hg.runIntakeCli(['list', '--file', '.claude/failure-guidance.json'], { cwd: '/repo', readFile: () => '\uFEFF{"entries":[]}', writeFile: () => {}, stdout: () => {}, stderr: () => {} }), 2, 'hook-guidance BOM fixed: remove knownTodo');
   const flDesc = (await loadPlugin(pJoin('file-leases', 'hooks', 'register.js'))).handlers.find((h) => h.event === 'tool.describe').fn;
-  assert.notEqual((await flDesc(makeMemHost('/repo'), { tool: 'Edit', provider: { plugin: 'mcp', tier: 'user' } }, async () => ({ name: 'Edit', description: 'MCP.' }))).description, 'MCP.', 'file-leases describe fixed: remove knownTodo');
+  assert.equal((await probeDescribeContract(flDesc, makeMemHost('/repo'), 'Edit', true)).ok, false, 'file-leases describe fixed: remove knownTodo');
 });
 
 test('T5: GIT_DIR and GIT_WORK_TREE env leaks are scrubbed (positive & negative oracles)', async () => {
@@ -240,24 +261,27 @@ test('T6: standalone stdin hooks fail closed and match register.js tool.check de
     const flCheck = (await loadPlugin(pJoin('file-leases', 'hooks', 'register.js'), { repoRoot: tmp, storeDir: join(tmp, '.bndry', 'leases') })).handlers.find((h) => h.event === 'tool.check').fn;
     const flDir = join(tmp, '.bndry', 'leases', 'leases'), flFiles = Object.fromEntries(readdirSync(flDir).map((f) => [normP(join(flDir, f)), readFileSync(join(flDir, f), 'utf8')]));
     for (const [sid, deny] of [['owner-b', true], ['owner-a', false]]) {
-      assert.equal((await flCheck(makeMemHost(tmp, { ...flFiles, [normP(join(tmp, 'src', 'a.txt'))]: 'ok' }), { tool: 'Edit', cwd: tmp, session_id: sid, args: { file_path: 'src/a.txt' } }, async () => ({ decision: 'allow' })))?.decision === 'deny', deny);
-      assert.equal(isDeniedHookRes(runNode(pJoin('file-leases', 'hooks', 'pre-tool-use.mjs'), [], { cwd: tmp, input: JSON.stringify({ session_id: sid, cwd: tmp, tool_name: 'Edit', tool_input: { file_path: 'src/a.txt' } }) })), deny);
+      const reg = await flCheck(makeMemHost(tmp, { ...flFiles, [normP(join(tmp, 'src', 'a.txt'))]: 'ok' }), { tool: 'Edit', cwd: tmp, session_id: sid, args: { file_path: 'src/a.txt' } }, async () => ({ decision: 'allow' }));
+      const cli = runNode(pJoin('file-leases', 'hooks', 'pre-tool-use.mjs'), [], { cwd: tmp, input: JSON.stringify({ session_id: sid, cwd: tmp, tool_name: 'Edit', tool_input: { file_path: 'src/a.txt' } }) });
+      assert.equal(reg?.decision === 'deny', deny); assert.equal(probeCliParity(reg?.decision, cli).ok, true);
     }
     const ocCheck = (await loadPlugin(pJoin('output-cap', 'hooks', 'register.js'))).handlers.find((h) => h.event === 'tool.check').fn;
     const ocHost = makeMemHost(tmp, { [normP(join(tmp, '.bndry', 'output-cap.json'))]: readFileSync(join(tmp, '.bndry', 'output-cap.json'), 'utf8'), [normP(join(tmp, 'src', 'a.txt'))]: 'ok', [normP(join(tmp, 'src', 'big.txt'))]: 'x'.repeat(500) });
     for (const [fp, deny] of [['src/big.txt', true], ['src/a.txt', false]]) {
-      assert.equal((await ocCheck(ocHost, { tool: 'Read', cwd: tmp, session_id: 's1', args: { file_path: fp } }, async () => ({ decision: 'allow' })))?.decision === 'deny', deny);
-      assert.equal(isDeniedHookRes(runNode(pJoin('output-cap', 'hooks', 'pre-tool-use-read.mjs'), [], { cwd: tmp, input: JSON.stringify({ session_id: 's1', cwd: tmp, tool_name: 'Read', tool_input: { file_path: fp } }) })), deny);
+      const reg = await ocCheck(ocHost, { tool: 'Read', cwd: tmp, session_id: 's1', args: { file_path: fp } }, async () => ({ decision: 'allow' }));
+      const cli = runNode(pJoin('output-cap', 'hooks', 'pre-tool-use-read.mjs'), [], { cwd: tmp, input: JSON.stringify({ session_id: 's1', cwd: tmp, tool_name: 'Read', tool_input: { file_path: fp } }) });
+      assert.equal(reg?.decision === 'deny', deny); assert.equal(probeCliParity(reg?.decision, cli).ok, true);
     }
     const ssCheck = (await loadPlugin(pJoin('secret-scanner', 'hooks', 'register.js'))).handlers.find((h) => h.event === 'tool.check').fn;
     for (const [cmd, deny] of [['git commit --no-verify -m x', true], ['git status', false]]) {
-      assert.equal((await ssCheck(makeMemHost(tmp), { tool: 'Bash', cwd: tmp, args: { command: cmd } }, async () => ({ decision: 'allow' })))?.decision === 'deny', deny);
-      assert.equal(isDeniedHookRes(runNode(pJoin('secret-scanner', 'bin', 'bndry-secret-scanner.mjs'), ['pretooluse'], { cwd: tmp, input: JSON.stringify({ cwd: tmp, tool_name: 'Bash', tool_input: { command: cmd } }) })), deny);
+      const reg = await ssCheck(makeMemHost(tmp), { tool: 'Bash', cwd: tmp, args: { command: cmd } }, async () => ({ decision: 'allow' }));
+      const cli = runNode(pJoin('secret-scanner', 'bin', 'bndry-secret-scanner.mjs'), ['pretooluse'], { cwd: tmp, input: JSON.stringify({ cwd: tmp, tool_name: 'Bash', tool_input: { command: cmd } }) });
+      assert.equal(reg?.decision === 'deny', deny); assert.equal(probeCliParity(reg?.decision, cli).ok, true);
     }
   });
 });
 
-test('T7: STATE-SCHEMA.md status parity, real validator checks & multi-reader .bndry/ coexistence', async () => {
+test('T7: STATE-SCHEMA.md status parity, shipped & planned schema validation, and multi-reader .bndry/ coexistence', async () => {
   const doc = readFileSync(SCHEMA_DOC, 'utf8');
   const rows = [...doc.matchAll(/^\| `(\.bndry\/[^`]+)` \| (shipped|planned) \| ([^|]+) \| ([^|]+) \|/gm)];
   assert.ok(rows.length >= 10, 'STATE-SCHEMA.md registry must declare Status (shipped|planned) on every .bndry/ row');
@@ -269,17 +293,15 @@ test('T7: STATE-SCHEMA.md status parity, real validator checks & multi-reader .b
   const blocks = [...doc.matchAll(/```json\r?\n([\s\S]*?)```/g)].map((m) => JSON.parse(m[1]));
   assert.equal(blocks.length, 7);
   const oc = await import(pathToFileURL(pJoin('output-cap', 'hooks', 'register.js')).href);
-  assert.equal(oc.parseOutputCapConfig(JSON.stringify(blocks[0])).ok, true);
-  assert.equal(oc.parseReadCapConfig(JSON.stringify(blocks[0])).ok, true);
+  assert.equal(oc.parseOutputCapConfig(JSON.stringify(blocks[0])).ok, true); assert.equal(oc.parseReadCapConfig(JSON.stringify(blocks[0])).ok, true);
   assert.equal(oc.parseOutputCapConfig('{"mode":"invalid"}').ok, false);
+  const badPlanned = [{ ...blocks[2], defaultModel: 'opus', maxModel: 'haiku' }, { ...blocks[3], outcome: 'pass' }, { ...blocks[4], model: 'bogus' }, { ...blocks[5], status: 'OK' }, { ...blocks[6], seq: 0 }];
+  for (let i = 0; i < 5; i += 1) {
+    assert.equal(validatePlannedRecord(i, blocks[i + 2]), true, `planned schema block ${i + 2} must pass field rules`);
+    assert.equal(validatePlannedRecord(i, badPlanned[i]), false, `invalid planned block ${i + 2} must fail field rules`);
+  }
   const { FsClaimStore, LeaseStoreError } = await import(pathToFileURL(pJoin('file-leases', 'lib', 'lease-store.mjs')).href);
   const { leaseKeyForPath } = await import(pathToFileURL(pJoin('file-leases', 'hooks', 'register.js')).href);
-  for (const [i, rec] of blocks.slice(2).entries()) {
-    assert.ok(rec.schemaVersion === 1 || rec.v === 1, `planned block ${i + 2} must be v1`);
-    if (rec.ts) assert.ok(!Number.isNaN(Date.parse(rec.ts)));
-    if (rec.sha256) assert.match(rec.sha256, /^[0-9a-f]{64}$/);
-    if (rec.hash) assert.match(rec.hash, /^[0-9a-f]{64}$/);
-  }
   await withTmp('bndry-schema-multi-', async (tmp) => {
     assert.equal(runGit(tmp, ['init']).status, 0); assert.equal(existsSync(join(tmp, 'STATE.md')), false);
     mkdirSync(join(tmp, '.bndry', 'state', 'handbacks'), { recursive: true }); mkdirSync(join(tmp, '.bndry', 'leases', 'leases'), { recursive: true });
