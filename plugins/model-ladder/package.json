@@ -1,0 +1,16 @@
+{
+  "name": "@bndry.dev/model-ladder",
+  "version": "0.1.0",
+  "description": "Explicit subagent model enforcement for Claude Code: haiku default, TTL-bounded cost lever, failure-earned haiku-to-sonnet-to-opus task ladder, and opt-in headless worker routing. Zero dependencies, no network.",
+  "license": "MIT",
+  "type": "module",
+  "exports": { ".": "./hooks/register.js", "./hooks/register.js": "./hooks/register.js" },
+  "scripts": { "test": "node --test ./model-ladder.test.mjs" },
+  "author": "Matt Culliton",
+  "homepage": "https://bndry.dev/registry",
+  "bugs": { "url": "https://github.com/matt82198/bndry/issues" },
+  "keywords": ["bndry", "claude-code", "claude-code-plugin", "ai-agents", "model-ladder", "fail-closed"],
+  "repository": { "type": "git", "url": "git+https://github.com/matt82198/bndry.git", "directory": "plugins/model-ladder" },
+  "files": [".claude-plugin/plugin.json", "hooks/hooks.json", "hooks/register.js"],
+  "publishConfig": { "access": "public", "registry": "https://registry.npmjs.org/" }
+}

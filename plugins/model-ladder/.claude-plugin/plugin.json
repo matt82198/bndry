@@ -1,0 +1,8 @@
+{
+  "name": "model-ladder",
+  "version": "0.1.0",
+  "license": "MIT",
+  "description": "Explicit subagent model enforcement for Claude Code: haiku default, TTL-bounded cost lever, failure-earned task escalation, and opt-in headless worker routing.",
+  "network": { "hosts": [] },
+  "author": { "name": "Matt Culliton" }
+}
