@@ -1,11 +1,11 @@
 // @bndry.dev/model-ladder (v0.1.0) — Explicit subagent model enforcement, TTL lever, failure-earned ladder, opt-in headless routing. Zero imports, no network.
 export const CAPABILITIES = Object.freeze(['explicit-subagent-model', 'ttl-model-lever', 'failure-earned-ladder', 'lane-escalation-guard', 'headless-worker-routing', 'fail-closed-policy']);
 export const LADDER = Object.freeze(['haiku', 'sonnet', 'opus']), DEFAULT_MODEL = 'haiku', CLOCK_SKEW_MS = 300000;
-export const SOURCES = Object.freeze(['watchdog-stop', 'reviewer-reject', 'orchestrator-verdict']);
+export const SOURCES = Object.freeze(['watchdog-stop', 'reviewer-reject', 'orchestrator-verdict', 'gate']);
 export const EARN = Object.freeze({ sonnet: Object.freeze({ from: 'haiku', need: 1 }), opus: Object.freeze({ from: 'sonnet', need: 3 }) });
 export const TASK_ID_RE = /^[a-z0-9][a-z0-9._-]{2,63}$/, DEFAULT_HEADLESS_COMMANDS = Object.freeze(['codex exec', 'agy -p', 'agy --print']);
 export const MODEL_LADDER_HINT = 'Model ladder: state an explicit model on every Agent/Task dispatch (default: "haiku"). Higher tiers require an active TTL lever in .bndry/model-lever.json or earned task failures (TASK: <id>; 1 matched haiku failure -> sonnet, 3 matched sonnet failures -> opus on main thread; subagents never unlock opus or fork).';
-const CFG_KEYS = new Set(['defaultModel', 'maxModel', 'setAt', 'ttlSeconds', 'reason', 'factoryHaikuOnly', 'requireHeadlessForBuild', 'headlessCommands']);
+const CFG_KEYS = new Set(['schemaVersion', 'defaultModel', 'maxModel', 'setAt', 'ttlSeconds', 'expiresAt', 'reason', 'factoryHaikuOnly', 'requireHeadlessForBuild', 'headlessCommands']);
 const MODEL_FAM_RE = /^(?:claude[-_ ])?(haiku|sonnet|opus)(?:[-_ ]\d+(?:[-_.]\d+)*)?(?:\[1m\])?$/i;
 const TASK_LINE_RE = /^TASK:[ \t]*([a-z0-9][a-z0-9._-]{2,63})[ \t]*\r?$/m, FLOAT_TTL_RE = /"ttlSeconds"\s*:\s*-?\d+(?:\.\d+|[eE][+-]?\d+)/;
 const ESCAPE_HATCH = '[[ALLOW-NON-HAIKU]]', TIER_SET = new Set(['allow', 'ask', 'deny']);
@@ -22,6 +22,7 @@ const joinPosix = (base, ...parts) => parts.reduce((acc, p) => { const s = clean
 const parentDir = (p) => { const s = cleanPrefix(p).replace(/\/+$/, ''); if (!s || s === '/' || /^[A-Za-z]:$/.test(s)) return s === '/' ? '/' : s ? `${s}/` : '/'; const i = s.lastIndexOf('/'); return i <= 0 ? (i === 0 ? '/' : '.') : /^[A-Za-z]:$/.test(s.slice(0, i)) ? `${s.slice(0, i)}/` : s.slice(0, i); };
 const denyErr = (r) => ({ decision: 'deny', reason: `model-ladder FAIL-CLOSED: ${r}` }), hasBadEnv = (r) => isObj(r) && (r.deny !== undefined || r.error !== undefined || r.isError === true);
 const stripBom = (s) => (typeof s === 'string' && s.charCodeAt(0) === 0xfeff ? s.slice(1) : s);
+const parseIsoMs = (v) => { if (typeof v !== 'string' || !v.trim()) return NaN; const s = v.trim(); return Date.parse(/(?:Z|[+-]\d{2}:?\d{2})$/i.test(s) ? s : `${s}Z`); };
 export const normalizeModelAlias = (raw) => { if (typeof raw !== 'string') return null; const m = MODEL_FAM_RE.exec(raw.trim().toLowerCase()); return m ? m[1].toLowerCase() : null; };
 export const parseTaskId = (prompt) => (typeof prompt === 'string' ? (TASK_LINE_RE.exec(prompt)?.[1] ?? null) : null);
 export const defaultLeverConfig = () => ({ defaultModel: DEFAULT_MODEL, maxModel: DEFAULT_MODEL, source: 'default', expired: false, factoryHaikuOnly: false, requireHeadlessForBuild: false, headlessCommands: [...DEFAULT_HEADLESS_COMMANDS] });
@@ -38,6 +39,7 @@ export function parseModelLeverConfig(rawText, nowMs = Date.now()) {
   let obj; try { obj = JSON.parse(clean); } catch (e) { return { ok: false, message: `invalid JSON: ${e?.message ?? e}` }; }
   if (!isObj(obj)) return { ok: false, message: 'model-lever config must be a JSON object' };
   for (const k of Object.keys(obj)) if (!CFG_KEYS.has(k)) return { ok: false, message: `unknown config key "${k}"` };
+  if (obj.schemaVersion !== undefined && obj.schemaVersion !== 1) return { ok: false, message: 'unsupported schemaVersion' };
   const def = obj.defaultModel ?? DEFAULT_MODEL, max = obj.maxModel ?? DEFAULT_MODEL;
   if (!LADDER.includes(def) || !LADDER.includes(max) || LADDER.indexOf(def) > LADDER.indexOf(max)) return { ok: false, message: 'invalid defaultModel/maxModel' };
   if ((obj.factoryHaikuOnly !== undefined && typeof obj.factoryHaikuOnly !== 'boolean') || (obj.requireHeadlessForBuild !== undefined && typeof obj.requireHeadlessForBuild !== 'boolean')) return { ok: false, message: 'boolean flag expected' };
@@ -46,29 +48,26 @@ export function parseModelLeverConfig(rawText, nowMs = Date.now()) {
     if (!Array.isArray(obj.headlessCommands) || !obj.headlessCommands.length || !obj.headlessCommands.every((s) => typeof s === 'string' && s.trim())) return { ok: false, message: 'headlessCommands must be a non-empty string array' };
     headlessCommands = obj.headlessCommands.map((s) => s.trim());
   }
-  const raised = def !== DEFAULT_MODEL || max !== DEFAULT_MODEL, hasTtl = obj.setAt !== undefined || obj.ttlSeconds !== undefined; let expired = false;
-  if (raised || hasTtl) {
-    if (typeof obj.setAt !== 'string' || !obj.setAt.trim() || FLOAT_TTL_RE.test(rawText) || !Number.isSafeInteger(obj.ttlSeconds) || obj.ttlSeconds <= 0) return { ok: false, message: 'setAt and positive integer ttlSeconds required' };
-    if (raised && (typeof obj.reason !== 'string' || !obj.reason.trim())) return { ok: false, message: 'non-empty reason is required' };
-    const iso = obj.setAt.trim(), setAtMs = Date.parse(/(?:Z|[+-]\d{2}:?\d{2})$/i.test(iso) ? iso : `${iso}Z`);
-    if (Number.isNaN(setAtMs)) return { ok: false, message: `invalid setAt timestamp: ${iso}` };
-    expired = nowMs >= setAtMs + obj.ttlSeconds * 1000;
-  }
+  const raised = def !== DEFAULT_MODEL || max !== DEFAULT_MODEL, hasSet = obj.setAt !== undefined || obj.ttlSeconds !== undefined, hasExp = obj.expiresAt !== undefined; let expired = false;
+  if ((obj.reason !== undefined && typeof obj.reason !== 'string') || (raised && (!obj.reason || !obj.reason.trim()))) return { ok: false, message: 'non-empty reason is required' };
+  if (raised && !hasSet && !hasExp) return { ok: false, message: 'setAt+ttlSeconds or expiresAt required' };
+  if (hasSet) { const ms = parseIsoMs(obj.setAt); if (Number.isNaN(ms) || FLOAT_TTL_RE.test(clean) || !Number.isSafeInteger(obj.ttlSeconds) || obj.ttlSeconds <= 0) return { ok: false, message: 'setAt and positive integer ttlSeconds required' }; expired = nowMs >= ms + obj.ttlSeconds * 1000; }
+  if (hasExp) { const ms = parseIsoMs(obj.expiresAt); if (Number.isNaN(ms)) return { ok: false, message: 'invalid expiresAt timestamp' }; expired = expired || nowMs >= ms; }
   return { ok: true, config: { defaultModel: expired ? DEFAULT_MODEL : def, maxModel: expired ? DEFAULT_MODEL : max, source: expired ? 'expired' : 'file', expired, factoryHaikuOnly: obj.factoryHaikuOnly === true, requireHeadlessForBuild: obj.requireHeadlessForBuild === true, headlessCommands } };
 }
 export function rowViolation(row) {
-  if (!isObj(row) || typeof row.ts !== 'string' || Number.isNaN(Date.parse(row.ts))) return 'invalid row/ts';
+  if (!isObj(row) || (row.schemaVersion !== undefined && row.schemaVersion !== 1) || typeof row.ts !== 'string' || Number.isNaN(Date.parse(row.ts))) return 'invalid row/schemaVersion/ts';
   if (typeof row.task_id !== 'string' || !TASK_ID_RE.test(row.task_id) || !LADDER.includes(row.model) || row.outcome !== 'fail' || !SOURCES.includes(row.source)) return 'invalid task/model/outcome/source';
   if (typeof row.reason !== 'string' || !row.reason.trim() || typeof row.evidence_path !== 'string' || !row.evidence_path.trim()) return 'empty reason/evidence_path';
   return row.session_id !== undefined && row.session_id !== null && typeof row.session_id !== 'string' ? 'invalid session_id' : null;
 }
 export function buildDispatchRow(payload, now = new Date()) {
-  const inp = payload?.tool_input ?? payload?.input ?? payload?.args ?? {}, st = inp.subagent_type ?? inp.agentType, sid = payload?.session_id ?? payload?.sessionId;
-  return { ts: now.toISOString(), session_id: typeof sid === 'string' ? sid : null, subagent_type: typeof st === 'string' && st ? st : null, requested_model: normalizeModelAlias(inp.model) ?? (typeof inp.model === 'string' && inp.model.trim() ? inp.model.trim() : 'unset'), task_id: parseTaskId(inp.prompt) };
+  const inp = payload?.tool_input ?? payload?.input ?? payload?.args ?? {}, st = inp.subagent_type ?? inp.agentType, sid = payload?.session_id ?? payload?.sessionId, norm = normalizeModelAlias(inp.model);
+  return { schemaVersion: 1, ts: now.toISOString(), session_id: typeof sid === 'string' ? sid : null, subagent_type: typeof st === 'string' && st ? st : null, model: norm, requested_model: norm ?? (typeof inp.model === 'string' && inp.model.trim() ? inp.model.trim() : 'unset'), task_id: parseTaskId(inp.prompt) };
 }
 export function buildFailureRecord(opts, now = new Date()) {
   const task = typeof opts?.task === 'string' ? opts.task : '', reason = typeof opts?.reason === 'string' ? opts.reason.trim() : '', evidence = typeof opts?.evidence === 'string' ? opts.evidence.trim() : '';
-  return !TASK_ID_RE.test(task) || !LADDER.includes(opts?.model) || !SOURCES.includes(opts?.source) || !reason || !evidence ? { ok: false, error: 'invalid failure record arguments' } : { ok: true, row: { ts: now.toISOString(), task_id: task, model: opts.model, outcome: 'fail', source: opts.source, reason, evidence_path: evidence, session_id: opts?.sessionId ?? null } };
+  return !TASK_ID_RE.test(task) || !LADDER.includes(opts?.model) || !SOURCES.includes(opts?.source) || !reason || !evidence ? { ok: false, error: 'invalid failure record arguments' } : { ok: true, row: { schemaVersion: 1, ts: now.toISOString(), task_id: task, model: opts.model, outcome: 'fail', source: opts.source, reason, evidence_path: evidence, session_id: opts?.sessionId ?? null } };
 }
 export function countTaskFailures(ladderText, dispatchText, taskId, nowMs = Date.now()) {
   const counts = { haiku: 0, sonnet: 0, opus: 0 }, lText = stripBom(ladderText), dText = stripBom(dispatchText); if (!lText || !lText.trim()) return { ok: true, counts };
@@ -84,8 +83,8 @@ export function countTaskFailures(ladderText, dispatchText, taskId, nowMs = Date
   for (let i = 0; i < dLines.length; i += 1) {
     if (!dLines[i].trim()) continue;
     let row; try { row = JSON.parse(dLines[i]); } catch { return { ok: false, error: `malformed dispatch-ledger row at line ${i + 1}` }; }
-    const ms = isObj(row) && typeof row.ts === 'string' ? Date.parse(row.ts) : NaN, m = normalizeModelAlias(row?.requested_model);
-    if (Number.isNaN(ms)) return { ok: false, error: `invalid dispatch-ledger ts at line ${i + 1}` };
+    const ms = isObj(row) && (row.schemaVersion === undefined || row.schemaVersion === 1) && typeof row.ts === 'string' ? Date.parse(row.ts) : NaN, m = normalizeModelAlias(row?.requested_model ?? row?.model);
+    if (Number.isNaN(ms)) return { ok: false, error: `invalid dispatch-ledger row at line ${i + 1}` };
     if (row.task_id === taskId && m) startsByModel[m].push(ms);
   }
   for (const tier of LADDER) {

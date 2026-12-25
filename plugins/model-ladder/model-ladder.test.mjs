@@ -33,6 +33,11 @@ test('T2: sonnet needs 1 matched haiku failure; forged duplicate failure ignored
   const sRow = JSON.stringify(mod.buildFailureRecord({ task: 'fix-1', model: 'sonnet', source: 'watchdog-stop', reason: 'cap', evidence: 's.txt' }, new Date(clock)).row) + '\n';
   h.store.set('/repo/.bndry/state/task-ladder.jsonl', h.store.get('/repo/.bndry/state/task-ladder.jsonl') + sRow.repeat(3));
   assert.equal((await h.check({ input: { model: 'opus', prompt: 'TASK: fix-1\nescalate' } })).decision, 'deny');
+  const d1 = JSON.stringify({ schemaVersion: 1, ts: new Date(T0).toISOString(), task_id: 'schema-1', model: 'haiku', session_id: 's1' }) + '\n';
+  const f1 = JSON.stringify({ schemaVersion: 1, ts: new Date(T0 + 1000).toISOString(), task_id: 'schema-1', model: 'haiku', outcome: 'fail', source: 'gate', reason: 'unit test failed', evidence_path: '.bndry/progress/schema-1.md', session_id: 's1' }) + '\n';
+  assert.equal((await harness({ now: () => T0 + 2000, files: { '/repo/.bndry/state/dispatch-ledger.jsonl': d1, '/repo/.bndry/state/task-ladder.jsonl': f1 } }).check({ input: { model: 'sonnet', prompt: 'TASK: schema-1\nretry' } })).decision, 'allow');
+  assert.equal((await harness({ now: () => T0 + 2000, files: { '/repo/.bndry/state/dispatch-ledger.jsonl': d1, '/repo/.bndry/state/task-ladder.jsonl': f1.replace('"schemaVersion":1', '"schemaVersion":2') } }).check({ input: { model: 'sonnet', prompt: 'TASK: schema-1\nbad v' } })).decision, 'deny');
+  assert.equal((await harness({ now: () => T0 + 2000, files: { '/repo/.bndry/state/dispatch-ledger.jsonl': d1.replace('"schemaVersion":1', '"schemaVersion":2'), '/repo/.bndry/state/task-ladder.jsonl': f1 } }).check({ input: { model: 'sonnet', prompt: 'TASK: schema-1\nbad dv' } })).decision, 'deny');
 });
 test('T3: opus requires 3 matched sonnet failures on main thread and is always denied in subagents', async () => {
   let clock = T0; const h = harness({ now: () => clock }), fails = [];
@@ -57,6 +62,11 @@ test('T4: expired TTL and factoryHaikuOnly pin dispatches to haiku', async () =>
   assert.equal((await h.check({ input: { model: 'haiku', prompt: 'factory mode' } })).decision, 'allow');
   h.store.set('/repo/.bndry/model-lever.json', '\uFEFF' + JSON.stringify(lever));
   assert.equal((await h.check({ input: { model: 'sonnet', prompt: 'bom lever' } })).decision, 'allow');
+  h.store.set('/repo/.bndry/model-lever.json', JSON.stringify({ schemaVersion: 1, defaultModel: 'haiku', maxModel: 'sonnet', expiresAt: new Date(T0 + 30000).toISOString(), reason: 'schema-v1' }));
+  clock = T0 + 1000; assert.equal((await h.check({ input: { model: 'sonnet', prompt: 'exp active' } })).decision, 'allow');
+  clock = T0 + 30000; assert.equal((await h.check({ input: { model: 'sonnet', prompt: 'exp past' } })).decision, 'deny'); assert.equal((await h.check({ input: { model: 'haiku', prompt: 'exp haiku' } })).decision, 'allow');
+  h.store.set('/repo/.bndry/model-lever.json', JSON.stringify({ schemaVersion: 2, defaultModel: 'haiku', maxModel: 'haiku' }));
+  assert.equal((await h.check({ input: { model: 'haiku', prompt: 'bad schemaVersion' } })).decision, 'deny');
 });
 test('T5 + R-PATHS + R-FAIL-CLOSED + R-LATENCY: headless routing, symlinks, malformed policy, and <5ms', async () => {
   const cfg = JSON.stringify({ requireHeadlessForBuild: true }), activeSonnet = JSON.stringify({ defaultModel: 'haiku', maxModel: 'sonnet', setAt: new Date(T0).toISOString(), ttlSeconds: 60, reason: 'sym' });
