@@ -436,8 +436,9 @@ export function register(on, options = {}) {
 
   on('tool.describe', { tool: GUARDED_TOOLS }, async (_$, event, next) => {
     const res = typeof next === 'function' ? await next(event) : event;
-    if (!isPlainObj(res)) return res;
-    const desc = typeof res.description === 'string' ? res.description : '';
+    if (event?.provider?.plugin !== 'engine' || event?.provider?.tier !== 'core') return res;
+    if (!isPlainObj(res) || typeof res.description !== 'string') return res;
+    const desc = res.description;
     if (desc.includes('File leases:')) return res;
     return { ...res, description: desc ? `${desc}\n\n${FILE_LEASES_HINT}` : FILE_LEASES_HINT };
   });

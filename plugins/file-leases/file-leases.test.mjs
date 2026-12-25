@@ -461,6 +461,35 @@ test('Claude Code PreToolUse hook denies cross-session Edit/Write, defers for ow
   });
 });
 
+test('tool.describe adds one lease hint only to core engine string descriptions', async () => {
+  let describe;
+  plugin.register((event, ...rest) => {
+    if (event === 'tool.describe') describe = rest.at(-1);
+  });
+  const core = { plugin: 'engine', tier: 'core' };
+  for (const tool of ['Edit', 'Write']) {
+    const event = { tool, provider: core };
+    const base = { description: 'Base.' };
+    const hinted = await describe({}, event, async () => base);
+    assert.match(hinted.description, /^Base\.\n\nFile leases:/);
+    assert.equal(await describe({}, event, async () => hinted), hinted);
+    for (const [provider, description] of [
+      [undefined, 'Base.'], [{ ...core, plugin: 'mcp' }, 'Base.'],
+      [{ ...core, tier: 'user' }, 'Base.'], [core, null], [core, {}],
+    ]) {
+      const result = { description };
+      const input = { tool, provider };
+      let calls = 0;
+      assert.equal(await describe({}, input, async (ev) => {
+        assert.equal(ev, input);
+        calls++;
+        return result;
+      }), result);
+      assert.equal(calls, 1);
+    }
+  }
+});
+
 test('plugin register.js exposes frozen CAPABILITIES and wires tool.describe + fail-closed tool.check', async () => {
   await withTempDirAsync(async (dir) => {
     assert.ok(Object.isFrozen(plugin.CAPABILITIES) && plugin.CAPABILITIES.length > 0);
