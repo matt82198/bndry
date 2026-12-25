@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { test } from 'node:test';
 import { CAPABILITIES, LANE_CONTRACT_HINT, evaluateDispatch, hasWriteAssignment, isBuildDispatch, parseAgentReadOnly, parseConfig, register } from './hooks/register.js';
@@ -77,4 +80,25 @@ test('T5: symlink link/../policy.json resolution before .., fail-closed errors, 
   for (let i = 0; i < 200; i += 1) assert.equal((await defCheck(cleanHost, warmEv, okNext)).decision, 'allow');
   assert.ok((performance.now() - t0) / 200 < 5, 'expected warm latency < 5 ms');
   assert.equal(evaluateDispatch({ tool: 'Read', prompt: 'x', config: {} }).decision, 'allow');
+});
+test('T6: real-fs spaced path, built-in Explore/Plan, enabled flag, and <5ms real-fs latency', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bndry lc ')), check = wirePlugin().check();
+  const realHost = { session: { cwd: async () => ({ value: dir }) }, env: { get: async () => ({ value: undefined }) }, fs: {
+    stat: async (p) => { try { const s = fs.statSync(p); return { value: { kind: s.isDirectory() ? 'dir' : 'file', realPath: fs.realpathSync(p) } }; } catch (e) { return e.code === 'ENOENT' ? { value: undefined } : { error: e.message }; } },
+    read: async (p) => { try { return { value: fs.readFileSync(p, 'utf8') }; } catch (e) { return e.code === 'ENOENT' ? { value: undefined } : { error: e.message }; } },
+  } };
+  try {
+    const okEv = { tool: 'Agent', cwd: dir, args: { model: 'haiku', prompt: `Read ${MIN}. Summarize changes.` } }, cfg = path.join(dir, '.bndry', 'lane-contract.json');
+    assert.equal((await check(realHost, okEv, okNext)).decision, 'allow');
+    assert.equal((await check(realHost, { tool: 'Agent', cwd: dir, args: { model: 'haiku', prompt: `Read ${MIN}. ${'a'.repeat(1205)}` } }, okNext)).decision, 'deny');
+    assert.equal((await check(realHost, { tool: 'Agent', cwd: dir, args: { subagent_type: 'Explore', prompt: 'In repo-wt-1, review commit abc and do not commit' } }, okNext)).decision, 'allow');
+    assert.equal((await check(realHost, { tool: 'Agent', cwd: dir, args: { subagent_type: 'Explore', prompt: 'fix and commit' } }, okNext)).decision, 'deny');
+    fs.mkdirSync(path.dirname(cfg), { recursive: true }); fs.writeFileSync(cfg, '{"enabled":"no"}');
+    assert.equal((await check(realHost, okEv, okNext)).decision, 'deny');
+    fs.writeFileSync(cfg, '{"enabled":false}');
+    assert.equal((await check(realHost, { tool: 'Agent', cwd: dir, args: { prompt: 'Uncontracted when disabled' } }, okNext)).decision, 'allow');
+    fs.rmSync(cfg); const t0 = performance.now();
+    for (let i = 0; i < 100; i += 1) assert.equal((await check(realHost, okEv, okNext)).decision, 'allow');
+    assert.ok((performance.now() - t0) / 100 < 5, 'expected real-fs warm latency < 5 ms');
+  } finally { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3 }); }
 });

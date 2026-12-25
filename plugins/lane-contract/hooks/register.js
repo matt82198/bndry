@@ -5,7 +5,7 @@ export const PURPOSE_SHAPE = 'PURPOSE: this artifact exists to <one-line purpose
 export const LANE_CONTRACT_HINT = 'Lane contract: cite .bndry/LANE-CONTRACT-MIN.md on write-capable dispatches; keep fast-tier (haiku) inline prompts <= 1200 UTF-8 bytes or pass Brief: .bndry/briefs/<id>.md and Progress: .bndry/progress/<id>.md; include own-line `PURPOSE: this artifact exists to <purpose>; status: real|throwaway|oracle` on build dispatches; never send write tasks to read-only agents.';
 
 const UTF8_ENC = new TextEncoder(), UTF8_DEC = new TextDecoder('utf-8', { fatal: false });
-const CFG_KEYS = new Set(Object.keys(DEFAULT_CONFIG)), WRITE_TOOLS = new Set(['write', 'edit', 'notebookedit', '*']), SAFE_AGENT_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+const CFG_KEYS = new Set(Object.keys(DEFAULT_CONFIG)), WRITE_TOOLS = new Set(['write', 'edit', 'notebookedit', '*']), SAFE_AGENT_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/, BUILTIN_RO = new Set(['explore', 'plan']);
 const NEG_WRITE = String.raw`\b(?:write|edit|fix|create|author|modify|patch|implement|commit|push|open\s+(?:a\s+)?pr|create\s+(?:a\s+)?pr|pull\s+request|gh\s+pr\s+create|throwaway\s+test)\b|status:\s*throwaway\b`;
 const WRITE_RE = new RegExp(String.raw`\b(?:overwrite|save)\b|${NEG_WRITE}`, 'gi');
 const NEG_WORD = String.raw`(?:no|not|never|without|don't|do\s+not|forbidden|prohibited|banned|disallowed|must\s+not|cannot|can't)`, LIST_SEP = String.raw`[\s,:;]*(?:(?:or|and|nor)\s+)?`;
@@ -85,7 +85,7 @@ export function hasWriteAssignment(prompt) {
     const clause = before.slice(start), after = text.slice(m.index + m[0].length), sent = after.split(SENT_END_RE)[0];
     if (NEG_TAIL_RE.test(clause) || POST_NEG_RE.test(after)) continue;
     if (/^write$/i.test(m[0]) && REPLY_WRITE_RE.test(sent) && !FILE_DEST_RE.test(sent)) continue;
-    const lead = (clause.toLowerCase().match(/[a-z]+/g) || []).find((w) => !LEAD_SKIP.has(w)) || null;
+    const sub = clause.includes(',') ? clause.slice(clause.lastIndexOf(',') + 1) : clause, lead = ((sub.trim() ? sub : clause).toLowerCase().match(/[a-z]+/g) || []).find((w) => !LEAD_SKIP.has(w)) || null;
     if (lead === null || !READ_LEAD_RE.test(lead)) return true;
     if (COORD_TAIL_RE.test(clause) && !(REPORT_OBJ_RE.test(after) && !FILE_DEST_RE.test(sent))) return true;
   }
@@ -200,7 +200,7 @@ export function register(on, options = {}) {
         let agentLoc = await resolveAndStat($, realCwd, joinPosix(config.agentsDir, `${subTrim}.md`));
         if (agentLoc.stRes.status === 'absent' && subTrim !== subLow) agentLoc = await resolveAndStat($, realCwd, joinPosix(config.agentsDir, `${subLow}.md`));
         if (agentLoc.stRes.status === 'ok') { if (!isFileStat(agentLoc.stRes.stat)) return deny(`BLOCKED (lane-contract): agent definition ${agentLoc.target} is not a file.`); const ard = await readApi($, agentLoc.target); if (ard.status !== 'ok') return deny(`BLOCKED (lane-contract): unreadable agent definition (${ard.message}).`); isReadOnly = parseAgentReadOnly(ard.text); }
-        else if (agentLoc.stRes.status !== 'absent') return deny(`BLOCKED (lane-contract): agent stat failed (${agentLoc.stRes.message}).`);
+        else if (agentLoc.stRes.status === 'absent') isReadOnly = BUILTIN_RO.has(subLow); else return deny(`BLOCKED (lane-contract): agent stat failed (${agentLoc.stRes.message}).`);
       }
       const verdict = evaluateDispatch({ tool: event.tool, prompt: args.prompt, model: args.model, subagentType: subTrim, isReadOnly, config });
       return verdict.decision === 'deny' ? deny(verdict.reason) : base;
