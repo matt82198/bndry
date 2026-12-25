@@ -8,9 +8,9 @@ export const MODEL_LADDER_HINT = 'Model ladder: state an explicit model on every
 const CFG_KEYS = new Set(['schemaVersion', 'defaultModel', 'maxModel', 'setAt', 'ttlSeconds', 'expiresAt', 'reason', 'factoryHaikuOnly', 'requireHeadlessForBuild', 'headlessCommands']);
 const MODEL_FAM_RE = /^(?:claude[-_ ])?(haiku|sonnet|opus)(?:[-_ ]\d+(?:[-_.]\d+)*)?(?:\[1m\])?$/i;
 const TASK_LINE_RE = /^TASK:[ \t]*([a-z0-9][a-z0-9._-]{2,63})[ \t]*\r?$/m, FLOAT_TTL_RE = /"ttlSeconds"\s*:\s*-?\d+(?:\.\d+|[eE][+-]?\d+)/;
-const ESCAPE_HATCH = '[[ALLOW-NON-HAIKU]]', TIER_SET = new Set(['allow', 'ask', 'deny']);
-const NEGATED_BUILD_RE = /\b(?:no|never|without|zero|do\s+not|don't)\s+(?:create\s+|open\s+|make\s+|use\s+|touch\s+|push\s+|switch\s+to\s+)?(?:a\s+|an\s+|any\s+|new\s+)?(?:worktrees?|branch(?:es)?|prs?|pull\s+requests?|commits?)(?:\s*(?:,|\/|\bor\b|\bnor\b|\band\b)\s*(?:no\s+|a\s+|an\s+|any\s+|new\s+)?(?:worktrees?|branch(?:es)?|prs?|pull\s+requests?|commits?))*/gi;
-const BUILD_RE = /(?<![-\w])(?:worktrees?|branch(?:es)?|prs?|pull\s+requests?|commits?)(?![-\w]|\.[a-z0-9]{1,5}\b)|-wt[-\\/]/i;
+const ESCAPE_HATCH = '[[ALLOW-NON-HAIKU]]', TIER_SET = new Set(['allow', 'ask', 'deny']), BUILD_NOUN = '(?:worktrees?|branch(?:es)?|prs?|pull[\\s-]+requests?|(?<!\\b(?:pre|post)-)commits?)';
+const NEGATED_BUILD_RE = new RegExp(`\\b(?:no|never|without|zero|do\\s+not|don't)\\s+(?:create\\s+|open\\s+|make\\s+|use\\s+|touch\\s+|push\\s+|switch\\s+to\\s+)?(?:a\\s+|an\\s+|any\\s+|new\\s+)?(?:\\w+-)*${BUILD_NOUN}(?:\\s*(?:,|\\/|\\bor\\b|\\bnor\\b|\\band\\b)\\s*(?:no\\s+|a\\s+|an\\s+|any\\s+|new\\s+)?(?:\\w+-)*${BUILD_NOUN})*`, 'gi');
+const BUILD_RE = new RegExp(`(?<!\\w)${BUILD_NOUN}(?![-\\w]|\\.[a-z0-9]{1,5}\\b)|-wt[-\\\\/]`, 'i');
 const WORKER_KIND_RE = /^WORKER-KIND:[ \t]*(haiku|sonnet|opus)[ \t]+because[ \t]+(\S[^\r\n]*?)[ \t]*\r?$/m;
 const WRAPPERS = new Set(['env', 'nohup', 'nice', 'time', 'command', 'exec', 'setsid', 'stdbuf', 'timeout']);
 const SHELLS = new Set(['bash', 'sh', 'zsh', 'dash', 'ksh', 'cmd', 'powershell', 'pwsh']), HELP_FLAGS = new Set(['-h', '--help', '-V', '--version']);
@@ -21,8 +21,7 @@ const cleanPrefix = (p) => String(p ?? '').replace(/\\/g, '/').replace(/^\/\/[?.
 const joinPosix = (base, ...parts) => parts.reduce((acc, p) => { const s = cleanPrefix(p).replace(/^\/+/, ''); return !s ? acc : !acc ? s : acc.endsWith('/') ? acc + s : `${acc}/${s}`; }, /^([A-Za-z]:\/|\/\/|\/)$/.test(cleanPrefix(base)) ? cleanPrefix(base) : cleanPrefix(base).replace(/\/+$/, ''));
 const parentDir = (p) => { const s = cleanPrefix(p).replace(/\/+$/, ''); if (!s || s === '/' || /^[A-Za-z]:$/.test(s)) return s === '/' ? '/' : s ? `${s}/` : '/'; const i = s.lastIndexOf('/'); return i <= 0 ? (i === 0 ? '/' : '.') : /^[A-Za-z]:$/.test(s.slice(0, i)) ? `${s.slice(0, i)}/` : s.slice(0, i); };
 const denyErr = (r) => ({ decision: 'deny', reason: `model-ladder FAIL-CLOSED: ${r}` }), hasBadEnv = (r) => isObj(r) && (r.deny !== undefined || r.error !== undefined || r.isError === true);
-const stripBom = (s) => (typeof s === 'string' && s.charCodeAt(0) === 0xfeff ? s.slice(1) : s);
-const parseIsoMs = (v) => { if (typeof v !== 'string' || !v.trim()) return NaN; const s = v.trim(); return Date.parse(/(?:Z|[+-]\d{2}:?\d{2})$/i.test(s) ? s : `${s}Z`); };
+const stripBom = (s) => (typeof s === 'string' && s.charCodeAt(0) === 0xfeff ? s.slice(1) : s), parseIsoMs = (v) => { if (typeof v !== 'string' || !v.trim()) return NaN; const s = v.trim(); return Date.parse(/(?:Z|[+-]\d{2}:?\d{2})$/i.test(s) ? s : `${s}Z`); };
 export const normalizeModelAlias = (raw) => { if (typeof raw !== 'string') return null; const m = MODEL_FAM_RE.exec(raw.trim().toLowerCase()); return m ? m[1].toLowerCase() : null; };
 export const parseTaskId = (prompt) => (typeof prompt === 'string' ? (TASK_LINE_RE.exec(prompt)?.[1] ?? null) : null);
 export const defaultLeverConfig = () => ({ defaultModel: DEFAULT_MODEL, maxModel: DEFAULT_MODEL, source: 'default', expired: false, factoryHaikuOnly: false, requireHeadlessForBuild: false, headlessCommands: [...DEFAULT_HEADLESS_COMMANDS] });
@@ -30,12 +29,10 @@ export const isBuildFixDispatch = (prompt) => BUILD_RE.test(String(prompt || '')
 export const parseWorkerKindAllowance = (prompt) => { const m = WORKER_KIND_RE.exec(String(prompt || '')); if (!m) return null; const reason = m[2].trim(); return !reason || reason.toLowerCase() === '<reason>' ? null : { kind: m[1], reason }; };
 export function isLanePayload(payload) {
   if (!isObj(payload) || payload.is_subagent === true || payload.isSubagent === true || ['agent_id', 'agentId', 'agent_type', 'agentType'].some((k) => payload[k] != null)) return true;
-  const tp = payload.transcript_path !== undefined ? payload.transcript_path : payload.transcriptPath;
-  return tp != null && (typeof tp !== 'string' || !tp.trim() || /(?:^|[\\/])subagents(?:[\\/]|$)/i.test(tp));
+  const tp = payload.transcript_path !== undefined ? payload.transcript_path : payload.transcriptPath; return tp != null && (typeof tp !== 'string' || !tp.trim() || /(?:^|[\\/])subagents(?:[\\/]|$)/i.test(tp));
 }
 export function parseModelLeverConfig(rawText, nowMs = Date.now()) {
-  const clean = stripBom(rawText);
-  if (typeof clean !== 'string' || !clean.trim()) return { ok: false, message: 'model-lever config is empty' };
+  const clean = stripBom(rawText); if (typeof clean !== 'string' || !clean.trim()) return { ok: false, message: 'model-lever config is empty' };
   let obj; try { obj = JSON.parse(clean); } catch (e) { return { ok: false, message: `invalid JSON: ${e?.message ?? e}` }; }
   if (!isObj(obj)) return { ok: false, message: 'model-lever config must be a JSON object' };
   for (const k of Object.keys(obj)) if (!CFG_KEYS.has(k)) return { ok: false, message: `unknown config key "${k}"` };
@@ -44,10 +41,7 @@ export function parseModelLeverConfig(rawText, nowMs = Date.now()) {
   if (!LADDER.includes(def) || !LADDER.includes(max) || LADDER.indexOf(def) > LADDER.indexOf(max)) return { ok: false, message: 'invalid defaultModel/maxModel' };
   if ((obj.factoryHaikuOnly !== undefined && typeof obj.factoryHaikuOnly !== 'boolean') || (obj.requireHeadlessForBuild !== undefined && typeof obj.requireHeadlessForBuild !== 'boolean')) return { ok: false, message: 'boolean flag expected' };
   let headlessCommands = [...DEFAULT_HEADLESS_COMMANDS];
-  if (obj.headlessCommands !== undefined) {
-    if (!Array.isArray(obj.headlessCommands) || !obj.headlessCommands.length || !obj.headlessCommands.every((s) => typeof s === 'string' && s.trim())) return { ok: false, message: 'headlessCommands must be a non-empty string array' };
-    headlessCommands = obj.headlessCommands.map((s) => s.trim());
-  }
+  if (obj.headlessCommands !== undefined) { if (!Array.isArray(obj.headlessCommands) || !obj.headlessCommands.length || !obj.headlessCommands.every((s) => typeof s === 'string' && s.trim())) return { ok: false, message: 'headlessCommands must be a non-empty string array' }; headlessCommands = obj.headlessCommands.map((s) => s.trim()); }
   const raised = def !== DEFAULT_MODEL || max !== DEFAULT_MODEL, hasSet = obj.setAt !== undefined || obj.ttlSeconds !== undefined, hasExp = obj.expiresAt !== undefined; let expired = false;
   if ((obj.reason !== undefined && typeof obj.reason !== 'string') || (raised && (!obj.reason || !obj.reason.trim()))) return { ok: false, message: 'non-empty reason is required' };
   if (raised && !hasSet && !hasExp) return { ok: false, message: 'setAt+ttlSeconds or expiresAt required' };
@@ -57,18 +51,11 @@ export function parseModelLeverConfig(rawText, nowMs = Date.now()) {
 }
 export function rowViolation(row) {
   if (!isObj(row) || (row.schemaVersion !== undefined && row.schemaVersion !== 1) || typeof row.ts !== 'string' || Number.isNaN(Date.parse(row.ts))) return 'invalid row/schemaVersion/ts';
-  if (typeof row.task_id !== 'string' || !TASK_ID_RE.test(row.task_id) || !LADDER.includes(row.model) || row.outcome !== 'fail' || !SOURCES.includes(row.source)) return 'invalid task/model/outcome/source';
-  if (typeof row.reason !== 'string' || !row.reason.trim() || typeof row.evidence_path !== 'string' || !row.evidence_path.trim()) return 'empty reason/evidence_path';
+  if (typeof row.task_id !== 'string' || !TASK_ID_RE.test(row.task_id) || !LADDER.includes(row.model) || row.outcome !== 'fail' || !SOURCES.includes(row.source) || typeof row.reason !== 'string' || !row.reason.trim() || typeof row.evidence_path !== 'string' || !row.evidence_path.trim()) return 'invalid task-ladder fields';
   return row.session_id !== undefined && row.session_id !== null && typeof row.session_id !== 'string' ? 'invalid session_id' : null;
 }
-export function buildDispatchRow(payload, now = new Date()) {
-  const inp = payload?.tool_input ?? payload?.input ?? payload?.args ?? {}, st = inp.subagent_type ?? inp.agentType, sid = payload?.session_id ?? payload?.sessionId, norm = normalizeModelAlias(inp.model);
-  return { schemaVersion: 1, ts: now.toISOString(), session_id: typeof sid === 'string' ? sid : null, subagent_type: typeof st === 'string' && st ? st : null, model: norm, requested_model: norm ?? (typeof inp.model === 'string' && inp.model.trim() ? inp.model.trim() : 'unset'), task_id: parseTaskId(inp.prompt) };
-}
-export function buildFailureRecord(opts, now = new Date()) {
-  const task = typeof opts?.task === 'string' ? opts.task : '', reason = typeof opts?.reason === 'string' ? opts.reason.trim() : '', evidence = typeof opts?.evidence === 'string' ? opts.evidence.trim() : '';
-  return !TASK_ID_RE.test(task) || !LADDER.includes(opts?.model) || !SOURCES.includes(opts?.source) || !reason || !evidence ? { ok: false, error: 'invalid failure record arguments' } : { ok: true, row: { schemaVersion: 1, ts: now.toISOString(), task_id: task, model: opts.model, outcome: 'fail', source: opts.source, reason, evidence_path: evidence, session_id: opts?.sessionId ?? null } };
-}
+export const buildDispatchRow = (payload, now = new Date()) => { const inp = payload?.tool_input ?? payload?.input ?? payload?.args ?? {}, st = inp.subagent_type ?? inp.agentType, sid = payload?.session_id ?? payload?.sessionId, norm = normalizeModelAlias(inp.model); return { schemaVersion: 1, ts: now.toISOString(), session_id: typeof sid === 'string' ? sid : null, subagent_type: typeof st === 'string' && st ? st : null, model: norm, requested_model: norm ?? (typeof inp.model === 'string' && inp.model.trim() ? inp.model.trim() : 'unset'), task_id: parseTaskId(inp.prompt) }; };
+export const buildFailureRecord = (opts, now = new Date()) => { const task = typeof opts?.task === 'string' ? opts.task : '', reason = typeof opts?.reason === 'string' ? opts.reason.trim() : '', evidence = typeof opts?.evidence === 'string' ? opts.evidence.trim() : ''; return !TASK_ID_RE.test(task) || !LADDER.includes(opts?.model) || !SOURCES.includes(opts?.source) || !reason || !evidence ? { ok: false, error: 'invalid failure record arguments' } : { ok: true, row: { schemaVersion: 1, ts: now.toISOString(), task_id: task, model: opts.model, outcome: 'fail', source: opts.source, reason, evidence_path: evidence, session_id: opts?.sessionId ?? null } }; };
 export function countTaskFailures(ladderText, dispatchText, taskId, nowMs = Date.now()) {
   const counts = { haiku: 0, sonnet: 0, opus: 0 }, lText = stripBom(ladderText), dText = stripBom(dispatchText); if (!lText || !lText.trim()) return { ok: true, counts };
   const fails = [], lines = lText.split(/\r?\n/);
@@ -117,8 +104,7 @@ export function isHeadlessWorkerCommand(cmd, headlessCommands = DEFAULT_HEADLESS
 export function parseProcessTableJson(rawText) {
   let arr; try { arr = JSON.parse(stripBom(rawText)); } catch (e) { return { ok: false, error: `invalid HEADLESS_PROC_FILE JSON: ${e?.message ?? e}` }; }
   if (!Array.isArray(arr)) return { ok: false, error: 'HEADLESS_PROC_FILE must be a JSON array' };
-  const cmds = arr.map((r) => (typeof r === 'string' ? r : isObj(r) ? (r.command ?? r.commandLine ?? r.cmd) : null));
-  return cmds.every((c) => typeof c === 'string') ? { ok: true, cmds } : { ok: false, error: 'invalid HEADLESS_PROC_FILE entry' };
+  const cmds = arr.map((r) => (typeof r === 'string' ? r : isObj(r) ? (r.command ?? r.commandLine ?? r.cmd) : null)); return cmds.every((c) => typeof c === 'string') ? { ok: true, cmds } : { ok: false, error: 'invalid HEADLESS_PROC_FILE entry' };
 }
 export function evaluateModelLadder({ toolName, input, lever, isLane, taskId, ladder, headless }) {
   if (toolName !== 'Agent' && toolName !== 'Task') return { decision: 'allow' };
@@ -155,24 +141,30 @@ async function envGet($, options, name) {
 }
 async function statApi($, p) { try { const r = await $.fs.stat(p, { resolve: true }); if (r == null) return { status: 'absent' }; if (hasBadEnv(r)) return { status: 'error', message: String(r.deny ?? r.error ?? 'stat failed') }; return isObj(r) ? ('value' in r ? (r.value == null ? { status: 'absent' } : isObj(r.value) ? { status: 'ok', stat: r.value } : { status: 'error', message: 'invalid stat' }) : { status: 'ok', stat: r }) : { status: 'error', message: 'unexpected stat response' }; } catch (e) { return e?.code === 'ENOENT' ? { status: 'absent' } : { status: 'error', message: String(e?.message ?? e) }; } }
 async function readApi($, p) { try { const r = await $.fs.read(p); if (r == null) return { status: 'absent' }; if (typeof r === 'string') return { status: 'ok', text: r }; if (hasBadEnv(r)) return { status: 'error', message: String(r.deny ?? r.error ?? 'read failed') }; return isObj(r) ? (r.value == null ? { status: 'absent' } : typeof r.value === 'string' ? { status: 'ok', text: r.value } : { status: 'error', message: 'unexpected read value' }) : { status: 'error', message: 'unexpected read response' }; } catch (e) { return e?.code === 'ENOENT' ? { status: 'absent' } : { status: 'error', message: String(e?.message ?? e) }; } }
+async function storeGetApi($, k) { try { const r = await $.store.get(k); return typeof r === 'string' ? r : isObj(r) && typeof r.value === 'string' ? r.value : ''; } catch (e) { if (e instanceof TypeError) return ''; throw e; } }
+async function storeSetApi($, k, v) { try { const r = await $.store.set(k, v); return !hasBadEnv(r) && r !== false && !(isObj(r) && r.value === false); } catch (e) { if (e instanceof TypeError) return true; return false; } }
 async function resolvePathApi($, cwd, rawPath) {
   if (typeof rawPath !== 'string' || !rawPath.trim() || /[\0\r\n]/.test(rawPath)) return { ok: false, error: 'invalid path' };
   const eff = cleanPrefix(rawPath.trim()); if (/^[A-Za-z]:(?!\/)/.test(eff)) return { ok: false, error: 'drive-relative path unsupported' };
   const startAbs = isAbs(eff); let cur = startAbs ? (eff.startsWith('//') ? (/^\/\/[^/]+\/[^/]+/.exec(eff)?.[0] ?? '//') : (/^[A-Za-z]:\//.test(eff) ? eff.slice(0, 3) : '/')) : cleanPrefix(cwd);
+  if (!startAbs) { const cs = await statApi($, cur); if (cs.status === 'error') return { ok: false, error: cs.message }; if (cs.status === 'ok' && typeof cs.stat.realPath === 'string' && cs.stat.realPath) cur = cleanPrefix(cs.stat.realPath); }
   for (const seg of (startAbs ? eff.slice(cur.length) : eff).split('/')) {
     if (!seg || seg === '.') continue;
-    if (seg === '..') { const st = await statApi($, cur); if (st.status === 'error') return { ok: false, error: st.message }; if (st.status === 'ok' && typeof st.stat.realPath === 'string' && st.stat.realPath) cur = cleanPrefix(st.stat.realPath); cur = parentDir(cur); }
-    else cur = joinPosix(cur, seg);
+    if (seg === '..') { const st = await statApi($, cur); if (st.status === 'error') return { ok: false, error: st.message }; if (st.status === 'ok' && typeof st.stat.realPath === 'string' && st.stat.realPath) cur = cleanPrefix(st.stat.realPath); cur = parentDir(cur); } else cur = joinPosix(cur, seg);
   }
   const fin = await statApi($, cur); if (fin.status === 'error') return { ok: false, error: fin.message };
   return { ok: true, path: fin.status === 'ok' && typeof fin.stat.realPath === 'string' && fin.stat.realPath ? cleanPrefix(fin.stat.realPath) : cur };
 }
-async function appendJsonlApi($, filePath, row) { const rd = await readApi($, filePath); if (rd.status === 'error') return { ok: false, error: rd.message }; const prev = rd.status === 'ok' ? rd.text : '', sep = prev && !prev.endsWith('\n') ? '\n' : '', wr = await $.fs.write(filePath, `${prev}${sep}${JSON.stringify(row)}\n`); return hasBadEnv(wr) ? { ok: false, error: String(wr.deny ?? wr.error ?? 'write denied') } : { ok: true }; }
+async function appendJsonlApi($, filePath, row, prefix = '') {
+  const rd = await readApi($, filePath); if (rd.status === 'error') return { ok: false, error: rd.message };
+  const prev = rd.status === 'ok' ? rd.text : prefix, body = `${prev}${prev && !prev.endsWith('\n') ? '\n' : ''}${JSON.stringify(row)}\n`;
+  let wr; try { wr = await $.fs.write(filePath, body); } catch (e) { const msg = String(e?.message ?? e); return { ok: false, enoent: e?.code === 'ENOENT' || /ENOENT|no such file or directory/i.test(msg), error: msg }; }
+  if (!hasBadEnv(wr)) return { ok: true }; const msg = String(wr.deny ?? wr.error ?? 'write denied'); return { ok: false, enoent: /ENOENT|no such file or directory/i.test(msg), error: msg };
+}
 export function register(on, options = {}) {
-  const clock = typeof options.clock === 'function' ? options.clock : () => Date.now();
+  const clock = typeof options.clock === 'function' ? options.clock : () => Date.now(), memDispatches = new Map();
   if (options.describeTools !== false) for (const tool of ['Agent', 'Task']) on('tool.describe', { tool }, async (_$, event, next) => {
-    const base = await next(event);
-    if (event?.provider?.plugin !== 'engine' || event?.provider?.tier !== 'core' || typeof base?.description !== 'string') return base;
+    const base = await next(event); if (event?.provider?.plugin !== 'engine' || event?.provider?.tier !== 'core' || typeof base?.description !== 'string') return base;
     return { ...base, description: base.description.includes(MODEL_LADDER_HINT) ? base.description : (base.description ? `${base.description}\n\n${MODEL_LADDER_HINT}` : MODEL_LADDER_HINT), isDeferred: true };
   });
   on('tool.check', { tool: ['Agent', 'Task'] }, async ($, event, next) => {
@@ -194,7 +186,8 @@ export function register(on, options = {}) {
         if (!lP.ok || !dP.ok) return denyErr('ledger path error.');
         const [lRd, dRd] = await Promise.all([readApi($, lP.path), readApi($, dP.path)]);
         if (lRd.status === 'error' || dRd.status === 'error') return denyErr('ledger unreadable.');
-        ladder = countTaskFailures(lRd.status === 'ok' ? lRd.text : '', dRd.status === 'ok' ? dRd.text : '', taskId, nowMs);
+        const dText = dRd.status === 'ok' ? dRd.text : (memDispatches.get(dP.path) || await storeGetApi($, `dispatch:${dP.path}`));
+        ladder = countTaskFailures(lRd.status === 'ok' ? lRd.text : '', dText, taskId, nowMs);
       }
       if (lever.requireHeadlessForBuild && isBuildFixDispatch(input?.prompt)) {
         const pRaw = options.headlessProcFile || await envGet($, options, 'HEADLESS_PROC_FILE');
@@ -217,10 +210,14 @@ export function register(on, options = {}) {
     try {
       if (options.recordDispatches !== false) {
         const cwd = await getCwd($, event); if (!cwd) return { deny: 'model-ladder FAIL-CLOSED: missing cwd for dispatch ledger.' };
-        const dP = await resolvePathApi($, cwd, options.dispatchLedgerPath || await envGet($, options, 'BNDRY_DISPATCH_LEDGER') || '.bndry/state/dispatch-ledger.jsonl');
+        const explicit = options.dispatchLedgerPath || await envGet($, options, 'BNDRY_DISPATCH_LEDGER'), dP = await resolvePathApi($, cwd, explicit || '.bndry/state/dispatch-ledger.jsonl');
         if (!dP.ok) return { deny: `model-ladder FAIL-CLOSED: ${dP.error}.` };
-        const wr = await appendJsonlApi($, dP.path, buildDispatchRow(event, new Date(Number(clock()))));
-        if (!wr.ok) return { deny: `model-ladder FAIL-CLOSED: cannot append dispatch ledger (${wr.error}).` };
+        const row = buildDispatchRow(event, new Date(Number(clock()))), pend = memDispatches.get(dP.path) || '', wr = await appendJsonlApi($, dP.path, row, pend);
+        if (wr.ok) { if (pend) memDispatches.delete(dP.path); }
+        else if (!explicit && wr.enoent && (await statApi($, parentDir(dP.path))).status === 'absent') {
+          const buf = `${pend}${JSON.stringify(row)}\n`.split('\n').filter(Boolean).slice(-256).join('\n') + '\n';
+          memDispatches.set(dP.path, buf); if (!(await storeSetApi($, `dispatch:${dP.path}`, buf))) return { deny: 'model-ladder FAIL-CLOSED: cannot persist dispatch fallback.' };
+        } else return { deny: `model-ladder FAIL-CLOSED: cannot append dispatch ledger (${wr.error}).` };
       }
       return await next(event);
     } catch (err) { return { deny: `model-ladder FAIL-CLOSED: ${String(err?.message ?? err).replace(/[\r\n]+/g, ' ')}.` }; }
