@@ -977,10 +977,13 @@ export function pruneFailureCandidates(rawStore, config, nowMs = Date.now()) {
   if (rawStore !== undefined && rawStore !== null && (!isPlainObj(rawStore) || rawStore.version !== 1 || !Array.isArray(rawStore.entries) || Object.keys(rawStore).some((k) => k !== "version" && k !== "entries"))) return null;
   const cfg = normalizeLearningConfig(config), cutoff = nowMs - cfg.ttlDays * MS_PER_DAY, deduped = new Map();
   for (const item of rawStore ? rawStore.entries : []) {
-    const cand = isPlainObj(item) ? extractFailureCandidate(item) : null, lastSeen = Number.isFinite(Number(item?.lastSeen)) ? Number(item.lastSeen) : nowMs;
+    const cand = isPlainObj(item) ? extractFailureCandidate(item) : null;
     if (!isPlainObj(item) || !cand || typeof item.key !== "string" || item.key !== cand.key || typeof item.commandStem !== "string" || typeof item.signature !== "string" || cand.commandStem !== item.commandStem.trim()) return null;
+    for (const timestamp of [item.lastSeen, item.firstSeen]) {
+      if (timestamp !== undefined && (!Number.isFinite(timestamp) || timestamp <= 0)) return null;
+    }
+    const { lastSeen = nowMs, firstSeen = lastSeen } = item;
     if (lastSeen < cutoff) continue;
-    const firstSeen = Number.isFinite(Number(item.firstSeen)) ? Number(item.firstSeen) : lastSeen;
     const count = toBoundInt(item.count, 1, 1, 1_000_000);
     const sessions = Array.isArray(item.sessions) ? [...new Set(item.sessions.filter((s) => typeof s === "string" && s))].slice(-MAX_SESSIONS_PER_ENTRY) : [];
     const prev = deduped.get(cand.key);
