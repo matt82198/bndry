@@ -65,16 +65,14 @@ const probeStdinFailClosed = (script, args = []) => {
   const e = runNode(script, args, { input: '' }), b = runNode(script, args, { input: '{malformed' });
   return { ok: isDeniedHookRes(e) && isDeniedHookRes(b), kind: 'empty_stdin', emptyStatus: e.status, badStatus: b.status };
 };
-async function probeDescribeContract(fn, host, tool, checkNonCore = true) {
+async function probeDescribeContract(fn, host, tool) {
   const coreEv = { tool, provider: { plugin: 'engine', tier: 'core' } };
   const d1 = await fn(host, coreEv, async () => ({ name: tool, description: 'Base.' }));
   const d2 = await fn(host, coreEv, async () => d1);
   if (d2?.description !== d1?.description) return { ok: false, kind: 'describe_contract' };
-  if (checkNonCore) {
-    const mcp = await fn(host, { tool, provider: { plugin: 'mcp', tier: 'user' } }, async () => ({ name: tool, description: 'MCP.' }));
-    const nonStr = await fn(host, coreEv, async () => ({ name: tool, description: null }));
-    if (mcp?.description !== 'MCP.' || nonStr?.description !== null) return { ok: false, kind: 'describe_contract' };
-  }
+  const mcp = await fn(host, { tool, provider: { plugin: 'mcp', tier: 'user' } }, async () => ({ name: tool, description: 'MCP.' }));
+  const nonStr = await fn(host, coreEv, async () => ({ name: tool, description: null }));
+  if (mcp?.description !== 'MCP.' || nonStr?.description !== null) return { ok: false, kind: 'describe_contract' };
   return { ok: true, kind: 'describe_contract' };
 }
 async function probeCheckMonotonicity(fn, host, ev) {
@@ -153,15 +151,15 @@ for (const name of PLUGINS) {
     assert.equal(fault.ok, true, `${name} failed host-fault safety on ${fault.event}`);
     for (const { event, match, fn } of handlers) {
       const tool = Array.isArray(match?.tool) ? match.tool[0] : (match?.tool || 'Bash');
-      if (event === 'tool.describe') assert.equal((await probeDescribeContract(fn, makeMemHost('/repo'), tool, name !== 'file-leases')).ok, true);
+      if (event === 'tool.describe') assert.equal((await probeDescribeContract(fn, makeMemHost('/repo'), tool)).ok, true);
       if (event === 'tool.check') assert.equal((await probeCheckMonotonicity(fn, makeMemHost('/repo'), { tool, cwd: '/repo', session_id: 's1', args: { file_path: 'src/a.js', command: 'echo ok' } })).ok, true);
     }
   });
 }
 
-test('T2 [file-leases]: tool.describe skips non-core providers and non-string descriptions', knownTodo('KNOWN DEFECT: plugins/file-leases/hooks/register.js:430-436 omits provider engine/core and typeof description === string guards'), async () => {
+test('T2 [file-leases]: tool.describe skips non-core providers and non-string descriptions', async () => {
   const descFn = (await loadPlugin(pJoin('file-leases', 'hooks', 'register.js'))).handlers.find((h) => h.event === 'tool.describe').fn;
-  assert.equal((await probeDescribeContract(descFn, makeMemHost('/repo'), 'Edit', true)).ok, true);
+  assert.equal((await probeDescribeContract(descFn, makeMemHost('/repo'), 'Edit')).ok, true);
 });
 
 test('T3a: in-process symlink-before-.. and Windows extended/UNC path equivalence (R-PATHS & Arch-2)', async () => {
@@ -203,7 +201,7 @@ test('T4 [gate-inventory]: UTF-8 BOM config parses cleanly', async () => {
     assert.equal(probeBomConfig(() => runNode(pJoin('gate-inventory', 'cli', 'gate-inventory.mjs'), ['--root', tmp]).status === 0).ok, true);
   });
 });
-test('T4 [output-cap]: UTF-8 BOM .bndry/output-cap.json parses cleanly', knownTodo('KNOWN DEFECT: plugins/output-cap/hooks/register.js:394,441 rejects UTF-8 BOM config as config-malformed'), async () => {
+test('T4 [output-cap]: UTF-8 BOM .bndry/output-cap.json parses cleanly', async () => {
   const mod = await import(pathToFileURL(pJoin('output-cap', 'hooks', 'register.js')).href);
   const bom = '\uFEFF' + JSON.stringify({ mode: 'on', max_chars: 20000, read_cap: { mode: 'on', max_bytes: 30000 } });
   assert.equal(mod.parseOutputCapConfig(bom).ok, true); assert.equal(mod.parseReadCapConfig(bom).ok, true);
@@ -225,14 +223,10 @@ test('T4 [hook-guidance]: UTF-8 BOM .claude/failure-guidance.json parses cleanly
   assert.equal(mod.runIntakeCli(['list', '--file', '.claude/failure-guidance.json'], { cwd: '/repo', readFile: () => '\uFEFF{"entries":[]}', writeFile: () => {}, stdout: () => {}, stderr: () => {} }), 0);
 });
 test('T4b: strict XFAIL guard — remove knownTodo immediately once any tracked defect is fixed', async () => {
-  const oc = await import(pathToFileURL(pJoin('output-cap', 'hooks', 'register.js')).href);
-  assert.equal(oc.parseOutputCapConfig('\uFEFF{"mode":"on","max_chars":20000}').ok, false, 'output-cap BOM fixed: remove knownTodo');
   const maps = await import(pathToFileURL(pJoin('maps', 'hooks', 'register.js')).href);
   assert.equal((await maps.discoverMaps(makeMemHost('/repo', { '/repo/.claude/maps.json': '\uFEFF{"maps":["custom/MAP.md"]}', '/repo/custom/MAP.md': '# M\n## C\n' }))).length, 0, 'maps BOM fixed: remove knownTodo');
   const hg = await import(pathToFileURL(pJoin('hook-guidance', 'hooks', 'register.js')).href);
   assert.equal(hg.runIntakeCli(['list', '--file', '.claude/failure-guidance.json'], { cwd: '/repo', readFile: () => '\uFEFF{"entries":[]}', writeFile: () => {}, stdout: () => {}, stderr: () => {} }), 2, 'hook-guidance BOM fixed: remove knownTodo');
-  const flDesc = (await loadPlugin(pJoin('file-leases', 'hooks', 'register.js'))).handlers.find((h) => h.event === 'tool.describe').fn;
-  assert.equal((await probeDescribeContract(flDesc, makeMemHost('/repo'), 'Edit', true)).ok, false, 'file-leases describe fixed: remove knownTodo');
 });
 
 test('T5: GIT_DIR and GIT_WORK_TREE env leaks are scrubbed (positive & negative oracles)', async () => {

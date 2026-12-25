@@ -1005,6 +1005,18 @@ test('package files contain zero forbidden internal references, lane wording, gu
   }
 });
 
+test('both config readers accept one leading BOM and still reject malformed JSON', () => {
+  const shared = JSON.stringify({ mode: 'on', max_chars: 20000, read_cap: { mode: 'on', max_bytes: 500 } });
+  for (const parse of [parseOutputCapConfig, parseReadCapConfig]) {
+    const plain = parse(shared);
+    assert.equal(plain.ok, true);
+    assert.deepEqual(parse('\uFEFF' + shared), plain);
+    for (const invalid of ['\uFEFF{', '\uFEFF', '\uFEFF\uFEFF' + shared, ' \uFEFF' + shared]) {
+      assert.equal(parse(invalid).code, 'config-malformed');
+    }
+  }
+});
+
 test('shared .bndry/output-cap.json supports single-feature configs and nested read_cap root inheritance', async () => {
   await withTempDir(async (dir) => {
     const cwd = path.join(dir, 'repo');
@@ -1021,7 +1033,7 @@ test('shared .bndry/output-cap.json supports single-feature configs and nested r
     assert.equal(parsedReadA.ok, true, `output-cap-only config must parse as read_cap off: ${parsedReadA.message}`);
     assert.equal(parsedReadA.config.mode, 'off');
 
-    fs.writeFileSync(path.join(bndryDir, 'output-cap.json'), cfgOutOnly);
+    fs.writeFileSync(path.join(bndryDir, 'output-cap.json'), '\uFEFF' + cfgOutOnly);
     assert.equal(processPreToolUseRead({
       session_id: 's-shared-a',
       cwd,
