@@ -45,6 +45,11 @@
       "description": "Fail-closed dead-gate detector: verifies every configured gate script is wired to a live invoker (CI workflows, git hooks, package scripts, or Claude Code hooks) and catches transitive dead gates and stale allowlists."
     },
     {
+      "name": "lane-contract",
+      "source": "./plugins/lane-contract",
+      "description": "Refusal-first Agent and Task dispatch guard for Claude Code: pointer-brief byte caps, progress handoff paths, minimal contract citations, build PURPOSE pins, and read-only write protection."
+    },
+    {
       "name": "model-ladder",
       "source": "./plugins/model-ladder",
       "description": "Explicit subagent model enforcement for Claude Code: haiku default, TTL-bounded cost lever, failure-earned haiku-to-sonnet-to-opus task ladder, and opt-in headless CLI worker routing."
