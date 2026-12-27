@@ -56,7 +56,7 @@ test("CAPABILITIES, NEVER_AUTO_ALLOW, and tool.describe placement and guidance c
   on("tool.describe", (_, e) => ({ description: e.description, isDeferred: false }));
   for (const tool of ["Bash", "PowerShell"]) {
     const first = await $.tool.describe({ tool, description: "Core", provider: core }), second = await $.tool.describe({ tool, description: first.description, provider: core });
-    expect(first.isDeferred).toBe(false); expect(first.description).toContain('onFailure: "block"'); expect(first.description).toContain("allowManagedHooksOnly");
+    expect(first.isDeferred).toBe(false); expect(first.description).toContain("ask before retrying a denied action"); expect(first.description).not.toContain("onFailure"); expect(first.description).not.toContain("allowManagedHooksOnly");
     expect(second.description.indexOf(SHELL_PERMISSIONS_HINT)).toBe(second.description.lastIndexOf(SHELL_PERMISSIONS_HINT));
   }
   expect((await $.tool.describe({ tool: "Edit", description: "Core", provider: core })).description).toContain(FILE_PERMISSIONS_HINT);
