@@ -58,6 +58,11 @@
       "name": "lane-lifecycle",
       "source": "./plugins/lane-lifecycle",
       "description": "Caps subagent context and turn burn (100k Haiku watchdog), blocks subagent Monitor stalls, and prevents undrained SendMessage pile-ons."
+    },
+    {
+      "name": "test-isolation",
+      "source": "./plugins/test-isolation",
+      "description": "Fail-closed test-runner isolation: throwaway HOME and git config, real-home SHA-256 hash tripwire, and git remote-refs tripwire with explicit SKIPPED reporting."
     }
   ],
   "metadata": {
