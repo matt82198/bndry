@@ -379,6 +379,11 @@ function validateReadCapObject(obj, root) {
   };
 }
 
+function parseConfigJson(rawText) {
+  // Windows editors can write a UTF-8 BOM. Only consume it at the start.
+  return JSON.parse(rawText.replace(/^\uFEFF/, ''));
+}
+
 /**
  * Parse and validate output-cap config JSON text.
  * Supports read_cap-only shared configs (returning output-cap mode 'off' when valid).
@@ -391,7 +396,7 @@ export function parseOutputCapConfig(rawText) {
   }
   let obj;
   try {
-    obj = JSON.parse(rawText);
+    obj = parseConfigJson(rawText);
   } catch (err) {
     return { ok: false, code: 'config-malformed', message: `invalid JSON (${String(err?.message ?? err).replace(/[\r\n]+/g, ' ')})` };
   }
@@ -438,7 +443,7 @@ export function parseReadCapConfig(rawText) {
   }
   let root;
   try {
-    root = JSON.parse(rawText);
+    root = parseConfigJson(rawText);
   } catch (err) {
     return { ok: false, code: 'config-malformed', message: `invalid JSON (${String(err?.message ?? err).replace(/[\r\n]+/g, ' ')})` };
   }

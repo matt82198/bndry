@@ -60,7 +60,7 @@ def _load_consumer_config(repo_path: str, explicit_config: str | None) -> dict:
         return {"maxScanBytes": None, "redactionSourceFiles": set(), "ignorePaths": set()}
 
     try:
-        raw_text = cfg_path.read_text(encoding="utf-8")
+        raw_text = cfg_path.read_text(encoding="utf-8-sig")
         data = json.loads(raw_text)
     except Exception as exc:
         raise ValueError(f"Invalid JSON in {cfg_path}: {exc}") from exc
