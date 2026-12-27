@@ -1066,7 +1066,7 @@ function parseExistingCatalog(existingText) {
   if (existingText === null || existingText === undefined) return { ok: true, doc: { version: 1, entries: [] } };
   if (typeof existingText !== "string" || !existingText.trim() || utf8ByteLength(existingText) > 65536) return { ok: false, error: "Catalog file is empty or exceeds 65536 bytes" };
   let doc;
-  try { doc = JSON.parse(existingText); } catch { return { ok: false, error: "Catalog file is not valid JSON" }; }
+  try { doc = JSON.parse(existingText.replace(/^\uFEFF/, "")); } catch { return { ok: false, error: "Catalog file is not valid JSON" }; }
   if (!isPlainObj(doc) || Object.keys(doc).some((k) => k !== "version" && k !== "enabled" && k !== "entries")) return { ok: false, error: "Invalid catalog root keys" };
   if ((doc.version !== undefined && doc.version !== 1) || (doc.enabled !== undefined && typeof doc.enabled !== "boolean") || (doc.entries !== undefined && !Array.isArray(doc.entries))) return { ok: false, error: "Invalid catalog header fields" };
   for (const item of doc.entries ?? []) {

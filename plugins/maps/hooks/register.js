@@ -116,7 +116,7 @@ async function readConfiguredMaps($, cwd) {
   const raw = await safeRead($, configPath);
   if (typeof raw !== "string" || !raw.trim()) return [];
   try {
-    const parsed = JSON.parse(raw);
+    const parsed = JSON.parse(raw.replace(/^\uFEFF/, ""));
     if (!Array.isArray(parsed?.maps)) return [];
     const out = [];
     for (const item of parsed.maps) {
