@@ -535,11 +535,13 @@ export class FsClaimStore {
     } catch (err) {
       for (const rec of acquired) {
         try {
-          const lp = this._leasePath(rec.path);
-          const cur = readLeaseFileSync(lp);
-          if (cur && cur.leaseId === leaseId) {
-            fs.unlinkSync(lp);
-          }
+          this._withReclaimLock(rec.path, () => {
+            const lp = this._leasePath(rec.path);
+            const cur = readLeaseFileSync(lp);
+            if (cur && cur.leaseId === leaseId) {
+              fs.unlinkSync(lp);
+            }
+          });
         } catch {}
       }
       throw err;

@@ -1,0 +1,8 @@
+{
+  "name": "lane-contract",
+  "version": "0.1.0",
+  "license": "MIT",
+  "description": "Refusal-first Agent and Task dispatch guard: pointer-brief byte caps, progress handoff paths, minimal contract citations, build PURPOSE pins, and read-only write protection.",
+  "network": { "hosts": [] },
+  "author": { "name": "Matt Culliton" }
+}

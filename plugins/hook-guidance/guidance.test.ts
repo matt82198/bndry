@@ -808,6 +808,22 @@ test("custom .claude/failure-guidance.json uses linear O(N) flagValues/glob matc
   expect(fallbackDesc.description).toContain("[acr-codex-review-model-id]");
 });
 
+test("failure candidates reject malformed timestamps before expiry and default only missing timestamps", () => {
+  const fx = hookGuidance as Record<string, any>;
+  const candidate = fx.extractFailureCandidate({ tool: "Bash", command: "git push", exitCode: 128, output: "fatal: no upstream" });
+  const now = 1_700_000_000_000;
+  const prune = (timestamps: object) => fx.pruneFailureCandidates({ version: 1, entries: [{ ...candidate, ...timestamps }] }, DEFAULT_LEARNING_CONFIG, now);
+  for (const field of ["lastSeen", "firstSeen"]) {
+    for (const value of [null, "", "123", true, 0, -1, NaN, Infinity]) {
+      expect(prune({ [field]: value })).toBeNull();
+    }
+  }
+  expect(prune({ firstSeen: null, lastSeen: 1 })).toBeNull();
+  expect(prune({ lastSeen: 1 }).entries).toEqual([]);
+  expect(prune({}).entries[0].lastSeen).toBe(now);
+  expect(prune({ lastSeen: now - 1 }).entries[0].firstSeen).toBe(now - 1);
+});
+
 test("unmatched nonzero command failures record bounded sanitized candidates without auto-promoting or duplicating matched/policy/off calls", async ($, on) => {
   const fx = hookGuidance as Record<string, any>;
   expect(fx.extractFailureCandidate({ tool: "Read", command: "git push", exitCode: 1, output: "fatal: boom error" })).toBeNull();
@@ -840,6 +856,7 @@ test("unmatched nonzero command failures record bounded sanitized candidates wit
   throwStoreGet = false;
   expect([storeMem.get("failure-guidance-candidates").entries.length, storeMem.get("failure-guidance-candidates").entries[0].commandStem]).toEqual([1, "git push"]);
   const savedV1 = storeMem.get("failure-guidance-candidates"), badStores = [{ version: 2, entries: [{ key: "v2" }] }, { version: 1, entries: [{}] }, { version: 1, entries: [{ tool: "Bash", commandStem: "npm test", exitCode: 1, signature: "Missing script: test" }] }, { version: 1, entries: [{ tool: "Bash", command: "npm test", exitCode: 1, output: "Missing script: test" }] }];
+  badStores.push({ version: 1, entries: [{ ...savedV1.entries[0], lastSeen: null }] });
   for (const badStore of badStores) {
     expect(fx.recordFailureCandidateInStore(badStore, { tool: "Bash", command: "npm publish", exitCode: 9, output: "fatal: boom" }, DEFAULT_LEARNING_CONFIG)).toBeNull();
     storeMem.set("failure-guidance-candidates", badStore);

@@ -487,7 +487,7 @@ export function register(on, options = {}) {
           const realRoot = await pluginRealPath($, repoRoot);
           const candidates = new Set([canonicalClaimPath(realPath, { repoRoot: realRoot })]);
           if (cwd && !repoRoot) {
-            const rel = canonicalClaimPath(rawPath, { cwd, repoRoot: cwd });
+            const rel = canonicalClaimPath(realPath, { repoRoot: await pluginRealPath($, cwd) });
             if (rel && rel !== '.') candidates.add(rel);
           }
 
