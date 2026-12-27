@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.7.2] - Unreleased
+
+- `hook-guidance` 0.7.2 keeps recording candidates when a stored timestamp is malformed.
+- `maps` 0.1.1 and `hook-guidance` 0.7.2 read JSON configuration files saved with a leading UTF-8 byte order mark. Malformed JSON still fails validation.
+- Seven plugins join the marketplace at 0.1.0. `file-leases` coordinates edits, `secret-scanner` checks staged and committed files, `output-cap` archives long shell output, and `gate-inventory` finds checks that never run.
+- For subagents, `lane-contract` checks dispatch instructions, `lane-lifecycle` limits context and turns, and `model-ladder` controls model selection.
+- `permissions` and `review-workflow` remain at 0.1.0.
+
 ## [0.7.1] - 2026-12-15
 
 Packaging and naming. No behavior change in any `register.js`.

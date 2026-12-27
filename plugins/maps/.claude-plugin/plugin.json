@@ -1,6 +1,6 @@
 {
   "name": "maps",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "license": "MIT",
   "description": "Just-In-Time codebase map discovery for Claude Code: dynamically surface verified project map paths and headings on Agent/Task discovery with zero boot bloat.",
   "network": {

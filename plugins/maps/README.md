@@ -1,4 +1,4 @@
-# maps (`v0.1.0`)
+# maps (`v0.1.1`)
 
 Standalone Claude Code Mods plugin for **Just-In-Time (JIT) codebase map discovery**:
 

@@ -35,12 +35,12 @@ Add the marketplace once. To install another plugin, replace `hook-guidance` in 
 
 | Plugin | What it does |
 | --- | --- |
-| [hook-guidance](./plugins/hook-guidance/README.md)<br>0.7.1 | Reminds Claude to read before editing and suggests fixes for known command failures. |
+| [hook-guidance](./plugins/hook-guidance/README.md)<br>0.7.2 | Reminds Claude to read before editing and suggests fixes for known command failures. |
 | [permissions](./plugins/permissions/README.md)<br>0.1.0 | Asks for approval on sensitive paths and remembers denied targets across tools. |
 | [file-leases](./plugins/file-leases/README.md)<br>0.1.0 | Blocks `Edit` and `Write` when another session holds a lease on the file. |
 | [secret-scanner](./plugins/secret-scanner/README.md)<br>0.1.0 | Guards Git commands. Install its Git hooks in each repository to scan staged and committed content for secrets. |
 | [output-cap](./plugins/output-cap/README.md)<br>0.1.0 | Shows the start and end of long shell results and saves the full output to disk. Capping is off until configured. |
-| [maps](./plugins/maps/README.md)<br>0.1.0 | Shows workspace map paths and headings when Claude discovers `Agent` or `Task`. |
+| [maps](./plugins/maps/README.md)<br>0.1.1 | Shows workspace map paths and headings when Claude discovers `Agent` or `Task`. |
 | [review-workflow](./plugins/review-workflow/README.md)<br>0.1.0 | Adds prompts for independent pull request reviews and for assigning work to subagents. |
 
 The [marketplace](./.claude-plugin/marketplace.json) lists the plugins above. Versions come from each plugin’s manifest in this checkout. Every plugin declares an empty network host list and has no runtime npm dependencies. The secret scanner also requires Python 3.
