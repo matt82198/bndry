@@ -1,0 +1,48 @@
+{
+  "name": "@bndry.dev/claim-binding",
+  "version": "0.1.0",
+  "description": "Stop-time claim-binding enforcement, configurable measured-cap guard, and offline --replay transcript auditor for Claude Code. Zero dependencies, no network.",
+  "license": "MIT",
+  "type": "module",
+  "bin": {
+    "bndry-claim-binding": "./hooks/cli.mjs"
+  },
+  "exports": {
+    ".": "./hooks/register.js",
+    "./hooks/register.js": "./hooks/register.js",
+    "./cli": "./hooks/cli.mjs"
+  },
+  "scripts": {
+    "test": "node --test ./claim-binding.test.mjs"
+  },
+  "author": "Matt Culliton",
+  "homepage": "https://bndry.dev/registry",
+  "bugs": {
+    "url": "https://github.com/matt82198/bndry/issues"
+  },
+  "keywords": [
+    "bndry",
+    "claude-code",
+    "claude-code-plugin",
+    "ai-agents",
+    "guardrails",
+    "claim-binding",
+    "stop-hook",
+    "fail-closed"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/matt82198/bndry.git",
+    "directory": "plugins/claim-binding"
+  },
+  "files": [
+    ".claude-plugin/plugin.json",
+    "hooks/hooks.json",
+    "hooks/register.js",
+    "hooks/cli.mjs"
+  ],
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
+  }
+}

@@ -58,6 +58,11 @@
       "name": "lane-lifecycle",
       "source": "./plugins/lane-lifecycle",
       "description": "Caps subagent context and turn burn (100k Haiku watchdog), blocks subagent Monitor stalls, and prevents undrained SendMessage pile-ons."
+    },
+    {
+      "name": "claim-binding",
+      "source": "./plugins/claim-binding",
+      "description": "Stop-time claim-binding enforcement, configurable measured-cap guard, and offline --replay transcript auditor for Claude Code."
     }
   ],
   "metadata": {
