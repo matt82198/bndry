@@ -13,8 +13,11 @@ const IS_WIN = process.platform === "win32";
 const spawnCli = (args, env) => spawnSync(process.execPath, [CLI, ...args], { env, encoding: "utf8", windowsHide: true });
 
 function writePyStub(binDir, name, exitCode, ver = "3.12") {
+  // POSIX truncates exit 9009 to 49. Exercise the documented Store diagnostic
+  // there, and keep the actual 9009 status path covered on Windows.
+  const diagnostic = exitCode === 9009 ? "echo 'Microsoft Store' >&2\n" : "";
   const file = join(binDir, IS_WIN ? `${name}.cmd` : name);
-  writeFileSync(file, IS_WIN ? `@echo off\r\n${exitCode === 0 ? `echo ${ver}\r\n` : ""}exit /b ${exitCode}\r\n` : `#!/usr/bin/env sh\n${exitCode === 0 ? `echo ${ver}\n` : ""}exit ${exitCode}\n`, "utf8");
+  writeFileSync(file, IS_WIN ? `@echo off\r\n${exitCode === 0 ? `echo ${ver}\r\n` : ""}exit /b ${exitCode}\r\n` : `#!/usr/bin/env sh\n${diagnostic}${exitCode === 0 ? `echo ${ver}\n` : ""}exit ${exitCode}\n`, "utf8");
   if (!IS_WIN) chmodSync(file, 0o755);
 }
 
@@ -67,10 +70,10 @@ describe("@bndry.dev/doctor (slice 1a)", () => {
     writeFileSync(join(wtGit, "commondir"), "../..\n"); writeFileSync(join(wtDir, ".git"), `gitdir: ${wtGit}\n`);
     assert.equal(spawnCli(["--repo", wtDir, "--claude-config-dir", configDir], env).status, 0);
   }));
-  it("exits 1 on stub python3 exiting 9009 and on Node < 20", () => withFixture({ py3Code: 9009 }, ({ repoDir, configDir, binDir, env, run }) => {
+  it("exits 1 on a Python Store stub and on Node < 20", () => withFixture({ py3Code: 9009 }, ({ repoDir, configDir, binDir, env, run }) => {
     const res = run(["--json"]);
     assert.equal(res.status, 1, res.stdout + res.stderr);
-    assert.ok(JSON.parse(res.stdout).findings.some((f) => f.code === "python3-store-stub" && f.message.includes("9009")));
+    assert.ok(JSON.parse(res.stdout).findings.some((f) => f.code === "python3-store-stub" && f.message.includes(IS_WIN ? "exit 9009" : "exit 49")));
     const low = runDoctor({ repoDir, claudeConfigDir: configDir, env: { ...env, PATH: binDir, Path: binDir }, nodeVersion: "18.19.0" });
     assert.equal(low.exitCode, 1); assert.ok(low.findings.some((f) => f.code === "node-version"));
   }));
