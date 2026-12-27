@@ -749,6 +749,9 @@ function runBashStep(bashBin, script, { cwd, env = {}, prependPath = null } = {}
       delete childEnv[k];
     }
   }
+  // The stub uses /usr/bin/env bash. Keep its interpreter in Git for
+  // Windows even when System32's WSL launcher precedes Git on PATH.
+  if (process.platform === "win32") existingPath = resolve(bashBin, "..") + delimiter + existingPath;
   childEnv.PATH = prependPath ? `${prependPath}${delimiter}${existingPath}` : existingPath;
   Object.assign(childEnv, env);
   return spawnSync(bashBin, ["-c", script], {
