@@ -16,7 +16,9 @@ const fwd = p => p.replace(/\\/g, '/');
 const readText = (...parts) => readFileSync(join(ROOT, ...parts), 'utf8').replace(/\r\n/g, '\n');
 const marketplace = JSON.parse(readText('.claude-plugin', 'marketplace.json'));
 const LISTED = marketplace.plugins.map(entry => entry.name);
-const releaseTag = 'v' + JSON.parse(readText('plugins', 'hook-guidance', 'package.json')).version;
+const versionOf = name => JSON.parse(readText('plugins', name, 'package.json')).version;
+const releaseTag = 'v' + versionOf('hook-guidance');
+const mapsTag = 'maps--v' + versionOf('maps');
 
 function resolveBash() {
   const candidates = process.platform === 'win32'
@@ -228,7 +230,9 @@ test('item 3: only <listed-plugin>--v<semver> matching that plugin version, or v
 test('item 4: the publish step stops on any npm view failure that is not a confirmed not-found', () => {
   for (const view of ['e500', 'empty_fail']) {
     withFixture({}, fx => {
-      const res = runPublish(fx, 'maps--v0.1.0', { view });
+      const res = runPublish(fx, mapsTag, { view });
+      assert.ok(readFileSync(fx.npmLog, 'utf8').includes('view @bndry.dev/maps@' + versionOf('maps') + ' version'),
+        'the registry error must be reached with the current Maps version');
       assert.notEqual(res.status, 0, `npm view mode ${view} must fail the step, ${detail(res)}`);
       assert.deepEqual(publishCalls(fx), [], `npm view mode ${view} must not reach npm publish`);
     });
@@ -245,7 +249,7 @@ test('a valid single-plugin tag still reaches the stubbed publish, and a valid v
     const parsed = JSON.parse(sums.slice('sums='.length));
     assert.deepEqual(parsed.map(e => e.n), pluginsIn(fx).map(p => p.name));
 
-    const res = runPublish(fx, 'maps--v0.1.0');
+    const res = runPublish(fx, mapsTag);
     assert.equal(res.status, 0, `valid tag, ${detail(res)}`);
     const calls = publishCalls(fx);
     assert.equal(calls.length, 1, `exactly one publish, got ${JSON.stringify(calls)}`);
