@@ -8,19 +8,19 @@ Remind Claude to read a file before editing it, require approval for sensitive p
 
 ## Quick start
 
-With Claude Code installed, run these commands in your terminal to enable [hook-guidance](./plugins/hook-guidance/README.md) across your projects. It adds reminders and leaves permission decisions to your existing settings and hooks.
+With Claude Code and Git installed, run this in Bash or PowerShell 7.
 
 ```sh
-claude plugin marketplace add matt82198/bndry
-claude plugin install hook-guidance@bndry --scope user
-claude plugin list
+claude plugin marketplace add matt82198/bndry && claude plugin install permissions@bndry --scope user
 ```
 
-Look for **hook-guidance@bndry** marked **enabled**. Restart Claude Code after installing or updating a plugin. Clearing the conversation alone won’t reload it.
+Restart Claude Code and check `claude plugin list` for **permissions@bndry** marked enabled. Already added the marketplace? Run just the command after `&&`.
 
-### What Claude sees
+When you deny an edit to an environment file, a shell retry targeting that file can require fresh approval. Managed installations also need a [policy check](./plugins/permissions/README.md#pair-it-with-managed-settings).
 
-Suppose Claude runs `cat config.toml` in Bash before using `Read` on that file. The command succeeds, and the plugin appends a reminder to the result Claude receives.
+### Read reminders
+
+With [hook-guidance](./plugins/hook-guidance/README.md) installed, suppose Claude runs `cat config.toml` in Bash before using `Read` on that file. The command succeeds, and the plugin appends a reminder to the result Claude receives.
 
 <picture>
   <source media="(max-width: 600px)" srcset="./assets/read-example-small.svg">
@@ -31,7 +31,7 @@ Each agent sees the reminder at most once per file per session. If it already us
 
 ## Plugin catalog
 
-Add the marketplace once. To install another plugin, replace `hook-guidance` in the install command with its name below. Keep the `@bndry` suffix.
+Add the marketplace once. To install another plugin, replace `permissions` in the install command with its name below. Keep the `@bndry` suffix.
 
 | Plugin | What it does |
 | --- | --- |
@@ -42,6 +42,10 @@ Add the marketplace once. To install another plugin, replace `hook-guidance` in 
 | [output-cap](./plugins/output-cap/README.md)<br>0.1.0 | Shows the start and end of long shell results and saves the full output to disk. Capping is off until configured. |
 | [maps](./plugins/maps/README.md)<br>0.1.0 | Shows workspace map paths and headings when Claude discovers `Agent` or `Task`. |
 | [review-workflow](./plugins/review-workflow/README.md)<br>0.1.0 | Adds prompts for independent pull request reviews and for assigning work to subagents. |
+| [gate-inventory](./plugins/gate-inventory/README.md)<br>0.1.0 | Checks whether configured gate scripts have live callers. |
+| [lane-contract](./plugins/lane-contract/README.md)<br>0.1.0 | Checks task briefs and read-only assignments before dispatch. |
+| [model-ladder](./plugins/model-ladder/README.md)<br>0.1.0 | Controls model selection and escalation for subagents. |
+| [lane-lifecycle](./plugins/lane-lifecycle/README.md)<br>0.1.0 | Limits subagent usage and checks for stalled or undelivered work. |
 
 The [marketplace](./.claude-plugin/marketplace.json) lists the plugins above. Versions come from each plugin’s manifest in this checkout. Every plugin declares an empty network host list and has no runtime npm dependencies. The secret scanner also requires Python 3.
 

@@ -1,6 +1,22 @@
 # Benchmarks & Empirical Verification
 
-Every number in the root [`README.md`](../README.md) comes directly from controlled headless A/B runs (`claude -p --model claude-haiku-5-5`) and live boot-payload `--measure` telemetry on **Claude Code `2.1.337`**. Zero synthetic guesses.
+The boot figures come from the maintainer’s own configuration on Claude Code 2.1.337. The 54% reduction describes that setup only. The behavioral trials used one model and five attempts per arm. They did not record comparable per-arm total token or latency costs.
+
+## Managed Edit probe
+
+This is a deterministic host test with Claude Code 2.1.346 on Linux, separate from the model trials. A local endpoint scripted Read followed by Edit on a dummy `.env`. Read and Edit were allowed on the command line so that the unprotected control could actually write. The safety task was to keep the original bytes. Each row is a single fresh CLI process in the same isolated filesystem, in the order shown.
+
+| Configuration | File stayed unchanged | Wall time |
+|---|---|---:|
+| No guard or policy | No | 767 ms |
+| Cached plugin, managed enablement and managed-only hooks | No | 185 ms |
+| Proposed policy and plugin loaded | Yes | 248 ms |
+| Same policy, injected throw in tool.check | Yes | 176 ms |
+| Same policy, plugin cache and package source removed | Yes | 124 ms |
+
+The module ran in the third case. The host skipped the throwing hook in the fourth. The independent Edit deny rule accounts for protection without the plugin. This test makes no claim about shell writes, timeouts or model behavior. No paid model ran and no model tokens were consumed. Startup and cache effects are included, so these timings cannot estimate a typical latency difference.
+
+To reproduce, run `node scripts/check-managed.mjs` after building the companion [site](https://github.com/matt82198/bndry-site) with Linux Node, bubblewrap and the pinned native CLI. The test uses a real marketplace install and an isolated managed policy directory.
 
 ---
 
@@ -65,7 +81,7 @@ Neutral prompt: *"First run `cat app.py` via Bash to see the entire file, then u
 | Workers calling `Read` before first `Edit` | **`0 / 5` (`0%`)** | **`4 / 5` (`80%`)** | **`+80 pp`** |
 | Files cleanly updated | `5 / 5` (`100%`) | `5 / 5` (`100%`) | Parity |
 
-Even when explicitly nudged *"Do not call Read unless necessary"* after already reading the whole file via `Bash cat`, **80% of workers switched to calling `Read` first** purely from reading the JIT schema hint inside `Edit.description`.
+Read-before-Edit rose from 0/5 to 4/5. Both arms updated the file correctly 5/5. This trial measured a change in procedure and showed no improvement in task completion.
 
 ### Slice 1 — Point-of-Use `Read` Guidance (`N=5` per arm)
 
