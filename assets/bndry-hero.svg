@@ -1,0 +1,49 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="284" viewBox="0 0 1200 284" role="img" aria-labelledby="title desc">
+  <title id="title">bndry</title>
+  <desc id="desc">Parallel paths approach a boundary. One passes through the opening.</desc>
+  <rect width="1200" height="284" fill="#0b1513"/>
+
+  <!-- Custom lettering, independent of the host's font stack. -->
+  <g fill="#f5f5e9" fill-rule="evenodd" transform="translate(70 64)">
+    <path id="b" d="M0 0H26V47Q37 33 55 33C82 33 100 54 100 84S82 135 55 135Q36 135 25 120V133H0Z
+      M25 84C25 101 35 112 50 112S74 101 74 84 65 56 50 56 25 67 25 84Z"/>
+    <path id="n" d="M110 35H135V49Q145 33 166 33C189 33 201 48 201 73V133H175V78Q175 56 157 56C143 56 136 66 136 80V133H110Z"/>
+    <use href="#b" transform="translate(311 0) scale(-1 1)"/>
+    <path id="r" d="M326 35H351V54Q360 33 384 34V60H377C361 60 352 70 352 89V133H326Z"/>
+    <path id="y" d="M389 35H417L440 103 462 35H489L451 138Q441 168 415 168H397V146H410Q421 146 425 135L426 132Z"/>
+  </g>
+
+  <!-- Incoming paths, the gate and the continuing path. -->
+  <g fill="none">
+    <g stroke="#79ac97" stroke-width="3">
+      <path d="M552 304 A302 302 0 0 1 854 2 H942"/>
+      <path d="M564 304 A292 292 0 0 1 856 12 H942"/>
+      <path d="M576 304 A282 282 0 0 1 858 22 H942"/>
+      <path d="M588 304 A272 272 0 0 1 860 32 H942"/>
+      <path d="M600 304 A262 262 0 0 1 862 42 H942"/>
+      <path d="M612 304 A252 252 0 0 1 864 52 H942"/>
+      <path d="M624 304 A242 242 0 0 1 866 62 H942"/>
+      <path d="M636 304 A232 232 0 0 1 868 72 H942"/>
+      <path d="M648 304 A222 222 0 0 1 870 82 H942"/>
+      <path d="M660 304 A212 212 0 0 1 872 92 H942"/>
+      <path d="M672 304 A202 202 0 0 1 874 102 H942"/>
+      <path d="M684 304 A192 192 0 0 1 876 112 H942"/>
+      <path d="M696 304 A182 182 0 0 1 878 122 H942"/>
+      <path d="M708 304 A172 172 0 0 1 880 132 H942"/>
+      <path d="M732 304 A152 152 0 0 1 884 152 H942"/>
+      <path d="M744 304 A142 142 0 0 1 886 162 H942"/>
+      <path d="M756 304 A132 132 0 0 1 888 172 H942"/>
+      <path d="M768 304 A122 122 0 0 1 890 182 H942"/>
+      <path d="M780 304 A112 112 0 0 1 892 192 H942"/>
+      <path d="M792 304 A102 102 0 0 1 894 202 H942"/>
+      <path d="M804 304 A92 92 0 0 1 896 212 H942"/>
+      <path d="M816 304 A82 82 0 0 1 898 222 H942"/>
+      <path d="M828 304 A72 72 0 0 1 900 232 H942"/>
+      <path d="M840 304 A62 62 0 0 1 902 242 H942"/>
+      <path d="M852 304 A52 52 0 0 1 904 252 H942"/>
+      <path d="M864 304 A42 42 0 0 1 906 262 H942"/>
+    </g>
+    <path stroke="#5dffb5" stroke-width="7" d="M720 304A162 162 0 0 1 882 142H1026A202 202 0 0 0 1228 -60"/>
+    <path stroke="#5dffb5" stroke-width="24" d="M965 0V122M965 162V284"/>
+  </g>
+</svg>
