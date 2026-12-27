@@ -1,0 +1,8 @@
+{
+  "name": "lane-lifecycle",
+  "version": "0.1.0",
+  "license": "MIT",
+  "description": "Caps subagent context and turn burn (100k Haiku watchdog), blocks subagent Monitor stalls, and prevents undrained SendMessage pile-ons.",
+  "network": { "hosts": [] },
+  "author": { "name": "Matt Culliton" }
+}

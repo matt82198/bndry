@@ -1,0 +1,16 @@
+{
+  "name": "@bndry.dev/lane-contract",
+  "version": "0.1.0",
+  "description": "Refusal-first Agent and Task dispatch guard for Claude Code: pointer-brief byte caps, progress handoff paths, minimal contract citations, build PURPOSE pins, and read-only write protection. Zero dependencies, no network.",
+  "license": "MIT",
+  "type": "module",
+  "exports": { ".": "./hooks/register.js", "./hooks/register.js": "./hooks/register.js" },
+  "scripts": { "test": "node --test ./lane-contract.test.mjs" },
+  "author": "Matt Culliton",
+  "homepage": "https://bndry.dev/registry",
+  "bugs": { "url": "https://github.com/matt82198/bndry/issues" },
+  "keywords": ["bndry", "claude-code", "claude-code-plugin", "ai-agents", "subagents", "lane-contract", "fail-closed"],
+  "repository": { "type": "git", "url": "git+https://github.com/matt82198/bndry.git", "directory": "plugins/lane-contract" },
+  "files": [".claude-plugin/plugin.json", "hooks/hooks.json", "hooks/register.js"],
+  "publishConfig": { "access": "public", "registry": "https://registry.npmjs.org/" }
+}

@@ -1,0 +1,53 @@
+{
+  "name": "@bndry.dev/output-cap",
+  "version": "0.1.0",
+  "description": "Lossless PostToolUse shell output capping with SHA-256 verified disk archives, PreToolUse Read size guard, and deterministic session A/B bucketing. Zero dependencies, no network.",
+  "license": "MIT",
+  "type": "module",
+  "bin": {
+    "bndry-output-cap": "./hooks/post-tool-use.mjs",
+    "bndry-read-cap": "./hooks/pre-tool-use-read.mjs"
+  },
+  "exports": {
+    ".": "./hooks/register.js",
+    "./hooks/register.js": "./hooks/register.js",
+    "./archive": "./lib/archive.mjs",
+    "./hooks/post-tool-use.mjs": "./hooks/post-tool-use.mjs",
+    "./hooks/pre-tool-use-read.mjs": "./hooks/pre-tool-use-read.mjs"
+  },
+  "scripts": {
+    "test": "node --test ./output-cap.test.mjs"
+  },
+  "author": "Matt Culliton",
+  "homepage": "https://bndry.dev/registry",
+  "bugs": {
+    "url": "https://github.com/matt82198/bndry/issues"
+  },
+  "keywords": [
+    "bndry",
+    "claude-code",
+    "claude-code-plugin",
+    "ai-agents",
+    "output-cap",
+    "read-cap",
+    "archive",
+    "fail-closed"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/matt82198/bndry.git",
+    "directory": "plugins/output-cap"
+  },
+  "files": [
+    ".claude-plugin/plugin.json",
+    "hooks/hooks.json",
+    "hooks/register.js",
+    "hooks/post-tool-use.mjs",
+    "hooks/pre-tool-use-read.mjs",
+    "lib/archive.mjs"
+  ],
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
+  }
+}
