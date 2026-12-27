@@ -1,0 +1,45 @@
+{
+  "name": "@bndry.dev/trust-boundary",
+  "version": "0.1.0",
+  "description": "Fail-closed PreToolUse trust boundary for Claude Code: worktree-only guardrail edits, git/gh bypass-flag blocking, dynamic default-branch protection, and a hash-chained denial log. Zero dependencies, no network.",
+  "license": "MIT",
+  "type": "module",
+  "exports": {
+    ".": "./cli/trust-boundary.mjs",
+    "./hooks/register.js": "./hooks/register.js",
+    "./hooks/bypass-core.js": "./hooks/bypass-core.js"
+  },
+  "bin": {
+    "bndry-trust-boundary": "./cli/trust-boundary.mjs"
+  },
+  "author": "Matt Culliton",
+  "homepage": "https://bndry.dev/registry",
+  "bugs": {
+    "url": "https://github.com/matt82198/bndry/issues"
+  },
+  "keywords": [
+    "bndry",
+    "claude-code",
+    "claude-code-plugin",
+    "ai-agents",
+    "guardrails",
+    "trust-boundary",
+    "fail-closed"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/matt82198/bndry.git",
+    "directory": "plugins/trust-boundary"
+  },
+  "files": [
+    ".claude-plugin/plugin.json",
+    "hooks/hooks.json",
+    "hooks/register.js",
+    "hooks/bypass-core.js",
+    "cli/trust-boundary.mjs"
+  ],
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
+  }
+}

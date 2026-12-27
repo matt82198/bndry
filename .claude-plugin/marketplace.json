@@ -58,6 +58,11 @@
       "name": "lane-lifecycle",
       "source": "./plugins/lane-lifecycle",
       "description": "Caps subagent context and turn burn (100k Haiku watchdog), blocks subagent Monitor stalls, and prevents undrained SendMessage pile-ons."
+    },
+    {
+      "name": "trust-boundary",
+      "source": "./plugins/trust-boundary",
+      "description": "Fail-closed PreToolUse trust boundary for Claude Code: worktree-only guardrail edits, git/gh bypass-flag blocking, dynamic default-branch protection, and a hash-chained denial log."
     }
   ],
   "metadata": {

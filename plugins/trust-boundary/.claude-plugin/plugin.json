@@ -1,0 +1,12 @@
+{
+  "name": "trust-boundary",
+  "version": "0.1.0",
+  "license": "MIT",
+  "description": "Fail-closed PreToolUse trust boundary for Claude Code: worktree-only guardrail edits, git/gh bypass-flag blocking, dynamic default-branch protection, and a hash-chained denial audit log.",
+  "network": {
+    "hosts": []
+  },
+  "author": {
+    "name": "Matt Culliton"
+  }
+}
