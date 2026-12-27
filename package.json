@@ -3,10 +3,11 @@
   "version": "0.0.0",
   "private": true,
   "type": "module",
+  "engines": { "node": ">=20" },
   "description": "Workspace tooling for the bndry plugin marketplace. Not published.",
   "scripts": {
     "validate": "node scripts/pack-verify.mjs --validate-only",
-    "test": "node --test tests/marketplace-packs.test.mjs tests/publish-workflow.test.mjs && node scripts/pack-verify.mjs --tests-only",
+    "test": "node scripts/pack-verify.mjs --tests-only",
     "pack:all": "node scripts/pack-verify.mjs"
   }
 }

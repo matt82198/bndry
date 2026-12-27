@@ -2,7 +2,7 @@
 //
 //   node scripts/pack-verify.mjs                  full run: validate, test, pack, install the tarball, test it
 //   node scripts/pack-verify.mjs --validate-only  claude plugin validate on the marketplace and each plugin
-//   node scripts/pack-verify.mjs --tests-only     claude plugin test on each plugin in the repo
+//   node scripts/pack-verify.mjs --tests-only     run workspace and plugin tests
 //   node scripts/pack-verify.mjs --out-dir <dir>  where tarballs, SHA256SUMS.txt and manifest.json go (default dist/packs)
 //
 // Nothing here publishes. Publishing happens only in .github/workflows/publish.yml.
@@ -11,7 +11,7 @@ import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
@@ -39,14 +39,14 @@ const testsOnly = args.includes('--tests-only');
 const outFlag = args.indexOf('--out-dir');
 const outDir = resolve(outFlag >= 0 ? args[outFlag + 1] : join(ROOT, 'dist', 'packs'));
 
-function run(command, argv, cwd = ROOT) {
+function run(command, argv, cwd = ROOT, env = process.env) {
   const result = spawnSync(command, argv, {
-    cwd,
+    cwd, env,
     encoding: 'utf8',
     shell: process.platform === 'win32' && !/[\\/]/.test(command),
     maxBuffer: 64 * 1024 * 1024,
   });
-  return { status: result.status, stdout: result.stdout ?? '', stderr: result.stderr ?? '' };
+  return { status: result.status, stdout: result.stdout ?? '', stderr: result.stderr ?? result.error?.message ?? '' };
 }
 
 function must(label, command, argv, cwd) {
@@ -69,23 +69,71 @@ for (const name of PLUGINS) {
 }
 if (validateOnly) process.exit(0);
 
+// Keep plugin-relative names so installed suites resolve the same imports.
+function nodeTests(dir, recurse = false, prefix = '') {
+  const files = [];
+  for (const entry of readdirSync(join(dir, prefix), { withFileTypes: true })) {
+    const path = join(prefix, entry.name);
+    if (recurse && entry.isDirectory() && !['node_modules', '.git'].includes(entry.name)) {
+      files.push(...nodeTests(dir, true, path));
+    } else if ((!prefix || basename(prefix) === 'tests') && entry.isFile() && entry.name.endsWith('.test.mjs')) {
+      files.push(path);
+    }
+  }
+  return files.sort();
+}
+
+function runNodeTests(files, cwd, label) {
+  // A root suite invokes full verification. Only its own workspace is already running.
+  const env = { ...process.env, BNDRY_TEST_ROOT: ROOT };
+  delete env.NODE_TEST_CONTEXT; // Node otherwise suppresses nested test runners.
+  let executed = 0;
+  let failed = false;
+  for (const file of files) {
+    const result = run(process.execPath, ['--test', '--test-reporter=tap', join(cwd, file)], cwd, env);
+    const ran = /^# (?:pass|fail) [1-9]/m.test(result.stdout);
+    if (ran) executed++;
+    if (!ran || result.status !== 0) {
+      failed = true;
+      console.error('FAIL node --test ' + file + '\n' + result.stdout + result.stderr);
+    } else {
+      console.log('ok   node --test ' + file);
+    }
+  }
+  console.log(`${label} .test.mjs discovered=${files.length} executed=${executed} dormant=${files.length - executed}`);
+  return !failed && executed === files.length;
+}
+
+const rootTests = join(ROOT, 'tests');
+const workspaceTests = existsSync(rootTests) ? nodeTests(rootTests).map(f => join('tests', f)) : [];
+const pluginTests = new Map();
+let failed = false;
 for (const name of PLUGINS) {
   const dir = join(ROOT, 'plugins', name);
-  const tsTests = readdirSync(dir).filter(f => f.endsWith('.test.ts'));
-  const mjsTests = readdirSync(dir).filter(f => f.endsWith('.test.mjs')).map(f => join(dir, f));
-  const rootMjs = join(ROOT, 'tests', `${name}.test.mjs`);
-  if (existsSync(rootMjs)) mjsTests.push(rootMjs);
-  if (tsTests.length === 0 && mjsTests.length === 0) {
-    console.error(`FAIL plugins/${name}: no .test.ts or .test.mjs test files found`);
-    process.exit(1);
+  const ts = readdirSync(dir).filter(f => f.endsWith('.test.ts'));
+  const mjs = nodeTests(dir, true);
+  pluginTests.set(name, { ts, mjs });
+  if (!ts.length && !mjs.length && !workspaceTests.includes(join('tests', name + '.test.mjs'))) {
+    console.error('FAIL plugins/' + name + ': no .test.ts or .test.mjs test files found');
+    failed = true;
   }
-  if (tsTests.length > 0) {
-    must(`claude plugin test plugins/${name}`, 'claude', ['plugin', 'test', `plugins/${name}`]);
-  }
-  if (mjsTests.length > 0) {
-    must(`node --test (${name})`, process.execPath, ['--test', ...mjsTests]);
-  }
+  workspaceTests.push(...mjs.map(file => join('plugins', name, file)));
 }
+const verifyingFromSuite = process.env.NODE_TEST_CONTEXT && process.env.BNDRY_TEST_ROOT === ROOT;
+if (!verifyingFromSuite || testsOnly) {
+  for (const [name, { ts }] of pluginTests) {
+    if (!ts.length) continue;
+    const result = run('claude', ['plugin', 'test', 'plugins/' + name]);
+    if (result.status !== 0) {
+      failed = true;
+      console.error('FAIL claude plugin test plugins/' + name + '\n' + result.stdout + result.stderr);
+    } else {
+      console.log('ok   claude plugin test plugins/' + name);
+    }
+  }
+  if (!runNodeTests(workspaceTests, ROOT, 'workspace')) failed = true;
+}
+if (failed) process.exit(1);
 if (testsOnly) process.exit(0);
 
 mkdirSync(outDir, { recursive: true });
@@ -171,23 +219,19 @@ try {
       ],
       prefix,
     );
-    const tsTests = readdirSync(dir).filter(f => f.endsWith('.test.ts'));
+    const { ts: tsTests, mjs: localMjs } = pluginTests.get(name);
     for (const testFile of tsTests) {
       copyFileSync(join(dir, testFile), join(installed, testFile));
     }
     if (tsTests.length > 0) {
       must(`claude plugin test (installed ${pkg.name})`, 'claude', ['plugin', 'test', installed]);
     }
-    const localMjs = readdirSync(dir).filter(f => f.endsWith('.test.mjs'));
-    const copiedMjs = [];
     for (const testFile of localMjs) {
       const dest = join(installed, testFile);
+      mkdirSync(dirname(dest), { recursive: true });
       copyFileSync(join(dir, testFile), dest);
-      copiedMjs.push(dest);
     }
-    if (copiedMjs.length > 0) {
-      must(`node --test (installed ${pkg.name})`, process.execPath, ['--test', ...copiedMjs], installed);
-    }
+    if (localMjs.length && !runNodeTests(localMjs, installed, pkg.name)) process.exit(1);
 
     manifest.push({ name: pkg.name, version: pkg.version, file: info.filename, sha256: sha256(tarball), size: info.size, files: listed });
   }
