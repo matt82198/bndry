@@ -53,6 +53,11 @@
       "name": "model-ladder",
       "source": "./plugins/model-ladder",
       "description": "Explicit subagent model enforcement for Claude Code: haiku default, TTL-bounded cost lever, failure-earned haiku-to-sonnet-to-opus task ladder, and opt-in headless CLI worker routing."
+    },
+    {
+      "name": "lane-lifecycle",
+      "source": "./plugins/lane-lifecycle",
+      "description": "Caps subagent context and turn burn (100k Haiku watchdog), blocks subagent Monitor stalls, and prevents undrained SendMessage pile-ons."
     }
   ],
   "metadata": {
