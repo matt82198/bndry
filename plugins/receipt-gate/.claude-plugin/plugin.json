@@ -1,0 +1,12 @@
+{
+  "name": "receipt-gate",
+  "version": "0.1.0",
+  "license": "MIT",
+  "description": "Offline signed test receipts bound to git HEAD^{tree} and verified against the base branch keyring. Zero dependencies, no network.",
+  "network": {
+    "hosts": []
+  },
+  "author": {
+    "name": "Matt Culliton"
+  }
+}

@@ -58,6 +58,11 @@
       "name": "lane-lifecycle",
       "source": "./plugins/lane-lifecycle",
       "description": "Caps subagent context and turn burn (100k Haiku watchdog), blocks subagent Monitor stalls, and prevents undrained SendMessage pile-ons."
+    },
+    {
+      "name": "receipt-gate",
+      "source": "./plugins/receipt-gate",
+      "description": "Offline signed test receipts bound to git HEAD^{tree} and verified against the base branch keyring, with fail-closed CLI and Claude Code tool guidance."
     }
   ],
   "metadata": {

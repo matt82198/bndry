@@ -1,0 +1,48 @@
+{
+  "name": "@bndry.dev/receipt-gate",
+  "version": "0.1.0",
+  "description": "Offline signed test receipts bound to git HEAD^{tree} and verified against the base branch keyring. Zero dependencies, no network.",
+  "license": "MIT",
+  "type": "module",
+  "bin": {
+    "receipt-gate": "./bin/receipt-gate.mjs"
+  },
+  "exports": {
+    ".": "./hooks/register.js",
+    "./hooks/register.js": "./hooks/register.js"
+  },
+  "author": "Matt Culliton",
+  "homepage": "https://bndry.dev/registry",
+  "bugs": {
+    "url": "https://github.com/matt82198/bndry/issues"
+  },
+  "keywords": [
+    "bndry",
+    "claude-code",
+    "claude-code-plugin",
+    "ai-agents",
+    "guardrails",
+    "receipt-gate",
+    "verification",
+    "fail-closed"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/matt82198/bndry.git",
+    "directory": "plugins/receipt-gate"
+  },
+  "files": [
+    ".claude-plugin/plugin.json",
+    "hooks/hooks.json",
+    "hooks/register.js",
+    "bin/receipt-gate.mjs",
+    "python/receipt_common.py",
+    "python/emit_receipt.py",
+    "python/verify_receipt.py",
+    "templates/verify-receipt.yml"
+  ],
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
+  }
+}
